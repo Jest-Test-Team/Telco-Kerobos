@@ -665,3 +665,81 @@ func TestGlobalCapCoversTenants(t *testing.T) {
 		t.Error("a missing global cap starts")
 	}
 }
+
+// An answer of 401, 403 or 404 does not use an idempotency key up, whether it is given before the key is looked at
+// or found inside the operation.
+func TestRefusalsKeepTheKeyFree(t *testing.T) {
+	e := env(t)
+	vid := e.Queue("", phone(1), map[string]any{"initiator_ref": "staff_reviewer_a"})
+	decide, block := caseRoute+vid+"/decision", caseRoute+vid+"/block-evidence"
+	approve := testenv.DecisionBody("approve", 1, nil)
+	reason := map[string]any{"reason": "Customer reported fraud"}
+	run := func(r testenv.Response, status int) {
+		t.Helper()
+		want(t, r, status)
+		if r.Header.Get("Idempotent-Replayed") != "" {
+			t.Errorf("a replay: %s", r.Raw)
+		}
+	}
+	stale := e.SignIn("a-reviewer-2")
+	e.Advance(5 * time.Minute)
+	run(stale.Post(decide, "refused_key_000001", approve), 401) // old sign-in
+	foreign := e.SignIn("b-reviewer-1")
+	run(foreign.Post(decide, "refused_key_000001", approve), 404)
+	run(foreign.Post(block, "refused_key_000002", reason), 404)
+	own := e.SignIn("a-reviewer-1")
+	run(own.Post(decide, "refused_key_000001", approve), 403) // their own case: found inside the operation
+
+	// the role lowered and the session ended between the check and the transaction: the triggers stand in for that
+	e.Exec(`CREATE FUNCTION tg.lower() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN
+		IF current_setting('tg.lower', true) IS DISTINCT FROM 'done' THEN
+			PERFORM set_config('tg.lower', 'done', true);
+			UPDATE tg.operators SET role = 'viewer' WHERE idp_subject = 'a-reviewer-2';
+		END IF; RETURN NEW; END $$`)
+	second := e.SignIn("a-reviewer-2")
+	for _, c := range []struct {
+		path, key string
+		body      map[string]any
+	}{{decide, "refused_key_000001", approve}, {block, "refused_key_000002", reason}} {
+		e.Exec("CREATE TRIGGER lower AFTER INSERT ON tg.idempotency FOR EACH ROW EXECUTE FUNCTION tg.lower()")
+		run(second.Post(c.path, c.key, c.body), 403)
+		e.Exec("DROP TRIGGER lower ON tg.idempotency")
+		e.Exec("UPDATE tg.operators SET role = 'reviewer' WHERE idp_subject = 'a-reviewer-2'")
+		if n := testenv.One[int](e, "SELECT count(*) FROM tg.idempotency WHERE idem_key=$1", c.key); n != 0 {
+			t.Errorf("%s: the key is held", c.key)
+		}
+		run(second.Post(c.path, c.key, c.body), 200) // the cause is gone: it runs
+	}
+
+	// the answer was lost and the operator signed in again: the same key replays it
+	later := e.SignIn("a-reviewer-2")
+	for _, c := range []struct {
+		path, key string
+		body      map[string]any
+	}{{decide, "refused_key_000001", approve}, {block, "refused_key_000002", reason}} {
+		r := later.Post(c.path, c.key, c.body)
+		want(t, r, 200)
+		if r.Header.Get("Idempotent-Replayed") != "true" {
+			t.Errorf("not a replay: %s", r.Raw)
+		}
+	}
+}
+
+// The queue_full demo scenario, as the screens expect it.
+func TestQueueFullScenario(t *testing.T) {
+	e := env(t)
+	v := e.Start(phone(1), []string{"sms_otp"}, map[string]any{"demo_scenario": "review_queue_full"})
+	want(t, v, 201)
+	vid := v.String("verification_id")
+	if !strings.Contains(string(v.Raw), `"send_sms"`) {
+		t.Errorf("sms_otp is not offered: %s", v.Raw)
+	}
+	want(t, e.SendCode(vid, "sms"), 200)
+	r := e.Submit(vid, e.Code(vid))
+	want(t, r, 200, "status", "unavailable", "next_actions", "[restart]")
+	result := e.Result(vid)
+	want(t, result, 200, "possession", "verified", "decision", "<nil>", "decision_source", "<nil>", "system_decision", "<nil>")
+	if !strings.Contains(string(result.Raw), "review_queue_full") {
+		t.Errorf("reasons: %s", result.Raw)
+	}
+}

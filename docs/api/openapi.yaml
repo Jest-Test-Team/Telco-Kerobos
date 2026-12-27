@@ -295,7 +295,8 @@ info:
     and operation and kept for 24 hours. Same key and body replays the stored status and body
     (`Idempotent-Replayed: true`) without sending anything, counting an attempt or calling a provider again.
     Same key, different body: `422 idempotency_mismatch`. First request still running: `409
-    idempotency_in_progress`. 5xx and 429 responses are not stored. Follows
+    idempotency_in_progress`. 401, 403, 404, 429 and 5xx answers are not stored: the session or key, the role and
+    the object are checked before the idempotency key is looked at, so such a request does not use the key up. Follows
     draft-ietf-httpapi-idempotency-key-header-09, not yet an RFC. `POST /v1/evidence/verify` has no replay,
     because replaying a stored `valid: true` would defeat single use.
 
