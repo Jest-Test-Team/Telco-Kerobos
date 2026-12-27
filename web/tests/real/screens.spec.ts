@@ -1,11 +1,13 @@
+import { randomInt } from 'node:crypto'
 import { expect, test as base, type Page } from '@playwright/test'
 import { LOCALES, TEXT, button, checkScreen, enter, fill, heading, inboxCode, open, wrongFor, type Locale } from '../e2e/helpers.ts'
 import { freshNumber, realService } from './settings.ts'
 
-let address = 0
+// Random, not counted: Playwright starts a new worker after a failure, and a counter would start over.
+const address = () => `10.${randomInt(256)}.${randomInt(256)}.${randomInt(1, 255)}`
 
 const test = base.extend({
-  extraHTTPHeaders: async ({}, use) => { address += 1; await use({ 'x-forwarded-for': `198.51.100.${address}` }) },
+  extraHTTPHeaders: async ({}, use) => { await use({ 'x-forwarded-for': address() }) },
 })
 
 async function begin(page: Page, locale: Locale, scenario: string, number = freshNumber()) {
@@ -189,7 +191,7 @@ for (const locale of LOCALES) {
       const number = freshNumber()
       await review(page, locale, 'manual_review', number)
       await expect(heading(page, t.reviewTitle)).toBeVisible()
-      const other = await browser.newContext({ extraHTTPHeaders: { 'x-forwarded-for': '203.0.113.9' } })
+      const other = await browser.newContext({ extraHTTPHeaders: { 'x-forwarded-for': address() } })
       const second = await other.newPage()
       await second.goto(`${new URL(page.url()).origin}/${locale}/verify`)
       await fill(second, locale, 'sim_swap_detected', number)
