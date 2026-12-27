@@ -3,7 +3,7 @@
 import { useTranslations } from 'next-intl'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, newId, type Result as ApiResult } from '@/lib/api'
-import type { Pause } from '@/lib/time'
+import { moment, pauseFor, type Moment, type Pause } from '@/lib/time'
 import type { VerificationView } from '@/shared/types'
 import { Checking } from './Checking'
 import { CodeFallback } from './CodeFallback'
@@ -14,9 +14,9 @@ import { Heading } from './ui'
 
 export interface Snapshot {
   view: VerificationView
-  /** Server time minus local time, ms. */
-  offset: number
-  receivedAt: number
+  /** The service's time in this answer, ms. Its time now is this plus `since(readAt)`. */
+  serverTime: number
+  readAt: Moment
 }
 
 type Screen =
@@ -52,8 +52,7 @@ export function VerifyFlow() {
   /** Shows what our server said. Returns false when the answer says nothing about the verification. */
   const receive = useCallback((reply: ApiResult): boolean => {
     if (reply.state === 'view') {
-      const now = Date.now()
-      setScreen({ kind: 'view', snapshot: { view: reply.view, offset: Date.parse(reply.view.server_time) - now, receivedAt: now } })
+      setScreen({ kind: 'view', snapshot: { view: reply.view, serverTime: Date.parse(reply.view.server_time), readAt: moment() } })
     } else if (reply.state === 'session_ended' || reply.state === 'not_found') setScreen({ kind: reply.state })
     else if (reply.state === 'none') setScreen({ kind: 'form' })
     else return false
@@ -65,7 +64,7 @@ export function VerifyFlow() {
     const problem = reply.state === 'problem' ? reply.problem : undefined
     if (problem?.code === 'invalid_number' || problem?.code === 'unsupported_number') setFormError(problem.code)
     else if (problem?.code === 'rate_limited' && problem.retry_after_seconds) {
-      setPause({ scope: problem.limit_scope ?? 'ip', until: Date.now() + problem.retry_after_seconds * 1000 })
+      setPause(pauseFor(problem.limit_scope ?? 'ip', problem.retry_after_seconds))
     } else setFormError('start_failed')
   }, [])
 
