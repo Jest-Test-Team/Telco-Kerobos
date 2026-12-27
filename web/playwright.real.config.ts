@@ -22,6 +22,8 @@ const webLog = process.env['TG_REAL_WEB_LOG']
 export default defineConfig({
   testDir: 'tests/real',
   testMatch: '*.spec.ts',
+  // Without those settings, only the verification screens: the dashboard tests cannot start.
+  testIgnore: checked ? [] : ['dashboard.spec.ts'],
   outputDir: 'test-results/real',
   workers: 1,
   forbidOnly: true,
