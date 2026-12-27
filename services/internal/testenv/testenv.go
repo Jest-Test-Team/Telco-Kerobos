@@ -227,9 +227,13 @@ func New(t testing.TB) *Env {
 	if e.Tenants, err = seed.Run(ctx, cfg, e.Ring, "demo-a", "demo-b"); err != nil {
 		t.Fatal(err)
 	}
+	// the message providers that tests stand in for the simulated ones need a price, or nothing is sent to them
+	e.Exec(`INSERT INTO tg.prices (adapter_id, channel, country, max_cost_minor)
+		SELECT a, c, k, 5 FROM unnest(ARRAY['mock-second','mock-hang']) a, unnest(ARRAY['sms','voice']) c,
+		unnest(ARRAY['GB','TW']) k ON CONFLICT DO NOTHING`)
 	log := slog.New(slog.NewJSONHandler(e.Logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	e.Svc = &core.Service{DB: pools, Keys: e.Ring, Signer: e.Ring, Issuer: e.Cfg.Issuer,
-		Providers: app.Providers(e.Cfg, mock.Inbox(pools.App), e.Now), Timeouts: core.DefaultTimeouts(), Log: log}
+		Providers: app.Providers(e.Cfg, mock.Inbox(pools.App), e.Now), Timeouts: core.DefaultTimeouts(), Rates: core.DefaultRates(), Log: log}
 	server := httptest.NewServer((&api.API{Core: e.Svc, Log: log}).Handler()) // binds 127.0.0.1
 	t.Cleanup(server.Close)
 	e.URL = server.URL

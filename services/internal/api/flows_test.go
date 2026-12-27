@@ -100,8 +100,8 @@ func TestCodeFlows(t *testing.T) {
 				want(t, e.Submit(vid, wrong(code)), 422, "code", "code_incorrect", "attempts_remaining", fmt.Sprint(left))
 			}
 			want(t, e.Submit(vid, wrong(code)), 409, "code", "attempts_exhausted")
-			want(t, e.Get(vid), 200, "status", "failed", "restart_available_at", "2026-12-27T10:15:00Z")
-			want(t, e.Submit(vid, code), 429, "code", "rate_limited", "limit_scope", "code_checks", "retry_after_seconds", "900")
+			want(t, e.Get(vid), 200, "status", "failed", "restart_available_at", "2026-12-27T11:00:00Z")
+			want(t, e.Submit(vid, code), 429, "code", "rate_limited", "limit_scope", "code_checks", "retry_after_seconds", "3600")
 			want(t, e.Issue(vid, testenv.Nonce), 409, "code", "evidence_not_available")
 			// a new verification of the same number cannot send during the cooldown
 			other := e.Start(phone(2), []string{c.method}, nil).String("verification_id")
@@ -180,8 +180,11 @@ func TestCodeAndVerificationExpiry(t *testing.T) {
 	}
 	want(t, e.Submit(vid, code), 410)
 
+	// each on a number of its own: the 60 s between codes is per number
+	number := 7
 	for scenario, wait := range map[string]time.Duration{"code_expires_quickly": 10 * time.Second, "verification_expires_quickly": 20 * time.Second} {
-		vid := e.Start(phone(7), sms, map[string]any{"demo_scenario": scenario}).String("verification_id")
+		vid := e.Start(phone(number), sms, map[string]any{"demo_scenario": scenario}).String("verification_id")
+		number++
 		e.SendCode(vid, "sms")
 		e.Advance(wait)
 		status, code := 409, "code_expired"
@@ -417,7 +420,7 @@ func TestReviewExpires(t *testing.T) {
 
 func TestLaterPhasesFailClearly(t *testing.T) {
 	e := env(t)
-	for _, s := range []string{"rate_limited", "code_cooldown", "review_queue_full", "check_outcome_unknown"} {
+	for _, s := range []string{"review_queue_full", "check_outcome_unknown"} {
 		r := e.Start(phone(60), sms, map[string]any{"demo_scenario": s})
 		want(t, r, 400, "code", "invalid_request")
 		if !strings.Contains(r.String("detail"), "not implemented") {
@@ -589,7 +592,7 @@ func TestIdempotency(t *testing.T) {
 		Idem: "submit_key_000001", Body: map[string]any{"code": wrong(e.Code(vid)), "end_user_ip": testenv.IP}}
 	want(t, e.Do(submit), 422, "attempts_remaining", "4")
 	want(t, e.Do(submit), 422, "attempts_remaining", "4") // replayed, not counted
-	if n := testenv.One[int](e, "SELECT count(*) FROM tg.limit_events"); n != 1 {
+	if n := testenv.One[int](e, "SELECT count(*) FROM tg.limit_events WHERE scope='number_wrong'"); n != 1 {
 		t.Errorf("%d attempts counted", n)
 	}
 	start.Idem = "short"

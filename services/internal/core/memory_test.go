@@ -56,6 +56,8 @@ func principal(e *testenv.Env, tenant int) core.Principal {
 // hear makes the standalone check with a scripted provider answer, then puts the simulation back.
 func hear(e *testenv.Env, answer said, maxAge ...int) *core.SimSwapResponse {
 	e.T.Helper()
+	// these tests ask about one number far more often than the 10 checks an hour allow
+	e.Exec("DELETE FROM tg.limit_events WHERE scope = 'number_simswap'")
 	real := e.Svc.Providers.SimSwap
 	defer func() { e.Svc.Providers.SimSwap = real }()
 	e.Svc.Providers.SimSwap = answer

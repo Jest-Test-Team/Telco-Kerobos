@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -10,9 +11,9 @@ import (
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider"
 )
 
-// Sweep writes what time has done: expiry of flows and review cases, sends that never reported, and the
-// purges of postgres.md §9 that phase 1 needs. It runs as the worker role.
-func (s *Service) Sweep(ctx context.Context) error {
+// expire writes what has run out: flows and review cases, sends that never reported, numbers and demo messages
+// past their time. It runs as the worker role.
+func (s *Service) expire(ctx context.Context) error {
 	w := s.DB.Worker
 	// sends left behind by a crash are never repeated: "sending" becomes unknown, "pending" was never tried
 	rows, err := w.Query(ctx, `SELECT tenant_id, operation_id::text, verification_id, channel, adapter_id, state
@@ -36,7 +37,7 @@ func (s *Service) Sweep(ctx context.Context) error {
 		if x.state == "pending" {
 			outcome = provider.NotSent
 		}
-		if err := s.settle(ctx, x.op, x.adapter, outcome); err != nil {
+		if err := s.settle(ctx, x.op, x.adapter, outcome, x.state); err != nil {
 			return err
 		}
 	}
@@ -66,16 +67,7 @@ func (s *Service) Sweep(ctx context.Context) error {
 	}
 	for _, q := range []string{
 		`UPDATE tg.verifications SET phone_ciphertext=NULL WHERE phone_ciphertext IS NOT NULL AND expires_at <= tg.clock()`,
-		`UPDATE tg.subscribers SET sim_swap_swapped_at=NULL, sim_swap_undated_since=NULL, sim_swap_dated_at=NULL,
-			sim_swap_observed_at=NULL, sim_swap_until=NULL WHERE sim_swap_until < tg.clock()`,
-		`UPDATE tg.subscribers SET sim_swap_cleared_at=NULL WHERE sim_swap_cleared_at < tg.clock() - interval '1 hour'`,
-		`DELETE FROM tg.subscribers s WHERE s.last_seen_at < tg.clock() - interval '25 hours' AND s.sim_swap_until IS NULL
-			AND s.sim_swap_cleared_at IS NULL AND NOT EXISTS (SELECT 1 FROM tg.verifications v
-			WHERE v.tenant_id=s.tenant_id AND v.subscriber_id=s.subscriber_id)`,
 		`DELETE FROM mock.demo_messages WHERE expires_at <= tg.clock()`,
-		`DELETE FROM mock.scenarios WHERE created_at < tg.clock() - interval '1 day'`,
-		`DELETE FROM tg.limit_events WHERE at < tg.clock() - interval '25 hours'`,
-		`DELETE FROM tg.idempotency WHERE expires_at <= tg.clock()`,
 	} {
 		if _, err := w.Exec(ctx, q); err != nil {
 			return err
@@ -84,18 +76,129 @@ func (s *Service) Sweep(ctx context.Context) error {
 	return nil
 }
 
-// RunSweeper sweeps every second until ctx ends.
+// purge is one retention rule of postgres.md §9: rows are deleted or emptied in batches, so that no statement
+// holds many of them at once.
+type purge struct{ table, where, set string }
+
+const batch = 1000
+
+// Every join and condition keeps to one tenant's own rows.
+var purges = []purge{
+	{table: "tg.subscribers", set: `sim_swap_swapped_at=NULL, sim_swap_undated_since=NULL, sim_swap_dated_at=NULL,
+		sim_swap_observed_at=NULL, sim_swap_until=NULL`, where: "sim_swap_until < tg.clock()"},
+	{table: "tg.subscribers", set: "sim_swap_cleared_at=NULL", where: "sim_swap_cleared_at < tg.clock() - interval '1 hour'"},
+	// numbers seen only by the standalone check
+	{table: "tg.subscribers", where: `NOT has_verification AND last_seen_at < tg.clock() - interval '25 hours'
+		AND sim_swap_until IS NULL AND sim_swap_cleared_at IS NULL`},
+	// verifications and what hangs from them, after 90 days, children first
+	{table: "tg.review_cases", where: `(tenant_id, verification_id) IN (SELECT tenant_id, verification_id
+		FROM tg.verifications WHERE created_at < tg.clock() - interval '90 days')`},
+	{table: "tg.code_sends", where: `(tenant_id, verification_id) IN (SELECT tenant_id, verification_id
+		FROM tg.verifications WHERE created_at < tg.clock() - interval '90 days')`},
+	{table: "tg.evidence_issues", where: `(tenant_id, verification_id) IN (SELECT tenant_id, verification_id
+		FROM tg.verifications WHERE created_at < tg.clock() - interval '90 days')`},
+	{table: "tg.verifications", where: `created_at < tg.clock() - interval '90 days' AND NOT EXISTS (SELECT 1
+		FROM tg.review_cases c WHERE c.tenant_id = verifications.tenant_id
+		AND c.verification_id = verifications.verification_id)`},
+	{table: "tg.review_reasons", set: "reason=NULL, redacted_at=tg.clock()",
+		where: "redacted_at IS NULL AND created_at < tg.clock() - interval '90 days'"},
+	{table: "tg.outbox", where: "created_at < tg.clock() - interval '90 days'"},
+	{table: "mock.scenarios", where: "created_at < tg.clock() - interval '90 days'"},
+	// 13 months idle, never while a detection is remembered
+	{table: "tg.subscribers", where: `last_seen_at < tg.clock() - interval '13 months' AND sim_swap_until IS NULL
+		AND NOT EXISTS (SELECT 1 FROM tg.verifications v WHERE v.tenant_id = subscribers.tenant_id
+		AND v.subscriber_id = subscribers.subscriber_id)`},
+	{table: "tg.idempotency", where: "expires_at <= tg.clock()"},
+	{table: "tg.limit_events", where: "at < tg.clock() - interval '25 hours'"},
+	{table: "tg.code_stats", where: "at < tg.clock() - interval '25 hours'"},
+	{table: "tg.rate_buckets", where: "tat < tg.clock() - interval '25 hours'"},
+	// kept a day after they end: a repeat within it is longer
+	{table: "tg.cooldowns", where: "blocked_until < tg.clock() - interval '24 hours'"},
+	{table: "tg.attack_modes", where: "until < tg.clock() - interval '25 hours'"},
+	{table: "tg.alarms", where: "cleared_at < tg.clock() - interval '90 days'"},
+	{table: "tg.spend", where: "at < tg.clock() - interval '13 months'"},
+}
+
+// alarmsClear closes what is no longer so.
+const alarmsClear = `UPDATE tg.alarms a SET cleared_at = tg.clock() WHERE cleared_at IS NULL AND (
+	a.kind = 'elevated_mode' AND NOT EXISTS (SELECT 1 FROM tg.attack_modes m WHERE m.tenant_id = a.tenant_id
+		AND m.until > tg.clock())
+	OR a.kind = 'destination_velocity' AND NOT EXISTS (SELECT 1 FROM tg.cooldowns c WHERE c.tenant_id = a.tenant_id
+		AND c.scope = 'destination' AND c.blocked_until > tg.clock())
+	OR a.kind LIKE 'spend\_%' AND (SELECT coalesce(sum(s.amount_minor), 0) * 100 FROM tg.spend s
+		WHERE s.state <> 'released' AND (a.tenant_id = '*' OR s.tenant_id = a.tenant_id) AND s.at > tg.clock()
+		- CASE WHEN a.kind LIKE 'spend\_1h%' THEN interval '1 hour' ELSE interval '24 hours' END)
+		< (SELECT CASE WHEN a.kind LIKE 'spend\_1h%' THEN b.daily_cap_minor / 10 ELSE b.daily_cap_minor END
+		   FROM tg.budgets b WHERE b.budget_id = a.tenant_id) * split_part(a.kind, '_', 3)::int)`
+
+// Retain does the retention jobs, clears and logs alarms and keeps the audit partitions ahead.
+func (s *Service) Retain(ctx context.Context) error {
+	w := s.DB.Worker
+	for _, p := range purges {
+		verb := "DELETE FROM " + p.table
+		if p.set != "" {
+			verb = "UPDATE " + p.table + " SET " + p.set
+		}
+		q := fmt.Sprintf("%s WHERE ctid = ANY (ARRAY(SELECT ctid FROM %s WHERE %s LIMIT %d))", verb, p.table, p.where, batch)
+		for {
+			tag, err := w.Exec(ctx, q)
+			if err != nil {
+				return fmt.Errorf("retention of %s: %w", p.table, err)
+			}
+			if tag.RowsAffected() < batch {
+				break
+			}
+		}
+	}
+	for _, q := range []string{alarmsClear, "SELECT tg.ensure_audit_partitions()"} {
+		if _, err := w.Exec(ctx, q); err != nil {
+			return err
+		}
+	}
+	return s.logAlarms(ctx)
+}
+
+// logAlarms writes each new alarm to the log once, whichever replica sees it first.
+func (s *Service) logAlarms(ctx context.Context) error {
+	rows, err := s.DB.Worker.Query(ctx, `UPDATE tg.alarms SET logged_at = tg.clock() WHERE logged_at IS NULL
+		RETURNING tenant_id, kind`)
+	if err != nil {
+		return err
+	}
+	var tenant, kind string
+	_, err = pgx.ForEachRow(rows, []any{&tenant, &kind}, func() error {
+		s.Log.Warn("alarm", "tenant", tenant, "kind", kind)
+		return nil
+	})
+	return err
+}
+
+// Sweep writes everything that time has done, retention included.
+func (s *Service) Sweep(ctx context.Context) error {
+	if err := s.expire(ctx); err != nil {
+		return err
+	}
+	return s.Retain(ctx)
+}
+
+// RunSweeper expires every second and does the retention jobs every minute, until ctx ends.
 func (s *Service) RunSweeper(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
-	for {
+	for n := 0; ; n++ {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if err := s.Sweep(ctx); err != nil && ctx.Err() == nil {
-				s.Log.Error("sweep failed", "error", db.Safe(err))
-			}
+		}
+		err := s.expire(ctx)
+		if err == nil && n%60 == 0 {
+			err = s.Retain(ctx)
+		} else if err == nil {
+			err = s.logAlarms(ctx)
+		}
+		if err != nil && ctx.Err() == nil {
+			s.Log.Error("sweep failed", "error", db.Safe(err))
 		}
 	}
 }

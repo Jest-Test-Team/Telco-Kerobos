@@ -37,6 +37,25 @@ func (s *Service) CheckSimSwap(ctx context.Context, p Principal, r SimSwapReques
 	if err != nil {
 		return nil, Fail(422, "invalid_number")
 	}
+	claim := claimFrom(ctx)
+	// Counted before the provider is asked, and once only for one key.
+	if claim.ref() == "" {
+		err := s.tx(ctx, p.TenantID, func(tx pgx.Tx) error {
+			at, err := now(ctx, tx)
+			if err != nil {
+				return err
+			}
+			k := key{"number_simswap", s.Keys.MAC("lookup", p.TenantID, num.e164)}
+			if err := perWindow(ctx, tx, p.TenantID, "number", k, simPerNumber, hour, at); err != nil {
+				return err
+			}
+			return claim.mark(ctx, tx, "counted")
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	crashPoint("simswap.counted")
 	got := s.checkSim(ctx, provider.Target{Tenant: p.TenantID, Number: num.e164}, window)
 	var out *SimSwapResponse
 	err = s.tx(ctx, p.TenantID, func(tx pgx.Tx) error {
@@ -88,7 +107,8 @@ func (s *Service) CheckSimSwap(ctx context.Context, p Principal, r SimSwapReques
 			return err
 		}
 		out = &SimSwapResponse{a.Signal, recommend}
-		return nil
+		crashPoint("simswap.before_commit")
+		return claim.finish(ctx, tx, out, nil)
 	})
 	if err != nil {
 		return nil, err

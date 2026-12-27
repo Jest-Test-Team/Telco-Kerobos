@@ -20,7 +20,16 @@ var (
 	Scopes = []string{"verifications:write", "verifications:read", "results:read", "evidence:issue",
 		"evidence:verify", "sim_swap:check", "demo:inbox"}
 	purposes = []string{"signup", "login", "transaction", "account_recovery", "number_change"}
+	// prices of the simulated providers, in minor units. No money exists.
+	prices = []struct {
+		adapter, channel, country string
+		cost                      int
+	}{{"mock-sms", "sms", "GB", 5}, {"mock-sms", "sms", "TW", 4}, {"mock-voice", "voice", "GB", 10},
+		{"mock-voice", "voice", "TW", 8}}
 )
+
+// TenantDailyCap is each demo tenant's simulated spend cap per 24 h, in minor units.
+const TenantDailyCap = 200_000
 
 type Key struct {
 	Name      string   `json:"name"`
@@ -94,7 +103,27 @@ func Run(ctx context.Context, admin *pgxpool.Config, ring *keys.Ring, names ...s
 				VALUES ($1,'admin','demo-seed','tenant.seeded',$1)`, t.TenantID); err != nil {
 				return err
 			}
+			if err := exec(`INSERT INTO tg.budgets (budget_id, daily_cap_minor) VALUES ($1,$2) ON CONFLICT DO NOTHING`,
+				t.TenantID, TenantDailyCap); err != nil {
+				return err
+			}
 			out = append(out, t)
+		}
+		for _, p := range prices {
+			if err := exec(`INSERT INTO tg.prices (adapter_id, channel, country, max_cost_minor) VALUES ($1,$2,$3,$4)
+				ON CONFLICT DO NOTHING`, p.adapter, p.channel, p.country, p.cost); err != nil {
+				return err
+			}
+		}
+		// the global cap is never below the tenants' caps together
+		var total, global int64
+		if err := tx.QueryRow(ctx, `SELECT coalesce(sum(daily_cap_minor) FILTER (WHERE budget_id <> '*'), 0),
+			coalesce(sum(daily_cap_minor) FILTER (WHERE budget_id = '*'), 0) FROM tg.budgets`).Scan(&total, &global); err != nil {
+			return err
+		}
+		if global < total {
+			return exec(`INSERT INTO tg.budgets (budget_id, daily_cap_minor) VALUES ('*', $1)
+				ON CONFLICT (budget_id) DO UPDATE SET daily_cap_minor = excluded.daily_cap_minor`, total)
 		}
 		return nil
 	})

@@ -176,17 +176,28 @@ func (s *Service) Start(ctx context.Context, p Principal, r StartRequest) (*View
 	if err != nil {
 		return nil, err
 	}
+	claim := claimFrom(ctx)
+	id := claim.ref()
+	if id == "" { // otherwise an earlier attempt created it and died: take it from there
+		id = "vrf_" + randomHex(16)
+		if err := s.create(ctx, p, r, id, num, ip); err != nil {
+			return nil, err
+		}
+	}
+	crashPoint("start.created")
+	return s.proveByNetwork(ctx, p, r, id, num)
+}
+
+// create writes the verification and counts the start, together.
+func (s *Service) create(ctx context.Context, p Principal, r StartRequest, id string, num phone, ip netip.Addr) error {
 	script := deref(r.DemoScenario)
-	id := "vrf_" + randomHex(16)
 	ref := "TG-" + strings.ToUpper(randomHex(4))
 	locale := "en"
 	if r.Locale != nil {
 		locale = *r.Locale
 	}
-	var allowed []string
-	var window int
-	var mismatchDenies bool
-	err = s.tx(ctx, p.TenantID, func(tx pgx.Tx) error {
+	address := s.Keys.MAC("ip", p.TenantID, AddressKey(ip))
+	return s.tx(ctx, p.TenantID, func(tx pgx.Tx) error {
 		var known bool
 		if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM tg.audiences WHERE tenant_id=$1 AND audience=$2)",
 			p.TenantID, r.Audience).Scan(&known); err != nil {
@@ -202,7 +213,7 @@ func (s *Service) Start(ctx context.Context, p Principal, r StartRequest) (*View
 		if !slices.Contains(rules.Countries, num.region) {
 			return Fail(422, "unsupported_number")
 		}
-		allowed = nil
+		var allowed []string
 		for _, m := range r.Methods {
 			if slices.Contains(rules.Methods, m) {
 				allowed = append(allowed, m)
@@ -210,10 +221,6 @@ func (s *Service) Start(ctx context.Context, p Principal, r StartRequest) (*View
 		}
 		if len(allowed) == 0 {
 			return invalid("no requested method is allowed for this purpose")
-		}
-		mismatchDenies = rules.MismatchOutcome == policy.Deny
-		if err := tx.QueryRow(ctx, "SELECT sim_swap_window_hours FROM tg.tenants WHERE tenant_id=$1", p.TenantID).Scan(&window); err != nil {
-			return err
 		}
 		at, err := now(ctx, tx)
 		if err != nil {
@@ -230,8 +237,18 @@ func (s *Service) Start(ctx context.Context, p Principal, r StartRequest) (*View
 		if script == "verification_expires_quickly" {
 			lifetime = 20 * time.Second
 		}
+		if script == "rate_limited" { // the simulation's refusal: nothing is counted
+			return refuse(ctx, blocks{{"ip", 5 * time.Minute}})
+		}
+		if err := perWindow(ctx, tx, p.TenantID, "ip", key{"start_ip", address}, startsPerIP, 10*time.Minute, at); err != nil {
+			return err
+		}
 		subscriber, err := s.subscriber(ctx, tx, p.TenantID, num.e164)
 		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "UPDATE tg.subscribers SET has_verification = true WHERE tenant_id=$1 AND subscriber_id=$2",
+			p.TenantID, subscriber); err != nil {
 			return err
 		}
 		unchecked := evidence.Signal{State: "not_checked", Reason: "not_requested"}
@@ -243,16 +260,45 @@ func (s *Service) Start(ctx context.Context, p Principal, r StartRequest) (*View
 			p.TenantID, id, subscriber, r.Purpose, r.Audience, locale, allowed,
 			evidence.Signals{SimSwap: unchecked, Mismatch: unchecked},
 			networkCheck{Result: "not_checked", Reason: "not_requested"}, rules.Version, r.SessionBinding, r.InitiatorRef,
-			s.Keys.MAC("ip", p.TenantID, AddressKey(ip)), r.EndUserRef, r.Transaction.ID, r.Transaction.Digest,
+			address, r.EndUserRef, r.Transaction.ID, r.Transaction.Digest,
 			txnExpires, num.masked, s.Keys.Seal("phone", []byte(num.e164), p.TenantID+"/"+id), ref, at, at.Add(lifetime))
 		if err != nil {
 			return err
 		}
 		if script != "" {
-			_, err = tx.Exec(ctx, "INSERT INTO mock.scenarios (tenant_id, verification_id, scenario) VALUES ($1,$2,$3)",
-				p.TenantID, id, script)
+			if _, err := tx.Exec(ctx, "INSERT INTO mock.scenarios (tenant_id, verification_id, scenario) VALUES ($1,$2,$3)",
+				p.TenantID, id, script); err != nil {
+				return err
+			}
 		}
-		return err
+		return claimFrom(ctx).mark(ctx, tx, id)
+	})
+}
+
+// proveByNetwork asks the providers about a new verification and writes what they say. It sends nothing, so it
+// may be run again for a verification whose first attempt died.
+func (s *Service) proveByNetwork(ctx context.Context, p Principal, r StartRequest, id string, num phone) (*View, error) {
+	var allowed []string
+	var script, status string
+	var window int
+	var mismatchDenies bool
+	err := s.tx(ctx, p.TenantID, func(tx pgx.Tx) error {
+		v, err := load(ctx, tx, p.TenantID, id, false)
+		if err != nil {
+			return err
+		}
+		at, err := now(ctx, tx)
+		if err != nil {
+			return err
+		}
+		v.expire(at)
+		allowed, script, status = v.Methods, v.script, v.Status
+		rules, err := loadRules(ctx, tx, p.TenantID, v.Purpose, v.PolicyVersion)
+		if err != nil {
+			return err
+		}
+		mismatchDenies = rules.MismatchOutcome == policy.Deny
+		return tx.QueryRow(ctx, "SELECT sim_swap_window_hours FROM tg.tenants WHERE tenant_id=$1", p.TenantID).Scan(&window)
 	})
 	if err != nil {
 		return nil, err
@@ -262,23 +308,26 @@ func (s *Service) Start(ctx context.Context, p Principal, r StartRequest) (*View
 	target := provider.Target{Tenant: p.TenantID, VerificationID: id, Number: num.e164, Script: script}
 	var network *provider.NetworkResult
 	var sim *provider.SimSwapResult
-	if slices.Contains(allowed, "number_verification") {
-		n := s.Providers.Network
-		res := call(ctx, s.Timeouts.Network, func(ctx context.Context) provider.NetworkResult {
-			return n.VerifyNumber(ctx, provider.NetworkOp{Target: target, Authorization: deref(r.NetworkAuthorization)})
-		}, provider.NetworkResult{Result: "unavailable", Reason: "timeout", Source: n.ID(), Environment: n.Environment()})
-		network = &res
+	if status == "checking_network" {
+		if slices.Contains(allowed, "number_verification") {
+			n := s.Providers.Network
+			res := call(ctx, s.Timeouts.Network, func(ctx context.Context) provider.NetworkResult {
+				return n.VerifyNumber(ctx, provider.NetworkOp{Target: target, Authorization: deref(r.NetworkAuthorization)})
+			}, provider.NetworkResult{Result: "unavailable", Reason: "timeout", Source: n.ID(), Environment: n.Environment()})
+			network = &res
+		}
+		// The SIM swap check is made at start for every method, unless the network answer alone already ends it.
+		confirmed := network != nil && network.Result == "confirmed"
+		canSend := slices.Contains(allowed, "sms_otp") || slices.Contains(allowed, "voice_otp")
+		if confirmed || canSend && !(mismatchDenies && network != nil && network.Result == "not_confirmed") {
+			got := s.checkSim(ctx, target, window)
+			sim = &got
+		}
 	}
-	// The SIM swap check is made at start for every method, unless the network answer alone already ends it.
-	confirmed := network != nil && network.Result == "confirmed"
-	canSend := slices.Contains(allowed, "sms_otp") || slices.Contains(allowed, "voice_otp")
-	if confirmed || canSend && !(mismatchDenies && network != nil && network.Result == "not_confirmed") {
-		got := s.checkSim(ctx, target, window)
-		sim = &got
-	}
+	crashPoint("start.checked")
 
 	// the request may be out of time; what was learnt is still written
-	ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	var view *View
 	err = s.tx(ctx, p.TenantID, func(tx pgx.Tx) error {
@@ -304,15 +353,21 @@ func (s *Service) Start(ctx context.Context, p Principal, r StartRequest) (*View
 		if v, err = load(ctx, tx, p.TenantID, id, true); err != nil {
 			return err
 		}
-		if v.Status == "checking_network" {
+		if v.Status == "checking_network" && status == "checking_network" && v.Expires.After(at) {
 			if err := s.afterNetwork(ctx, tx, v, network, answer, at); err != nil {
 				return err
 			}
 		}
-		view, err = s.view(ctx, tx, p.TenantID, id)
-		return err
+		if view, err = s.view(ctx, tx, p.TenantID, id); err != nil {
+			return err
+		}
+		return claimFrom(ctx).finish(ctx, tx, view, nil)
 	})
-	return view, err
+	if err != nil {
+		return nil, err
+	}
+	crashPoint("start.committed")
+	return view, nil
 }
 
 // afterNetwork turns the network answer into the signal, the check shown to the person and the next status.
