@@ -25,6 +25,6 @@ The screens are then at `http://127.0.0.1:3000/en/verify` and `http://127.0.0.1:
 |---|---|
 | `docs/` | Design documents, API contract and evidence examples |
 | `services/` | One Go module: the core and the adapters |
-| `demo-relying/` | The demo relying service, its own Go module (not yet created) |
+| `demo-relying/` | The demo relying service, its own Go module |
 | `web/` | The Next.js app with the verification screens, owned by the ui and frontend bot |
 | `tests/` | Contract, end-to-end and security tests, owned by the qaqc bot |
