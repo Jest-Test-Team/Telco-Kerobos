@@ -19,6 +19,8 @@ interface Fault {
   delayMs?: number
   /** Answer with this instead of running the stand-in. */
   reply?: UpstreamResponse
+  /** Answer 200 with exactly this text, which need not be JSON. */
+  raw?: string
   /** Run the stand-in, then merge these fields into its answer. */
   merge?: Record<string, unknown>
   /** Run the stand-in, then remove these fields (dotted paths) from its answer. */
@@ -119,6 +121,10 @@ createServer(async (request, response) => {
   const fault = faults.find((f) => f.operation === operation && f.times > 0)
   if (fault) fault.times -= 1
   if (fault?.delayMs) await new Promise((resolve) => setTimeout(resolve, fault.delayMs))
+  if (fault?.raw !== undefined) {
+    response.writeHead(200, { 'Content-Type': 'application/json' })
+    return void response.end(fault.raw)
+  }
   if (fault?.reply) {
     if (fault.after) standIn.handle(upstreamRequest)
     return send(fault.reply.status, fault.reply.body, fault.reply.headers)
