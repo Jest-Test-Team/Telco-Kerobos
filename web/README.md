@@ -48,4 +48,5 @@ Against a running phase 1 service (build first):
 TG_REAL_URL=http://127.0.0.1:8080 TG_REAL_KEYS=/path/to/demo-keys.json pnpm test:real
 ```
 
-`pnpm exec playwright install chromium` once, before the first browser run.
+`pnpm exec playwright install chromium` once, before the first browser run. If the test ports are taken, set
+`TG_PORT_OFFSET` (for example `100`).
