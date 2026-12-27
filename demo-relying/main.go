@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"demo-relying/internal/evidence"
 	"demo-relying/internal/relying"
 	"demo-relying/internal/telcoguard"
@@ -82,10 +84,16 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("database: %w", err)
 	}
 	defer pool.Close()
+	locks, err := pgxpool.NewWithConfig(ctx, pool.Config())
+	if err != nil {
+		return fmt.Errorf("database: %w", err)
+	}
+	defer locks.Close()
 
 	httpClient := telcoguard.NewHTTPClient()
 	svc := &relying.Service{
 		Pool:   pool,
+		Locks:  locks,
 		Client: &telcoguard.Client{BaseURL: base, APIKey: apiKey, HTTP: httpClient},
 		Verifier: &evidence.Verifier{
 			Keys:       &evidence.KeyCache{URL: jwks, Client: httpClient},

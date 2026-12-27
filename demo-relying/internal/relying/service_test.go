@@ -72,12 +72,13 @@ func run(m *testing.M) int {
 }
 
 type env struct {
-	t    *testing.T
-	fake *fakeguard.Server
-	url  string
-	pool *pgxpool.Pool
-	svc  *relying.Service
-	pays atomic.Int32
+	t     *testing.T
+	fake  *fakeguard.Server
+	url   string
+	pool  *pgxpool.Pool
+	locks *pgxpool.Pool
+	svc   *relying.Service
+	pays  atomic.Int32
 }
 
 func newEnv(t *testing.T) *env {
@@ -94,15 +95,26 @@ func newEnv(t *testing.T) *env {
 	fake := fakeguard.NewServer()
 	server := httptest.NewServer(fake.Handler())
 	t.Cleanup(server.Close)
-	e := &env{t: t, fake: fake, url: server.URL, pool: pool}
+	e := &env{t: t, fake: fake, url: server.URL, pool: pool, locks: newPool(t)}
 	e.svc = e.service()
 	return e
+}
+
+func newPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	pool, err := pgxpool.New(context.Background(), databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
 }
 
 func (e *env) service() *relying.Service {
 	httpClient := telcoguard.NewHTTPClient()
 	return &relying.Service{
 		Pool:   e.pool,
+		Locks:  e.locks,
 		Client: &telcoguard.Client{BaseURL: e.url, APIKey: "test-key", HTTP: httpClient},
 		Verifier: &evidence.Verifier{
 			Keys:       &evidence.KeyCache{URL: e.url + "/.well-known/telcoguard/jwks.json", Client: httpClient},
@@ -252,7 +264,7 @@ func TestConcurrentSettleOfOneTokenPaysOnce(t *testing.T) {
 func TestTwoInstancesPayAtMostOnce(t *testing.T) {
 	e := newEnv(t)
 	a, vrf := e.begin()
-	instances := []*relying.Service{e.svc, e.service()}
+	instances := []*relying.Service{e.svc, e.copyOfService()}
 	out := concurrently(20, func(i int) *relying.Outcome {
 		o, err := instances[i%2].Finish(context.Background(), a.TxnID, vrf)
 		if err != nil {
@@ -891,4 +903,152 @@ func TestHTTP(t *testing.T) {
 	if resp.StatusCode != 403 {
 		t.Error("foreign Host accepted", resp.StatusCode)
 	}
+}
+
+// copyOfService is a second copy of the service: the same database through
+// connections of its own, sharing no memory with the first.
+func (e *env) copyOfService() *relying.Service {
+	s := e.service()
+	s.Pool, s.Locks = newPool(e.t), newPool(e.t)
+	return s
+}
+
+func TestTwoCopiesFinishingTogetherPayOnce(t *testing.T) {
+	e := newEnv(t)
+	copies := []*relying.Service{e.svc, e.copyOfService()}
+	for round := 1; round <= 10; round++ {
+		a, vrf := e.begin()
+		issuedBefore, _ := e.fake.Counts()
+		out := concurrently(8, func(i int) *relying.Outcome {
+			o, err := copies[i%2].Finish(context.Background(), a.TxnID, vrf)
+			if err != nil {
+				t.Error(err)
+			}
+			return o
+		})
+		if n := countPaid(t, out); n != 1 {
+			for _, o := range out {
+				t.Logf("%s: %s", o.State, o.Message)
+			}
+			t.Fatalf("round %d: %d requests reported a new payment", round, n)
+		}
+		for _, o := range out {
+			if o.State != relying.StatePaid && o.State != relying.StateAlreadyPaid {
+				t.Fatalf("round %d: %s: %s", round, o.State, o.Message)
+			}
+		}
+		now, err := e.svc.Action(context.Background(), a.TxnID)
+		if err != nil || now.DoneAt == nil || now.DroppedAt != nil {
+			t.Fatal("round", round, "the valid payment was not made or was dropped", err, now)
+		}
+		if issued, _ := e.fake.Counts(); issued-issuedBefore != 1 {
+			t.Fatalf("round %d: %d evidence requests", round, issued-issuedBefore)
+		}
+		e.wantPayments(round)
+	}
+}
+
+// holdFirstIssue makes the first evidence request hang, so that its attempt
+// stops halfway with the lock held.
+func (e *env) holdFirstIssue() (arrived <-chan struct{}) {
+	reached, release := make(chan struct{}), make(chan struct{})
+	e.t.Cleanup(func() { close(release) })
+	e.fake.IssueStatus = func(attempt int) (int, string) {
+		if attempt == 1 {
+			close(reached)
+			<-release
+			return 503, "service_unavailable"
+		}
+		return 0, ""
+	}
+	return reached
+}
+
+const helperEnv = "RELYING_TEST_HELPER"
+
+// TestHelperCopy is not a test: it is the copy that TestKilledCopyReleasesTheLock
+// runs as a process of its own and kills.
+func TestHelperCopy(t *testing.T) {
+	args := strings.Split(os.Getenv(helperEnv), "|")
+	if len(args) != 3 {
+		t.Skip("only run as a child of TestKilledCopyReleasesTheLock")
+	}
+	e := &env{t: t, url: args[0], pool: newPool(t), locks: newPool(t)}
+	e.service().Finish(context.Background(), args[1], args[2])
+	t.Fatal("the parent should have killed this process")
+}
+
+func TestKilledCopyReleasesTheLock(t *testing.T) {
+	e := newEnv(t)
+	arrived := e.holdFirstIssue()
+	a, vrf := e.begin()
+
+	child := exec.Command(os.Args[0], "-test.run=^TestHelperCopy$")
+	child.Env = append(os.Environ(), helperEnv+"="+e.url+"|"+a.TxnID+"|"+vrf,
+		"RELYING_TEST_DATABASE_URL="+databaseURL)
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer child.Process.Kill()
+	select {
+	case <-arrived:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the other copy never asked for evidence")
+	}
+
+	// While it lives, nobody else gets the payment.
+	e.svc.LockWait = 300 * time.Millisecond
+	o := e.finish(a.TxnID, vrf)
+	if o.State != relying.StateNotPaid || !strings.Contains(o.Message, "still running") {
+		t.Fatalf("%+v", o)
+	}
+	e.wantNoPayment(o)
+	if issues, _ := e.fake.Counts(); issues != 1 {
+		t.Fatal("the waiting copy asked for evidence", issues)
+	}
+
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	child.Wait()
+	e.svc.LockWait = 10 * time.Second
+	if o := e.finish(a.TxnID, vrf); o.State != relying.StatePaid {
+		t.Fatalf("after the kill: %+v", o)
+	}
+	e.wantPayments(1)
+}
+
+// A copy that is alive but stuck loses the lock when its lease runs out, and
+// cannot pay a second time when it wakes.
+func TestStuckCopyLosesTheLock(t *testing.T) {
+	e := newEnv(t)
+	stuck := e.copyOfService()
+	stuck.LockLease = time.Second
+	reached, release := make(chan struct{}), make(chan struct{})
+	e.fake.IssueStatus = func(attempt int) (int, string) {
+		if attempt == 1 {
+			close(reached)
+			<-release
+		}
+		return 0, ""
+	}
+	a, vrf := e.begin()
+	late := make(chan *relying.Outcome)
+	go func() {
+		o, err := stuck.Finish(context.Background(), a.TxnID, vrf)
+		if err != nil {
+			t.Error(err)
+		}
+		late <- o
+	}()
+	<-reached
+	o := e.finish(a.TxnID, vrf)
+	if o.State != relying.StatePaid {
+		t.Errorf("the other copy: %+v", o)
+	}
+	close(release)
+	if o := <-late; o == nil || o.State == relying.StatePaid {
+		t.Errorf("the stuck copy: %+v", o)
+	}
+	e.wantPayments(1)
 }

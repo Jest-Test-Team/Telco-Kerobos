@@ -11,7 +11,7 @@ import (
 	"log/slog"
 	"regexp"
 	"slices"
-	"sync"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -81,7 +81,10 @@ type Outcome struct {
 }
 
 type Service struct {
-	Pool     *pgxpool.Pool
+	Pool *pgxpool.Pool
+	// Locks holds only the per-payment locks. It is a pool of its own, so that
+	// attempts holding a lock never wait for each other's connections.
+	Locks    *pgxpool.Pool
 	Client   *telcoguard.Client
 	Verifier *evidence.Verifier
 
@@ -95,39 +98,87 @@ type Service struct {
 	RetryPause    time.Duration // between evidence requests answered 503
 	KeyRetryPause time.Duration // between tries to fetch the keys; 1 s if zero
 
-	mu    sync.Mutex
-	locks map[string]*txnLock
+	// LockLease is how long PostgreSQL lets a copy that says nothing keep a
+	// lock; 90 s if zero, longer than any attempt takes. LockWait is how long
+	// finish waits for another attempt; 30 s if zero.
+	LockLease, LockWait time.Duration
 }
 
-type txnLock struct {
-	sync.Mutex
-	users int
+const (
+	defaultLockLease = 90 * time.Second
+	defaultLockWait  = 30 * time.Second
+	lockPoll         = 50 * time.Millisecond
+)
+
+// leased makes PostgreSQL end tx, and so free its locks, if this copy stops
+// talking to it.
+func (s *Service) leased(ctx context.Context, tx pgx.Tx) error {
+	lease := s.LockLease
+	if lease == 0 {
+		lease = defaultLockLease
+	}
+	_, err := tx.Exec(ctx, `SELECT set_config('idle_in_transaction_session_timeout', $1, true)`,
+		strconv.FormatInt(lease.Milliseconds(), 10))
+	return err
 }
 
-// lock lets one finish at a time work on a payment, so that concurrent requests
-// do not supersede each other's evidence. The database, not this lock, is what
-// keeps the payment from happening twice.
-func (s *Service) lock(txnID string) (unlock func()) {
-	s.mu.Lock()
-	if s.locks == nil {
-		s.locks = map[string]*txnLock{}
+var errBusy = errors.New("another finish attempt for this payment is still running")
+
+// lock lets one finish attempt at a time work on a payment, across all copies of
+// the service, so that they do not replace each other's evidence. It is an
+// advisory lock held by an otherwise idle transaction: a copy that exits loses
+// it with its connection, and one that hangs loses it after the lease. The
+// conditional updates in consume, not this lock, are what keep the payment from
+// happening twice.
+func (s *Service) lock(ctx context.Context, txnID string) (unlock func(), err error) {
+	wait := s.LockWait
+	if wait == 0 {
+		wait = defaultLockWait
 	}
-	l := s.locks[txnID]
-	if l == nil {
-		l = &txnLock{}
-		s.locks[txnID] = l
-	}
-	l.users++
-	s.mu.Unlock()
-	l.Lock()
-	return func() {
-		l.Unlock()
-		s.mu.Lock()
-		if l.users--; l.users == 0 {
-			delete(s.locks, txnID)
+	waiting, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	for {
+		tx, got, err := s.tryLock(waiting, txnID)
+		if got {
+			return func() {
+				done, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				_ = tx.Rollback(done) // fails only if the lock is already gone
+			}, nil
 		}
-		s.mu.Unlock()
+		if err == nil {
+			select {
+			case <-waiting.Done():
+			case <-time.After(lockPoll):
+				continue
+			}
+		}
+		if ctx.Err() == nil && waiting.Err() != nil {
+			return nil, errBusy
+		}
+		if err == nil {
+			err = ctx.Err()
+		}
+		return nil, err
 	}
+}
+
+// tryLock does not wait in the database, so a waiting attempt holds no
+// connection between tries.
+func (s *Service) tryLock(ctx context.Context, txnID string) (pgx.Tx, bool, error) {
+	tx, err := s.Locks.Begin(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	var got bool
+	if err = s.leased(ctx, tx); err == nil {
+		err = tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))`, txnID).Scan(&got)
+	}
+	if err != nil || !got {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return nil, false, err
+	}
+	return tx, true, nil
 }
 
 var (
@@ -231,7 +282,15 @@ func (s *Service) Finish(ctx context.Context, txnID, verificationID string) (*Ou
 	if !vrfRe.MatchString(verificationID) {
 		return nil, fmt.Errorf("%w: verification_id has the wrong form", errInput)
 	}
-	defer s.lock(txnID)()
+	unlock, err := s.lock(ctx, txnID)
+	if errors.Is(err, errBusy) {
+		// Not recorded: the running attempt's outcome is the one to keep.
+		return outcome(txnID, StateNotPaid, "Nothing was paid by this request: another attempt is still running. Ask again."), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	a, err := s.Action(ctx, txnID)
 	if err != nil {
@@ -374,6 +433,9 @@ func (s *Service) Settle(ctx context.Context, txnID, verificationID, nonce strin
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	if err := s.leased(ctx, tx); err != nil {
+		return nil, err
+	}
 
 	a, err = loadAction(ctx, tx, txnID, true)
 	if err != nil {

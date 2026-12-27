@@ -90,9 +90,14 @@ TELCOGUARD_URL=http://127.0.0.1:8080 TELCOGUARD_WEB_API_KEY=tg_... go run ./cmd/
 
 ## Limits
 
-- One payment is made at most once, however many instances run: the database decides. Within one instance
-  concurrent `finish` calls wait for each other; two instances could replace each other's evidence, and then
-  nobody is paid and `finish` must be called again.
+- One payment is made at most once, however many copies run: the database decides.
+- One `finish` at a time works on a payment, across all copies on one database, so they do not replace each
+  other's evidence. Another `finish` waits up to 30 s, then answers `not_paid` ("another attempt is still
+  running") without doing anything; call it again.
+- The lock is freed when the attempt ends or its copy exits. A copy that hangs, or is cut off from the database
+  without the connection closing, keeps it until PostgreSQL ends the idle session after 90 s.
+- Waiting does not save evidence: if an attempt ends without paying, each `finish` that runs after it asks for
+  new evidence, and after 3 the payment is dropped.
 - If the commit fails after online verify accepted the token, the person verifies again.
 - `manual_review` is not polled by the service: call `finish` again later.
 - Specification points found while building this are in `SPEC-FINDINGS.md`.
