@@ -1,0 +1,157 @@
+name: checks
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push to a pull request cancels the older run. Runs on main are never cancelled or replaced.
+  group: checks-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  service:
+    name: Service
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The go command fetches this toolchain and checks it against the Go checksum database.
+      - name: Use the Go toolchain from go.mod
+        working-directory: services
+        run: |
+          toolchain=$(awk '$1 == "toolchain" { print $2 }' go.mod)
+          test -n "$toolchain"
+          echo "GOTOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+      # The runner has an older PostgreSQL only. apt checks the packages against the signed PostgreSQL repository.
+      - name: Install PostgreSQL 17
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-17
+          echo "PG_BIN=/usr/lib/postgresql/17/bin" >> "$GITHUB_ENV"
+      - name: Verify modules
+        working-directory: services
+        run: go mod verify
+      - name: go.mod and go.sum are tidy
+        working-directory: services
+        run: go mod tidy -diff
+      # vet with and without the demo tag, race tests on PostgreSQL 17, and the NoDemo test.
+      - name: Vet and test
+        run: services/scripts/test.sh
+
+  web:
+    name: Web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    # The browsers for the end-to-end tests come from this image. Its version must match @playwright/test.
+    container:
+      image: mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199
+      options: --ipc=host
+    defaults:
+      run:
+        working-directory: web
+    env:
+      PNPM_VERSION: 11.29.1
+      PNPM_SHA512: c13adfdbf6ba9addb9714ca4dc9538819d49c16ed3f142ff1d509c259df825378f6884aa6c673b0c67ded5d08e7ca5e052393a4d638f72ef3981472989836c73
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install pnpm
+        run: |
+          test "$(node -p 'require("./package.json").packageManager')" = "pnpm@$PNPM_VERSION"
+          corepack enable
+          corepack install --global "pnpm@$PNPM_VERSION+sha512.$PNPM_SHA512"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test:unit
+      - run: pnpm build
+      - run: pnpm test:e2e
+
+  contract:
+    name: API contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the validator
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --require-hashes --only-binary=:all: -r .github/requirements/openapi.txt
+      - name: Validate docs/api/openapi.yaml
+        run: '"$RUNNER_TEMP/venv/bin/openapi-spec-validator" docs/api/openapi.yaml'
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install gitleaks
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSfL -o gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "$GITLEAKS_SHA256  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+      # Every commit behind the checked-out one, including what merge commits change.
+      - name: Scan the history
+        run: '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner --verbose --log-opts="--full-history --diff-merges=first-parent HEAD"'
+
+  # demo-relying is its own Go module. Until the folder is there, this job says that nothing was tested.
+  demo-relying:
+    name: Demo relying service
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Look for demo-relying
+        id: look
+        run: |
+          if [ -d demo-relying ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning title=demo-relying NOT RUN::There is no demo-relying folder, so none of its tests ran."
+            echo "**demo-relying: NOT RUN.** The folder does not exist." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Install PostgreSQL 17
+        if: steps.look.outputs.present == 'true'
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-17
+          echo "PG_BIN=/usr/lib/postgresql/17/bin" >> "$GITHUB_ENV"
+      - name: Verify, vet and test
+        if: steps.look.outputs.present == 'true'
+        working-directory: demo-relying
+        run: |
+          GOTOOLCHAIN=$(awk '$1 == "toolchain" { print $2 }' go.mod)
+          test -n "$GOTOOLCHAIN"
+          export GOTOOLCHAIN
+          go mod verify
+          go mod tidy -diff
+          go vet ./...
+          go test -race -count=1 ./...

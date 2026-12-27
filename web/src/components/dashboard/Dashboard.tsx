@@ -4,7 +4,7 @@ import { useLocale, useTranslations } from 'next-intl'
 import { usePathname, useSearchParams } from 'next/navigation'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { operatorApi } from '@/lib/operator-api'
-import { countdown, useNow } from '@/lib/time'
+import { countdown, moment, NEVER, since, useNow, type Moment } from '@/lib/time'
 import type { OperatorReply, SessionView } from '@/shared/operator'
 import { ErrorText, Heading, Live } from '../ui'
 import { CaseDetail } from './CaseDetail'
@@ -15,7 +15,7 @@ import { Icon, Placeholders, useTimes } from './parts'
 type Outcome = 'failed' | 'old' | 'no_access' | 'too_many' | 'unavailable'
 type Auth =
   | { kind: 'loading' }
-  | { kind: 'in'; session: SessionView; offset: number }
+  | { kind: 'in'; session: SessionView; serverTime: number; readAt: Moment }
   | { kind: 'out'; why: 'none' | 'chosen' | 'ended' | 'endedDeciding' }
   | { kind: 'no_access' }
   | { kind: 'unavailable'; notImplemented: boolean }
@@ -34,7 +34,7 @@ export function Dashboard() {
   const now = useNow()
   const authRef = useRef(auth)
   authRef.current = auth
-  const lastCheck = useRef(0)
+  const lastCheck = useRef(NEVER)
 
   const base = `/${locale}/dashboard`
   const id = /\/dashboard\/(vrf_[0-9a-f]{32})$/.exec(pathname)?.[1]
@@ -42,7 +42,7 @@ export function Dashboard() {
   const rest = pathname.replace(/^\/[^/]+\/dashboard\/?/, '')
 
   const signedIn = useCallback((session: SessionView) => {
-    setAuth({ kind: 'in', session, offset: Date.parse(session.server_time) - Date.now() })
+    setAuth({ kind: 'in', session, serverTime: Date.parse(session.server_time), readAt: moment() })
   }, [])
 
   const endSession = useCallback((why: 'ended' | 'endedDeciding') => {
@@ -53,7 +53,7 @@ export function Dashboard() {
   /** Reads who is signed in. A background read does not count as activity. */
   const readSession = useCallback(
     async (background: boolean) => {
-      lastCheck.current = Date.now()
+      lastCheck.current = moment()
       const reply = await operatorApi<SessionView>('GET', 'session', { background })
       if (reply.ok) signedIn(reply.data)
       else if (reply.problem.code === 'unauthorized') {
@@ -92,7 +92,8 @@ export function Dashboard() {
   }, [readSession])
 
   const session = auth.kind === 'in' ? auth.session : undefined
-  const serverNow = now + (auth.kind === 'in' ? auth.offset : 0)
+  // The service's time: what it last said, plus the time passed here. `now` only makes the page tick.
+  const serverNow = auth.kind === 'in' ? auth.serverTime + since(auth.readAt) : now
   const endsAt = session ? Math.min(Date.parse(session.idle_expires_at), Date.parse(session.absolute_expires_at)) : Infinity
   const endingSoon = endsAt - serverNow <= WARN_MS
   const atLimit = session ? Date.parse(session.absolute_expires_at) <= Date.parse(session.idle_expires_at) : false
@@ -101,7 +102,7 @@ export function Dashboard() {
     if (!session) return
     // The service decides when the session has ended; we only ask more often as the time comes near.
     const due = serverNow >= endsAt ? 2000 : CHECK_MS
-    if (now - lastCheck.current >= due && document.visibilityState === 'visible') void readSession(true)
+    if (since(lastCheck.current) >= due && document.visibilityState === 'visible') void readSession(true)
   }, [now, serverNow, endsAt, session, readSession])
 
   useEffect(() => {

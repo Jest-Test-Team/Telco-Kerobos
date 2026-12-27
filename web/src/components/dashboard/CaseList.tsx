@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Case, CasePage, OperatorProblem } from '@/shared/operator'
 import { STATUSES } from '@/shared/types'
 import { Heading, Live, Masked } from '../ui'
+import { moment, NEVER, since } from '@/lib/time'
 import { useDash } from './context'
 import { Icon, Link, LoadFailed, Placeholders, statusKey, useTimes } from './parts'
 
@@ -22,12 +23,12 @@ export function CaseList({ view }: { view: 'all' | 'waiting' }) {
   const [problem, setProblem] = useState<OperatorProblem>()
   const [busy, setBusy] = useState(true)
   const latest = useRef(0)
-  const loadedAt = useRef(0)
+  const loadedAt = useRef(NEVER)
 
   const load = useCallback(
     async (background: boolean) => {
       const turn = ++latest.current
-      loadedAt.current = Date.now()
+      loadedAt.current = moment()
       if (!background) setBusy(true)
       const query = new URLSearchParams(waiting ? { review_state: 'pending', sort: 'longest_waiting' } : { sort: 'newest' })
       if (!waiting && status) query.set('status', status)
@@ -53,7 +54,7 @@ export function CaseList({ view }: { view: 'all' | 'waiting' }) {
 
   // The queue refreshes by itself while it can be seen. These reads are marked, so they keep nobody signed in.
   useEffect(() => {
-    if (waiting && document.visibilityState === 'visible' && Date.now() - loadedAt.current >= REFRESH_MS) void load(true)
+    if (waiting && document.visibilityState === 'visible' && since(loadedAt.current) >= REFRESH_MS) void load(true)
   }, [serverNow, waiting, load])
 
   const tabs = (
