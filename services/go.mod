@@ -7,6 +7,7 @@ toolchain go1.27.5
 require (
 	github.com/jackc/pgx/v5 v5.14.1
 	github.com/nyaruka/phonenumbers v1.8.1
+	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	go.yaml.in/yaml/v3 v3.0.6
 )
 

@@ -13,6 +13,7 @@ import (
 	"github.com/nyaruka/phonenumbers"
 
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/evidence"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/policy"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider/mock"
 )
@@ -184,6 +185,7 @@ func (s *Service) Start(ctx context.Context, p Principal, r StartRequest) (*View
 	}
 	var allowed []string
 	var window int
+	var mismatchDenies bool
 	err = s.tx(ctx, p.TenantID, func(tx pgx.Tx) error {
 		var known bool
 		if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM tg.audiences WHERE tenant_id=$1 AND audience=$2)",
@@ -209,6 +211,7 @@ func (s *Service) Start(ctx context.Context, p Principal, r StartRequest) (*View
 		if len(allowed) == 0 {
 			return invalid("no requested method is allowed for this purpose")
 		}
+		mismatchDenies = rules.MismatchOutcome == policy.Deny
 		if err := tx.QueryRow(ctx, "SELECT sim_swap_window_hours FROM tg.tenants WHERE tenant_id=$1", p.TenantID).Scan(&window); err != nil {
 			return err
 		}
@@ -265,10 +268,13 @@ func (s *Service) Start(ctx context.Context, p Principal, r StartRequest) (*View
 			return n.VerifyNumber(ctx, provider.NetworkOp{Target: target, Authorization: deref(r.NetworkAuthorization)})
 		}, provider.NetworkResult{Result: "unavailable", Reason: "timeout", Source: n.ID(), Environment: n.Environment()})
 		network = &res
-		if res.Result == "confirmed" {
-			got := s.checkSim(ctx, target, window)
-			sim = &got
-		}
+	}
+	// The SIM swap check is made at start for every method, unless the network answer alone already ends it.
+	confirmed := network != nil && network.Result == "confirmed"
+	canSend := slices.Contains(allowed, "sms_otp") || slices.Contains(allowed, "voice_otp")
+	if confirmed || canSend && !(mismatchDenies && network != nil && network.Result == "not_confirmed") {
+		got := s.checkSim(ctx, target, window)
+		sim = &got
 	}
 
 	// the request may be out of time; what was learnt is still written
@@ -344,17 +350,21 @@ func (s *Service) afterNetwork(ctx context.Context, tx pgx.Tx, v *verification, 
 		}
 	}
 	number := "number_verification"
+	if sim != nil {
+		v.Signals.SimSwap = sim.Signal
+	}
 	if confirmed {
 		if sim == nil {
 			return errors.New("network confirmed without a SIM swap answer")
 		}
-		v.Signals.SimSwap, v.Method = sim.Signal, &number
+		v.Method = &number
 		v.observed(sim.ObservedAt)
 		v.observed(&at)
 		return s.decide(ctx, tx, v, false, true, at)
 	}
 	canSend := slices.Contains(v.Methods, "sms_otp") || slices.Contains(v.Methods, "voice_otp")
-	if err := s.decide(ctx, tx, v, true, false, at); err != nil || !v.inProgress() {
+	// Possession is not proven: a detection, remembered or new, or the tenant's own rule, can end it here.
+	if err := s.decide(ctx, tx, v, sim == nil, false, at); err != nil || !v.inProgress() {
 		return err
 	}
 	if canSend {
