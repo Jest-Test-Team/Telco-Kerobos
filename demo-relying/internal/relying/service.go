@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"demo-relying/internal/evidence"
@@ -34,6 +35,7 @@ const (
 	StateWaiting     = "waiting"      // verification not finished; nothing done
 	StateNotPaid     = "not_paid"     // a check failed or could not be answered
 	StateDropped     = "dropped"      // start again with a new payment
+	StateUnknown     = "unknown"      // the payment could not be read; it may or may not be paid
 )
 
 // Status of each check, as shown.
@@ -78,6 +80,20 @@ type Outcome struct {
 	Message string        `json:"message"`
 	Offline OfflineResult `json:"offline_check"`
 	Online  OnlineResult  `json:"online_verify"`
+}
+
+// MarshalJSON leaves pretend_payment_done out when the state is unknown: false
+// would say that nothing was paid.
+func (o Outcome) MarshalJSON() ([]byte, error) {
+	type plain Outcome
+	v := struct {
+		plain
+		Paid *bool `json:"pretend_payment_done,omitempty"`
+	}{plain: plain(o)}
+	if o.State != StateUnknown {
+		v.Paid = &o.Paid
+	}
+	return json.Marshal(v)
 }
 
 type Service struct {
@@ -216,27 +232,59 @@ func outcome(txnID, state, message string) *Outcome {
 		Offline: OfflineResult{Status: CheckNotRun}, Online: OnlineResult{Status: CheckNotAsked}}
 }
 
-// record keeps the latest outcome so that both results can be shown again. The
-// outcome of the call that paid is never overwritten.
+// record keeps the latest outcome so that both results can be shown again, and
+// returns what to answer. The outcome of the call that paid is never
+// overwritten. An outcome that paid nothing is stored only while the payment is
+// still as the outcome says; if no row changes, another attempt has moved the
+// payment on, and its real state is the answer.
 func (s *Service) record(ctx context.Context, o *Outcome) *Outcome {
+	if o.State == StateUnknown {
+		return o
+	}
+	var tag pgconn.CommandTag
 	b, err := json.Marshal(o)
 	if err == nil {
-		_, err = s.Pool.Exec(context.WithoutCancel(ctx), `UPDATE pending_actions SET last_outcome = $2
-			WHERE txn_id = $1 AND (done_at IS NULL OR $3)`, o.TxnID, b, o.State == StatePaid)
+		tag, err = s.Pool.Exec(context.WithoutCancel(ctx), `UPDATE pending_actions SET last_outcome = $2
+			WHERE txn_id = $1 AND ($3 OR (done_at IS NULL AND (dropped_at IS NULL OR $4)))`,
+			o.TxnID, b, o.State == StatePaid, o.State == StateDropped)
 	}
 	if err != nil {
 		slog.Error("could not record the outcome", "txn_id", o.TxnID, "error", err)
+	}
+	if o.State == StatePaid || (err == nil && tag.RowsAffected() == 1) {
+		return o
+	}
+	return s.current(ctx, o)
+}
+
+// current checks an outcome that paid nothing against the stored payment. It
+// returns the stored state if the payment is closed otherwise than o says, o if
+// it is not, and an unknown outcome if the payment cannot be read.
+func (s *Service) current(ctx context.Context, o *Outcome) *Outcome {
+	a, err := s.Action(context.WithoutCancel(ctx), o.TxnID)
+	if err != nil {
+		slog.Error("could not read the payment", "txn_id", o.TxnID, "error", err)
+		u := outcome(o.TxnID, StateUnknown, "The outcome is unknown: the payment could not be read. Read the payment again before starting another.")
+		u.Offline, u.Online = o.Offline, o.Online
+		return u
+	}
+	if c := closed(a); c != nil && c.State != o.State {
+		return c
 	}
 	return o
 }
 
 func (s *Service) drop(ctx context.Context, txnID, reason string) *Outcome {
-	_, err := s.Pool.Exec(context.WithoutCancel(ctx), `UPDATE pending_actions SET dropped_at = now(), drop_reason = $2
+	tag, err := s.Pool.Exec(context.WithoutCancel(ctx), `UPDATE pending_actions SET dropped_at = now(), drop_reason = $2
 		WHERE txn_id = $1 AND done_at IS NULL AND dropped_at IS NULL`, txnID, reason)
 	if err != nil {
 		slog.Error("could not drop the payment", "txn_id", txnID, "error", err)
 	}
-	return outcome(txnID, StateDropped, "Nothing was paid: "+reason+". Start again with a new payment.")
+	if err == nil && tag.RowsAffected() == 1 {
+		return outcome(txnID, StateDropped, "Nothing was paid: "+reason+". Start again with a new payment.")
+	}
+	// Paid or dropped by another attempt, or the update failed.
+	return s.current(ctx, outcome(txnID, StateNotPaid, "Nothing was paid: "+reason+", but the payment could not be marked dropped. Ask again."))
 }
 
 // closed reports the outcome for a payment that can no longer change, or nil.
@@ -256,6 +304,13 @@ func closed(a *Action) *Outcome {
 
 var errConflict = errors.New("another verification is already stored for this payment")
 
+// closedError refuses a change to a payment that can no longer change. It
+// counts as errConflict.
+type closedError string
+
+func (e closedError) Error() string        { return string(e) }
+func (e closedError) Is(target error) bool { return target == errConflict }
+
 // SetVerification stores the verification made for a payment, when it is
 // created. It is stored once, and Finish accepts no other (architecture 4.4):
 // a result does not say which transaction it belongs to.
@@ -269,8 +324,14 @@ func (s *Service) SetVerification(ctx context.Context, txnID, verificationID str
 	if err != nil || tag.RowsAffected() == 1 {
 		return err
 	}
-	if _, err := s.Action(ctx, txnID); err != nil {
+	a, err := s.Action(ctx, txnID)
+	switch {
+	case err != nil:
 		return err
+	case a.DoneAt != nil:
+		return closedError("the pretend payment was already made")
+	case a.DroppedAt != nil:
+		return closedError("the payment was dropped")
 	}
 	return errConflict
 }
@@ -329,10 +390,11 @@ func (s *Service) Finish(ctx context.Context, txnID, verificationID string) (*Ou
 	tag, err := s.Pool.Exec(ctx, `UPDATE pending_actions SET nonce = $3
 		WHERE txn_id = $1 AND verification_id = $2 AND done_at IS NULL AND dropped_at IS NULL`, txnID, verificationID, nonce)
 	if err != nil {
-		return nil, err
+		slog.Error("could not store the nonce", "txn_id", txnID, "error", err)
+		return s.current(ctx, outcome(txnID, StateNotPaid, "Nothing was paid: the evidence request could not be stored. Ask again.")), nil
 	}
 	if tag.RowsAffected() != 1 {
-		return outcome(txnID, StateNotPaid, "Nothing was paid: the payment changed while it was being checked."), nil
+		return s.current(ctx, outcome(txnID, StateNotPaid, "Nothing was paid: the payment changed while it was being checked.")), nil
 	}
 
 	token, err := s.issue(ctx, a, verificationID, nonce, res.Evidence.CollectBy)
@@ -474,7 +536,9 @@ func (s *Service) Settle(ctx context.Context, txnID, verificationID, nonce strin
 		o := notPaid(online, "online verify refused the evidence.")
 		if slices.Contains(online.Reasons, "evidence_blocked") {
 			d := s.drop(ctx, txnID, "TelcoGuard blocked the evidence")
-			d.Offline, d.Online = offline, online
+			if d.State != StateAlreadyPaid { // which shows the checks of the call that paid
+				d.Offline, d.Online = offline, online
+			}
 			return s.record(ctx, d), nil
 		}
 		return s.record(ctx, o), nil

@@ -88,7 +88,7 @@ TELCOGUARD_URL=http://127.0.0.1:8080 TELCOGUARD_WEB_API_KEY=tg_... go run ./cmd/
 |---|---|---|
 | `POST /payments` | `{"amount_minor":12500,"currency":"GBP","payee":"merchant_ref_42"}` | the `transaction`, `purpose` and `audience` to start the verification with |
 | `POST /payments/{txn_id}/verification` | `{"verification_id":"vrf_..."}` | stored once, when the verification is created; another one gets `409` |
-| `POST /payments/{txn_id}/finish` | `{"verification_id":"vrf_..."}` | `state` (`paid`, `already_paid`, `waiting`, `not_paid`, `dropped`), `offline_check`, `online_verify`, each with a `status`; only the stored verification is accepted |
+| `POST /payments/{txn_id}/finish` | `{"verification_id":"vrf_..."}` | `state` (`paid`, `already_paid`, `waiting`, `not_paid`, `dropped`, `unknown`), `offline_check`, `online_verify`, each with a `status`; only the stored verification is accepted |
 | `GET /payments/{txn_id}` | | a page with both results |
 
 ## Limits
@@ -102,5 +102,8 @@ TELCOGUARD_URL=http://127.0.0.1:8080 TELCOGUARD_WEB_API_KEY=tg_... go run ./cmd/
 - Waiting does not save evidence: if an attempt ends without paying, each `finish` that runs after it asks for
   new evidence, and after 3 the payment is dropped.
 - If the commit fails after online verify accepted the token, the person verifies again.
+- An attempt that lost its lock reads the payment again before it answers, so it reports a payment made by
+  another attempt as `already_paid`. If the payment cannot be read, the answer is `unknown`, without
+  `pretend_payment_done`: read the payment again before starting a new one.
 - `manual_review` is not polled by the service: call `finish` again later.
 - Specification points found while building this are in `SPEC-FINDINGS.md`.

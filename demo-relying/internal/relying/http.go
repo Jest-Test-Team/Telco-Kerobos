@@ -56,7 +56,7 @@ func reply(w http.ResponseWriter, status int, v any) {
 }
 
 func replyError(w http.ResponseWriter, err error) {
-	status, msg := http.StatusInternalServerError, "internal error; nothing was paid by this request"
+	status, msg := http.StatusInternalServerError, "internal error; the outcome is unknown. Read the payment before starting another."
 	switch {
 	case errors.Is(err, errInput):
 		status, msg = http.StatusBadRequest, err.Error()
@@ -147,6 +147,10 @@ func (s *Service) handleShow(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		replyError(w, err)
 		return
+	}
+	// If the paying call's outcome could not be stored, an older one remains.
+	if a.DoneAt != nil && a.LastOutcome != nil && a.LastOutcome.State != StatePaid {
+		a.LastOutcome = nil
 	}
 	status := "Not paid."
 	switch {
