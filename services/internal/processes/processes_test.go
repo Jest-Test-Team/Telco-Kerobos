@@ -44,6 +44,12 @@ func (c cleaning) Run() int {
 	return c.m.Run()
 }
 
+// How the service is built and seeded here; the load run changes both.
+var (
+	buildTags   = "demo crashtest"
+	tenantNames = []string{"demo-a", "demo-b"}
+)
+
 // build makes the service with the demo inbox and the crash points, which no other build has.
 func build(t *testing.T) string {
 	binary.Do(func() {
@@ -51,7 +57,7 @@ func build(t *testing.T) string {
 			return
 		}
 		binary.path = filepath.Join(binary.dir, "telcoguard")
-		args := []string{"build", "-tags", "demo crashtest", "-o", binary.path}
+		args := []string{"build", "-tags", buildTags, "-o", binary.path}
 		if raceEnabled {
 			args = append(args, "-race")
 		}
@@ -99,7 +105,7 @@ func newCluster(t *testing.T) *cluster {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.tenants, err = seed.Run(context.Background(), cfg, ring, "demo-a", "demo-b"); err != nil {
+	if c.tenants, err = seed.Run(context.Background(), cfg, ring, tenantNames...); err != nil {
 		t.Fatal(err)
 	}
 	demo, err := os.ReadFile("../../config/demo.yaml")

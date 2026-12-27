@@ -82,11 +82,47 @@ later verifications of the number are denied too. Use a fresh number, or a fresh
 | `code_expires_quickly` | codes live 10 s |
 | `verification_expires_quickly` | the verification lives 20 s |
 | `sms_unavailable`, `voice_unavailable` | that channel definitely does not send (503) |
+| `rate_limited` | the start itself answers 429, `limit_scope: ip`, retry in 300 s |
+| `code_cooldown` | a code is sent; for 15 minutes from then, submitting or resending on this verification answers 429 `code_checks` |
 | `send_ambiguous` | the send outcome is unknown |
 
 Only four cases per `initiator_ref` or `session_binding`, and ten per end-user address, may wait for review at
 once. The next one ends `unavailable` with `review_queue_full`. Cases leave the queue when they expire, so vary
 those values when you make many.
+
+## Limits and tenants
+
+Every limit of the contract's "Rate limits", "Wrong codes" and "Spend caps" sections is counted in Postgres, so any
+number of service processes on one database share it. Without the database, or if a counter cannot be read or
+written, the answer is 503 and nothing is sent. An IPv4 address counts by itself and an IPv6 address by its /64,
+for the caller and for `end_user_ip`.
+
+- The caller address is the TCP peer. A trusted proxy's forwarded address is not read, so behind a proxy all
+  callers count as one.
+- Caps, prices and the kill switch are rows in `tg.budgets` and `tg.prices`; `demo-seed` sets them. The kill switch
+  is `UPDATE tg.budgets SET kill_switch = true WHERE budget_id = '*'` (or a tenant id); it answers 503.
+- Values the contract leaves open, chosen here: each country may use 50% of a tenant's 24 h cap (over it: 429,
+  `limit_scope: destination`); a number range is the number without its last four digits, and its velocity
+  thresholds are columns of `tg.tenants`; a destination without a price answers 422 `unsupported_number`.
+- Alarms (elevated mode, spend at 50% and 80%, velocity, a late audit partition) are rows in `tg.alarms` and one
+  log line each. Nothing sends them anywhere.
+
+## Retrying after a crash
+
+An idempotency key is held by one attempt under a 30 s lease. After the lease, a retry takes the key over and runs
+the operation again; what must not happen twice (a verification, a send, an accepted code, evidence, a count) is
+found and not repeated. A send that may have reached the provider is never sent again and answers
+`delivery: unknown`. The rule and why it is safe: `../docs/postgres.md` section 5.6.
+
+## Load test
+
+```sh
+scripts/load.sh            # 60 s at 100 verification operations per second
+scripts/load.sh 15m 50     # 15 minutes at 50 per second
+scripts/load.sh timing     # known against unknown numbers, 1,000 samples each
+```
+
+It starts its own PostgreSQL (port 55434, or `TG_LOAD_PGPORT`) and two service processes on it, and removes them.
 
 ## Not in this build
 
@@ -96,28 +132,19 @@ These fail clearly and never look as if they worked.
 | --- | --- | --- |
 | Every `/v1/operator/...` route | 501 with problem code `service_unavailable`. **Temporary:** the contract has no 501; this goes away when the routes are built | 3 |
 | `POST /v1/provider-callbacks/{adapter_id}`, every adapter | 404 | 4 |
-| `demo_scenario` `rate_limited`, `code_cooldown` | 400 naming the phase | 2 |
 | `demo_scenario` `review_queue_full` | 400 naming the phase | 3 |
 | `demo_scenario` `check_outcome_unknown` | 400 naming the phase | later (provider-checked codes) |
 
-Also not built: source and address rate limits, the per-number limit on `/v1/sim-swap/check`, cooldown and spend
-cap administration, review alarms, and outbox delivery (review events are written and not consumed).
+Also not built or not covered:
 
-Known gaps, planned for phase 2:
-
-- The 60 s wait between codes counts per verification, not per phone number as the contract says. Two verifications
-  of the same number can each send a code at once. Builds listen on loopback only until this and the other limits
-  are done.
-- If the service stops between finishing a request and saving its answer, that idempotency key stays in progress:
-  a retry with it answers 409 for up to 24 hours. Use a new key.
-- A third send of a code to one number within an hour from one session is accepted; the contract's share for a
-  session is two. The screen test `a third send within the hour from one session is refused` in
-  `web/tests/real/screens.spec.ts` therefore fails, in `en` and in `zh-Hant-TW`.
-- An 11th start within 10 minutes from one end-user address is accepted; the contract allows ten. The screen test
-  `too many starts from one address` in the same file therefore fails, in `en` and in `zh-Hant-TW`.
-
-Already active although planned later: idempotency keys, the 60 s wait and the two-send limit, the number's
-cooldown after wrong codes, and the review queue cap and shares.
+- Administration of cooldowns, caps and prices other than by SQL; delivery of review events (written, not consumed)
+  and review queue alarms.
+- Dropping or archiving old audit partitions (they are only created ahead).
+- `resend_available_at` reflects this verification's sends only; another verification of the same number can make
+  the send answer 429 with a later time.
+- A counter table that was emptied, not lost, cannot be told from a quiet day.
+- The global cap is not checked against the sum of the tenants' caps; `demo-seed` sets it high enough.
+- Builds listen on loopback only, until phase 2 is accepted.
 
 ## Dependencies
 
