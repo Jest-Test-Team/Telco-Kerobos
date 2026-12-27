@@ -7,6 +7,7 @@ import { createHash, randomBytes, randomInt } from 'node:crypto'
 import type { Gap, HistoryEntry, Signal, SignalName } from '../../shared/operator.ts'
 import type { Upstream, UpstreamRequest, UpstreamResponse } from '../upstream.ts'
 import { OperatorStandIn } from './operator.ts'
+import { supportReference } from './reference.ts'
 
 type Channel = 'sms' | 'voice'
 type Dict = Record<string, unknown>
@@ -296,7 +297,7 @@ export class StandIn {
       binding: String(body['session_binding']),
       scenario,
       masked: mask(parsed.e164),
-      reference: `TG-${randomBytes(3).toString('hex').toUpperCase()}`,
+      reference: supportReference(),
       tenant: TENANT,
       createdAt: now,
       initiatorRef: String(body['initiator_ref']),

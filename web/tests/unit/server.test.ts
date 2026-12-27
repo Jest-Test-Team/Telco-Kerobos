@@ -5,7 +5,7 @@ import { ContractError, sanitiseProblem, sanitiseView } from '../../src/server/s
 const view = {
   verification_id: `vrf_${'0'.repeat(32)}`, status: 'code_available', next_actions: ['send_sms'], phone_masked: '+44 ••••••• 123',
   method: null, network_check: { result: 'unavailable', reason: 'timeout' }, expires_at: '2026-12-27T10:15:00Z',
-  server_time: '2026-12-27T10:00:00Z', support_reference: 'TG-1', provider_mode: 'mock',
+  server_time: '2026-12-27T10:00:00Z', support_reference: 'TG-7F3K2Q', provider_mode: 'mock',
 }
 
 describe('which service answers is set by configuration only', () => {

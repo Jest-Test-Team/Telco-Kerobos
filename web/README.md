@@ -64,7 +64,11 @@ The browser tests run the verification screens in one worker and the dashboard i
 worker with its own servers. Ports start at 3610; set `TG_TEST_PORTS` if they are taken, and `TG_WORKERS`
 (default 3) to use fewer on a busy computer.
 
-Against a running phase 1 service (build first):
+Against a running phase 2 service (build first). The tests use the key `web` of tenant `demo-a`, and the key
+`relying` where a relying service would read a result. Start it from a fresh database: a run uses up about 90 of the
+500 usable test numbers, and no number is used twice against one database. The count is kept by key id in
+`.telcoguard-test-numbers/` beside the key file. Running `demo-seed` again on a used database restarts the
+count, so that too needs a fresh database.
 
 ```sh
 TG_REAL_URL=http://127.0.0.1:8080 TG_REAL_KEYS=/path/to/demo-keys.json pnpm test:real
