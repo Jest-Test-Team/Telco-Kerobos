@@ -212,6 +212,10 @@ Also not built or not covered:
 - Real identity providers and real multi-factor sign-in; a second reviewer for one case.
 - The daily check holds one tenant's whole trail in memory: 200,000 events took 1.5 s and about 180 MB more heap
   here. It is not paged.
+- A list filtered by a rare status reads the whole tenant: with 200,000 verifications, `failed` or `unavailable`
+  took 150 to 200 ms at p95 here (the default page 28 ms). An index on `(tenant_id, status, created_at DESC,
+  verification_id)` would take about 25 MB per 200,000 rows, one more write on every insert, and status updates
+  could no longer be heap-only; add it when operators use such a filter often, or a tenant grows well past this.
 - Dropping old audit partitions (they are only created ahead), object lock on the archive.
 - `resend_available_at` reflects this verification's sends only; another verification of the same number can make
   the send answer 429 with a later time.
