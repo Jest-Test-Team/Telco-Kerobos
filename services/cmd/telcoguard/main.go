@@ -1,0 +1,108 @@
+// Command telcoguard runs the TelcoGuard v1 demonstration with simulated providers.
+//
+//	telcoguard migrate
+//	telcoguard demo-seed                      (builds with -tags demo only)
+//	telcoguard serve --config config/demo.yaml
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/api"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/app"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/config"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/db"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/keys"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "telcoguard:", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: telcoguard migrate | demo-seed | serve [--config file]")
+	}
+	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	path := fs.String("config", "config/demo.yaml", "deployment file")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	cfg, err := config.Load(*path, os.Getenv)
+	if err != nil {
+		return err
+	}
+	admin, err := db.Parse(os.Getenv("TELCOGUARD_DATABASE_URL"))
+	if err != nil {
+		return err
+	}
+	switch args[0] {
+	case "migrate":
+		if err := db.Migrate(ctx, admin); err != nil {
+			return err
+		}
+		fmt.Println("schema is in place")
+		return nil
+	case "demo-seed":
+		return demoSeed(ctx, cfg, admin)
+	case "serve":
+		return serve(ctx, cfg, admin)
+	}
+	return fmt.Errorf("unknown command %q", args[0])
+}
+
+func serve(ctx context.Context, cfg *config.Config, admin *pgxpool.Config) error {
+	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	pools, err := db.Open(ctx, admin)
+	if err != nil {
+		return err
+	}
+	defer pools.Close()
+	ring, err := keys.LoadOrCreate(cfg.KeysDir)
+	if err != nil {
+		return err
+	}
+	svc := app.Service(cfg, pools, ring, log)
+	l, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return err
+	}
+	if err := config.Loopback(l.Addr().String()); err != nil {
+		l.Close()
+		return fmt.Errorf("refusing to start: %w", err)
+	}
+	server := &http.Server{Handler: (&api.API{Core: svc, Log: log}).Handler(), ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10}
+	go svc.RunSweeper(ctx)
+	failed := make(chan error, 1)
+	go func() { failed <- server.Serve(l) }()
+	log.Info("listening", "address", l.Addr().String(), "providers", "simulated", "demo_tools", demoBuild)
+	select {
+	case err := <-failed:
+		return err
+	case <-ctx.Done():
+		stop, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return server.Shutdown(stop)
+	}
+}
