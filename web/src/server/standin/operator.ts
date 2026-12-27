@@ -41,6 +41,14 @@ interface Session {
   authAt: number
 }
 
+/** The contract's answer for a reason as it was sent (`ReviewReason`), or null when it is accepted. */
+function reasonAnswer(reason: unknown): UpstreamResponse | null {
+  if (reason === undefined || reason === null) return problem(422, 'reason_required')
+  if (typeof reason !== 'string') return problem(400, 'invalid_request')
+  const wrong = reasonProblem(reason)
+  return wrong ? problem(422, wrong === 'reason_required' ? 'reason_required' : 'reason_invalid') : null
+}
+
 const hash = (value: string) => createHash('sha256').update(value).digest('base64url')
 const secret = () => randomBytes(32).toString('base64url')
 
@@ -51,6 +59,7 @@ export class OperatorStandIn {
     viewer: account('c', 'Test Viewer', 'staff_viewer', false),
   }
   readonly sessions = new Map<string, Session>()
+  private readonly disabled = new Set<AccountName>()
   private states = new Map<string, { redirectUri: string; fresh: boolean; at: number }>()
   private codes = new Map<string, { state: string; operator: AccountName; authAt: number }>()
   private standIn: StandIn
@@ -76,6 +85,12 @@ export class OperatorStandIn {
       url.searchParams.set('code', code)
     }
     return url.href
+  }
+
+  /** The administrator disables an account: all its sessions end at once, and it cannot sign in again. */
+  disable(operator: keyof OperatorStandIn['accounts']): void {
+    this.disabled.add(operator)
+    for (const [key, session] of this.sessions) if (session.operator === operator) this.sessions.delete(key)
   }
 
   knows(state: string): boolean {
@@ -165,7 +180,7 @@ export class OperatorStandIn {
       return problem(401, 'unauthorized')
     }
     if (started.fresh && signedIn.authAt < started.at - 60_000) return problem(401, 'reauth_required')
-    if (signedIn.operator === 'stranger') return problem(403, 'forbidden')
+    if (signedIn.operator === 'stranger' || this.disabled.has(signedIn.operator)) return problem(403, 'forbidden')
     const token = secret()
     const session = { operator: signedIn.operator, csrf: secret(), createdAt: now, usedAt: now, authAt: signedIn.authAt }
     this.sessions.set(hash(token), session)
@@ -322,7 +337,9 @@ export class OperatorStandIn {
 
   private decide(record: Record_, operator: Operator, body: Dict): UpstreamResponse {
     const { decision, reason, review_version: version, acknowledged_gaps: gaps = [], ...rest } = body
+    const wrongReason = reasonAnswer(reason)
     if (
+      wrongReason?.status === 400 ||
       Object.keys(rest).length || (decision !== 'approve' && decision !== 'reject') ||
       !Number.isInteger(version) || !Array.isArray(gaps)
     ) {
@@ -344,8 +361,7 @@ export class OperatorStandIn {
     }
     if (state !== 'pending') return problem(409, record.proven ? 'review_not_pending' : 'possession_not_proven')
     if (version !== record.review.version) return problem(409, 'review_version_conflict')
-    if (typeof reason !== 'string' || !reason.trim()) return problem(422, 'reason_required')
-    if (reasonProblem(reason)) return problem(422, 'reason_invalid')
+    if (wrongReason) return wrongReason
     if (decision === 'approve') {
       if (!record.proven) return problem(409, 'possession_not_proven')
       if (record.signals?.sim_swap.state === 'detected') return problem(409, 'review_not_pending')
@@ -355,21 +371,22 @@ export class OperatorStandIn {
       }
     }
     const by = operator === this.accounts.reviewer_a ? 'reviewer_a' : 'reviewer_b'
-    this.decideAs(by, record, decision, reason.trim())
+    this.decideAs(by, record, decision, (reason as string).trim())
     return { status: 200, body: this.view(record, operator, true) }
   }
 
   private block(record: Record_, operator: Operator, body: Dict): UpstreamResponse {
     const { reason, ...rest } = body
-    if (Object.keys(rest).length || typeof reason !== 'string') return problem(400, 'invalid_request')
+    const wrongReason = reasonAnswer(reason)
+    if (Object.keys(rest).length || wrongReason?.status === 400) return problem(400, 'invalid_request')
     if (record.status !== 'approved') return problem(409, 'invalid_state')
-    if (reasonProblem(reason)) return problem(422, 'reason_invalid')
+    if (wrongReason) return wrongReason
     if (!record.evidence.blockedAt) {
       record.evidence.blockedAt = this.standIn.now()
       this.standIn.log(record, {
         actor: { type: 'operator', id: operator.id, display_name: operator.name },
         decision: 'evidence_blocked',
-        reason: reason.trim(),
+        reason: (reason as string).trim(),
       })
     }
     return {

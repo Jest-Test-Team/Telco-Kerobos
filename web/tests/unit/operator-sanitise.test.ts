@@ -52,6 +52,9 @@ describe('what may reach an operator’s page', () => {
     for (const text of ['0770 090 0123', '07700-900-123', '+44 (7700) 900123', '０７７００９００１２３', '1.2.3.4.5.6']) expect(hasLongNumber(text), text).toBe(true)
     expect(reasonProblem('Ticket 12345, seen at counter 7')).toBe(null)
     expect(reasonProblem('客戶已由客服確認')).toBe(null)
+    expect(reasonProblem('Checked\u0000 by desk')).toBe('reason_nul')
+    // A full-width or small `@` is an `@` once the text is in form NFKC.
+    for (const at of ['\uFF20', '\uFE6B']) expect(reasonProblem(`mail a${at}b.example`)).toBe('reason_personal')
   })
 })
 

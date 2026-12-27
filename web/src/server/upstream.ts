@@ -23,6 +23,11 @@ export class UpstreamError extends Error {
   }
 }
 
+const upstreamError = (error: unknown) => {
+  const name = (error as { name?: unknown }).name
+  return new UpstreamError(name === 'SyntaxError' ? 'not JSON' : name === 'TimeoutError' ? 'timed out' : 'unreachable')
+}
+
 export function httpUpstream(options: {
   apiUrl: string
   apiKey: string
@@ -51,8 +56,7 @@ export function httpUpstream(options: {
         body: await response.json(),
       }
     } catch (error) {
-      const name = (error as { name?: unknown }).name
-      throw new UpstreamError(name === 'SyntaxError' ? 'not JSON' : name === 'TimeoutError' ? 'timed out' : 'unreachable')
+      throw upstreamError(error)
     }
   }
 }
@@ -72,7 +76,7 @@ export function operatorUpstream(options: { apiUrl: string; timeoutMs: number })
       cache: 'no-store',
       redirect: 'error',
       signal: AbortSignal.timeout(options.timeoutMs),
-    })
+    }).catch((error: unknown) => { throw upstreamError(error) })
     const retryAfter = response.headers.get('retry-after')
     return {
       status: response.status,

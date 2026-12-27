@@ -169,6 +169,61 @@ describe('operator stand-in', () => {
     expect(code(reviewer.decide(id!, approve()))).toBe('forbidden')
   })
 
+  test('the answer for each kind of bad reason, the same on decision and block', () => {
+    const { standIn, as } = client()
+    const [waiting, approved] = seedAll(standIn, ['waiting', 'approved'])
+    const reviewer = as()
+    const cases: [unknown, string][] = [
+      [undefined, 'reason_required'], [null, 'reason_required'], ['', 'reason_required'], [' \u3000\t\n ', 'reason_required'],
+      [12345, 'invalid_request'], [true, 'invalid_request'], [['Customer confirmed'], 'invalid_request'], [{}, 'invalid_request'],
+      ['  four  ', 'reason_invalid'], ['x'.repeat(201), 'reason_invalid'], ['Call 12-34-56 back', 'reason_invalid'],
+      ['mail a\uFE6Bb.example', 'reason_invalid'], ['Checked\u0000 by desk', 'reason_invalid'],
+    ]
+    for (const [reason, expected] of cases) {
+      expect(code(reviewer.decide(waiting!, { ...approve(), reason })), `decision ${JSON.stringify(reason)}`).toBe(expected)
+      expect(code(reviewer.block(approved!, { reason })), `block ${JSON.stringify(reason)}`).toBe(expected)
+    }
+  })
+
+  test('a disabled operator is refused on every call and cannot sign in again', () => {
+    const { standIn, signIn, as } = client()
+    const [waiting, approved] = seedAll(standIn, ['waiting', 'approved'])
+    const reviewer = as()
+    standIn.operators.disable('reviewer_a')
+    for (const reply of [
+      reviewer.current(), reviewer.list(), reviewer.get(waiting!), reviewer.decide(waiting!, approve()),
+      reviewer.block(approved!), reviewer.signOut(),
+    ]) expect(reply.status).toBe(401)
+    expect(signIn('reviewer_a').status).toBe(403)
+  })
+
+  test('a lowered role keeps the session, shows the new permissions, and cannot decide or block', () => {
+    const { standIn, as } = client()
+    const [waiting, approved] = seedAll(standIn, ['waiting', 'approved'])
+    const reviewer = as()
+    standIn.operators.accounts.reviewer_a.permissions = ['view_verifications']
+    const session = reviewer.current()
+    expect(session.status).toBe(200)
+    expect((session.body as { operator: { permissions: string[] } }).operator.permissions).toEqual(['view_verifications'])
+    expect(code(reviewer.decide(waiting!, approve()))).toBe('forbidden')
+    expect(code(reviewer.block(approved!))).toBe('forbidden')
+  })
+
+  test('a pending review is complete in the list and the single view; history unless no review was required', () => {
+    const { standIn, as } = client()
+    seedAll(standIn, [...SEED_KINDS])
+    const reviewer = as()
+    const fields = ['version', 'requested_at', 'expires_at', 'required_approvals', 'allowed_actions']
+    type Item = { verification_id: string; review: Record<string, unknown> & { state: string } }
+    for (const item of (reviewer.list().body as { items: Item[] }).items) {
+      const single = (reviewer.get(item.verification_id).body as Item).review
+      if (single.state === 'pending') {
+        for (const review of [item.review, single]) for (const field of fields) expect(review, field).toHaveProperty(field)
+      }
+      if (single.state !== 'not_required') expect(single.history).toBeInstanceOf(Array)
+    }
+  })
+
   test.each(['unproven', 'denied_sim_swap', 'in_progress', 'queue_full'] as const)('%s can never be approved', (kind) => {
     const { standIn, as } = client()
     const record = seed(standIn, kind, '123', 2)

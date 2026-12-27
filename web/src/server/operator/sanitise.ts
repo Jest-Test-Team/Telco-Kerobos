@@ -179,7 +179,8 @@ export function sanitiseCase(body: unknown): Case {
     decision_reasons:
       c['decision_reasons'] === undefined ? [] : many(DECISION_REASONS, c['decision_reasons'], 'decision_reasons'),
     created_at: time(c['created_at'], 'created_at'),
-    // The contract sets no pattern. This one cannot hold a whole phone number.
+    // Looser than the contract's pattern, so that an older service's references still show. It cannot hold a
+    // whole phone number.
     support_reference: label(c['support_reference'], /^[A-Za-z0-9-]{1,40}$/, 'support_reference'),
     evidence: sanitiseEvidence(c['evidence']),
     review: sanitiseReview(c['review']),

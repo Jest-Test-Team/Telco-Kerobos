@@ -4,6 +4,7 @@
  */
 import { randomBytes } from 'node:crypto'
 import { TENANT, reasonsFor, signalsFor, type Record_, type StandIn } from './core.ts'
+import { supportReference } from './reference.ts'
 
 export const SEED_KINDS = [
   'waiting', 'waiting_gaps', 'waiting_mismatch', 'waiting_no_checks', 'waiting_own', 'waiting_closing',
@@ -45,7 +46,7 @@ export function seed(standIn: StandIn, kind: SeedKind, digits: string, minutes: 
     binding: 'seed'.padEnd(43, '_'),
     scenario,
     masked: `+44 ••••••• ${digits}`,
-    reference: `TG-${randomBytes(3).toString('hex').toUpperCase()}`,
+    reference: supportReference(),
     proven,
     ...(signals ? { signals } : {}),
     status: 'verified',

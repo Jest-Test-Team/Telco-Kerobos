@@ -79,12 +79,11 @@ export const test = base.extend<{ service: Service; fresh: void }, { stack: Stac
 
 export const TEXT = {
   en: {
-    yourDecision: 'Your decision', decisionHeading: 'Decision', refusedReason: "The service didn't accept this reason", needReason: 'Enter a reason',
+    yourDecision: 'Your decision', decisionHeading: 'Decision', refusedReason: "The service didn't accept this reason", needReason: 'Enter a reason', hiddenCharacter: "This reason has a hidden character that can't be saved. Type it again",
     title: 'TelcoGuard dashboard', intro: 'Sign in to view and review verifications.', signIn: 'Sign in', signingIn: 'Signing in…',
     signOut: 'Sign out', signedOut: "You're signed out", another: 'Use another account', failed: "We couldn't sign you in. Try again",
     tooMany: /Too many attempts\. Try again in [45]:\d\d/, unavailable: "Sign-in isn't available right now",
-    noAccess: "Your account doesn't have access to this dashboard", old: "Your sign-in page didn't ask you to sign in again, so you can't decide yet",
-    expired: 'That sign-in expired. Try again', ending: /You'll be signed out in \d minutes?/, stay: 'Stay signed in',
+    noAccess: "Your account doesn't have access to this dashboard", old: "Your sign-in page didn't ask you to sign in again, so you can't decide yet", ending: /You'll be signed out in \d minutes?/, stay: 'Stay signed in',
     limit: /reached the 8-hour limit, so this can't be extended/, ended: "You've been signed out. Sign in to continue",
     notSaved: 'Your decision was not saved', notImplemented: "doesn't offer the dashboard yet. Nothing was switched to a stand-in",
     tryAgain: 'Try again', reviewer: 'Reviewer', viewer: 'View only',
@@ -126,12 +125,11 @@ export const TEXT = {
     },
   },
   'zh-Hant-TW': {
-    yourDecision: '您的審核決定', decisionHeading: '審核結果', refusedReason: '服務未接受此理由', needReason: '請輸入理由',
+    yourDecision: '您的審核決定', decisionHeading: '審核結果', refusedReason: '服務未接受此理由', needReason: '請輸入理由', hiddenCharacter: '理由含有無法儲存的隱藏字元，請重新輸入',
     title: 'TelcoGuard 儀表板', intro: '請登入以檢視及審核驗證案件。', signIn: '登入', signingIn: '登入中…',
     signOut: '登出', signedOut: '您已登出', another: '改用其他帳號', failed: '無法登入，請再試一次',
     tooMany: /嘗試次數過多，請於 [45]:\d\d 後再試/, unavailable: '目前無法使用登入服務',
-    noAccess: '您的帳號沒有此儀表板的使用權限', old: '登入頁面沒有要求您重新登入',
-    expired: '此次登入已失效，請再試一次', ending: /您將在 \d 分鐘後登出/, stay: '保持登入',
+    noAccess: '您的帳號沒有此儀表板的使用權限', old: '登入頁面沒有要求您重新登入', ending: /您將在 \d 分鐘後登出/, stay: '保持登入',
     limit: /已達 8 小時上限，無法延長/, ended: '您已被登出，請登入以繼續',
     notSaved: '您的決定並未儲存', notImplemented: '尚未提供儀表板功能。系統並未改用替身服務',
     tryAgain: '重試', reviewer: '審核員', viewer: '僅能檢視',

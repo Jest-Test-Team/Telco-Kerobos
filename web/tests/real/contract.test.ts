@@ -1,18 +1,18 @@
 /** The real service's answers, checked against the contract. Direct API calls, no browser. */
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomInt } from 'node:crypto'
 import { describe, expect, test } from 'vitest'
 import { DEMO_SCENARIOS } from '../../src/shared/types'
 import { errorsFor, responseSchema } from '../unit/schema'
-import { closeWaitingCases, freshNumber, realService } from './settings'
+import { closeWaitingCases, freshNumber, realService, relyingKey } from './settings'
 
 const { url, key } = realService()
-const later = ['review_queue_full', 'check_outcome_unknown']
+const later = ['check_outcome_unknown']
 
-async function call(route: string, method: 'GET' | 'POST', path: string, binding: string, body?: unknown) {
+async function call(route: string, method: 'GET' | 'POST', path: string, binding: string, body?: unknown, as: string = key) {
   const response = await fetch(url + path, {
     method,
     headers: {
-      Authorization: `Bearer ${key}`, 'TG-Session-Binding': binding,
+      Authorization: `Bearer ${as}`, 'TG-Session-Binding': binding,
       ...(body ? { 'Content-Type': 'application/json', 'Idempotency-Key': randomBytes(16).toString('hex') } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
@@ -30,7 +30,43 @@ function expectLimited(answer: Awaited<ReturnType<typeof call>>, scope: string) 
   expect(answer.retryAfter).toBe(String(answer.body.retry_after_seconds))
 }
 
-describe.each(DEMO_SCENARIOS.filter((s) => !later.includes(s)))('%s', (scenario) => {
+/**
+ * The contract's one outcome for a full queue (openapi.yaml, "Queue cap and shares"): `unavailable`, restart
+ * allowed, no decision, reason `review_queue_full`. Only a proven case is ever queued, so it shows after the code.
+ * The scenario fills nothing: the case takes no place.
+ */
+test('review_queue_full: a proven number is neither approved nor queued', async () => {
+  const binding = randomBytes(32).toString('base64url')
+  const ip = `10.${randomInt(256)}.${randomInt(256)}.${randomInt(1, 255)}`
+  const started = await call('/v1/verifications', 'POST', '/v1/verifications', binding, {
+    phone_number: freshNumber(),
+    country: 'GB', methods: ['sms_otp'], purpose: 'transaction', audience: 'routekit',
+    transaction: { id: `txn_${randomBytes(8).toString('hex')}`, digest: randomBytes(32).toString('base64url') },
+    session_binding: binding, initiator_ref: `demo_${randomBytes(8).toString('hex')}`, end_user_ip: ip, locale: 'en',
+    demo_scenario: 'review_queue_full',
+  })
+  expect(started.status).toBe(201)
+  expect(started.body.status).toBe('code_available')
+  const id = started.body.verification_id
+  const path = `/v1/verifications/${id}`
+  expect((await call('/v1/verifications/{verification_id}/code', 'POST', `${path}/code`, binding, { channel: 'sms' })).status).toBe(200)
+  const inbox = await call('/v1/demo/inbox', 'GET', `/v1/demo/inbox?verification_id=${id}`, binding)
+  const code: string = inbox.body.messages[0].code
+  const checked = await call('/v1/verifications/{verification_id}/otp', 'POST', `${path}/otp`, binding, { code, end_user_ip: ip })
+  const view = await call('/v1/verifications/{verification_id}', 'GET', path, binding)
+  for (const answer of [checked, view]) {
+    expect(answer.status).toBe(200)
+    expect(answer.body).toMatchObject({ status: 'unavailable', next_actions: ['restart'] })
+    // The person is told neither the queue nor anything about risk.
+    expect(JSON.stringify(answer.body)).not.toMatch(/queue|decision|signals/)
+  }
+  const result = await call('/v1/verifications/{verification_id}/result', 'GET', `${path}/result`, binding, undefined, relyingKey())
+  expect(result.status).toBe(200)
+  expect(result.body).toMatchObject({ status: 'unavailable', possession: 'verified', system_decision: null, decision: null, decision_source: null })
+  expect(result.body.decision_reasons).toContain('review_queue_full')
+})
+
+describe.each(DEMO_SCENARIOS.filter((s) => !later.includes(s) && s !== 'review_queue_full'))('%s', (scenario) => {
   test('every answer matches the contract', async () => {
     const binding = randomBytes(32).toString('base64url')
     const ip = `192.0.2.${1 + Math.floor(Math.random() * 250)}`

@@ -140,7 +140,23 @@ export interface OperatorProblem {
 
 export type OperatorReply<T> = { ok: true; data: T } | { ok: false; problem: OperatorProblem }
 
-export type ReasonProblem = 'reason_required' | 'reason_short' | 'reason_long' | 'reason_personal'
+/** The refusals the service stores under a press's key (400, 409 and 422). */
+const SETTLING = [
+  'invalid_request', 'review_already_decided', 'review_version_conflict', 'review_not_pending',
+  'possession_not_proven', 'invalid_state', 'reason_required', 'reason_invalid', 'acknowledgement_required',
+  'idempotency_mismatch',
+]
+
+/**
+ * Whether an answer to a decision or a block settles that press, so its idempotency key is done with. A 401,
+ * 403 or 404 does not: the service checks the session, role and case before it looks at the key, and never
+ * stores or replays these, while an earlier try of the same press may have been saved, which only the same
+ * key returns. Nor does a 5xx or 429 (not stored), `idempotency_in_progress`, or no answer. A code not
+ * listed here keeps the key.
+ */
+export const settlesPress = (reply: OperatorReply<unknown>) => reply.ok || SETTLING.includes(reply.problem.code)
+
+export type ReasonProblem = 'reason_required' | 'reason_nul' | 'reason_short' | 'reason_long' | 'reason_personal'
 
 /** Spaces, punctuation and symbols do not hide a number: they are removed before digits are counted. */
 export const hasLongNumber = (text: string, digits = 6) =>
@@ -151,8 +167,10 @@ export function reasonProblem(value: string): ReasonProblem | null {
   const reason = value.trim()
   const length = [...reason].length
   if (length === 0) return 'reason_required'
+  if (reason.includes('\0')) return 'reason_nul'
   if (length < 5) return 'reason_short'
   if (length > 200) return 'reason_long'
-  if (/[@＠]/.test(reason) || hasLongNumber(reason)) return 'reason_personal'
+  // NFKC first: a full-width or small `@` counts too.
+  if (reason.normalize('NFKC').includes('@') || hasLongNumber(reason)) return 'reason_personal'
   return null
 }
