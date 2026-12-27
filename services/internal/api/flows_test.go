@@ -31,7 +31,7 @@ func env(t *testing.T) *testenv.Env {
 // phone numbers are from the Ofcom drama range, reserved for fiction
 func phone(n int) string { return fmt.Sprintf("+447700900%03d", n) }
 
-func want(t *testing.T, r testenv.Response, status int, fields ...string) {
+func want(t testing.TB, r testenv.Response, status int, fields ...string) {
 	t.Helper()
 	if r.Status != status {
 		t.Errorf("status %d, want %d: %s", r.Status, status, r.Raw)
