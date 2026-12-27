@@ -6,7 +6,7 @@ import { errorsFor, responseSchema } from '../unit/schema'
 import { closeWaitingCases, freshNumber, realService } from './settings'
 
 const { url, key } = realService()
-const later = ['rate_limited', 'code_cooldown', 'review_queue_full', 'check_outcome_unknown']
+const later = ['review_queue_full', 'check_outcome_unknown']
 
 async function call(route: string, method: 'GET' | 'POST', path: string, binding: string, body?: unknown) {
   const response = await fetch(url + path, {
@@ -19,7 +19,15 @@ async function call(route: string, method: 'GET' | 'POST', path: string, binding
   })
   const answer = (await response.json()) as any
   expect(errorsFor(responseSchema(route, method.toLowerCase(), response.status), answer), `${method} ${route} ${response.status} ${JSON.stringify(answer)}`).toBeNull()
-  return { status: response.status, body: answer }
+  return { status: response.status, body: answer, retryAfter: response.headers.get('retry-after') }
+}
+
+/** A refusal by a limit: `429 rate_limited` with its scope and the same wait in the header and the body. */
+function expectLimited(answer: Awaited<ReturnType<typeof call>>, scope: string) {
+  expect(answer.status).toBe(429)
+  expect(answer.body).toMatchObject({ code: 'rate_limited', limit_scope: scope })
+  expect(answer.body.retry_after_seconds).toBeGreaterThan(0)
+  expect(answer.retryAfter).toBe(String(answer.body.retry_after_seconds))
 }
 
 describe.each(DEMO_SCENARIOS.filter((s) => !later.includes(s)))('%s', (scenario) => {
@@ -33,6 +41,7 @@ describe.each(DEMO_SCENARIOS.filter((s) => !later.includes(s)))('%s', (scenario)
       transaction: { id: `txn_${randomBytes(8).toString('hex')}`, digest: randomBytes(32).toString('base64url') },
       session_binding: binding, initiator_ref: `demo_${randomBytes(8).toString('hex')}`, end_user_ip: ip, locale: 'en', demo_scenario: scenario,
     })
+    if (scenario === 'rate_limited') return expectLimited(started, 'ip')
     expect(started.status).toBe(201)
     const id = started.body.verification_id
     const path = `/v1/verifications/${id}`
@@ -40,6 +49,11 @@ describe.each(DEMO_SCENARIOS.filter((s) => !later.includes(s)))('%s', (scenario)
     if (started.body.status !== 'code_available') return
     const code = '/v1/verifications/{verification_id}/code'
     let sent = await call(code, 'POST', `${path}/code`, binding, { channel: 'sms' })
+    if (scenario === 'code_cooldown') {
+      // The first code goes out; the cooldown then refuses the next request.
+      expect(sent.status).toBe(200)
+      return expectLimited(await call(code, 'POST', `${path}/code`, binding, { channel: 'sms' }), 'code_checks')
+    }
     if (sent.status === 503) sent = await call(code, 'POST', `${path}/code`, binding, { channel: 'voice' })
     const inbox = await call('/v1/demo/inbox', 'GET', `/v1/demo/inbox?verification_id=${id}`, binding)
     const value: string | undefined = inbox.body.messages[0]?.code

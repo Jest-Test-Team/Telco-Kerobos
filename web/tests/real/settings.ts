@@ -12,7 +12,9 @@ export function realService() {
   if (!url || !path) throw new Error('set TG_REAL_URL and TG_REAL_KEYS')
   const file = JSON.parse(readFileSync(path, 'utf8'))
   const tenant = file.tenants.find((t: { name: string }) => t.name === 'demo-a')
-  const key: string = tenant.keys.find((k: { name: string }) => k.name === 'full').key
+  // The web app's own key, with only the scopes the screens need. Never a wider one in its place.
+  const key: string | undefined = tenant?.keys.find((k: { name: string }) => k.name === 'web')?.key
+  if (!key) throw new Error('TG_REAL_KEYS has no key "web" for tenant "demo-a": run the phase 2 demo-seed')
   return { url, key, keysPath: path }
 }
 
