@@ -439,6 +439,8 @@
       "tick": "Confirm that you've seen the missing results",
       "failed": "Your decision was not saved. Try again",
       "unknown": "We can't tell whether your decision was saved. The case has been read again: check it before trying again",
+      "unknownReading": "We can't tell whether your decision was saved. Reading the case again now. You can't try again until it has been read",
+      "unknownNotRead": "We can't tell whether your decision was saved, and the case could not be read again. You can't try again yet. Use “Try again” above to read it",
       "notImplemented": "Your decision was not saved. The configured service doesn't offer decisions yet",
       "outcome": "Decision"
     },

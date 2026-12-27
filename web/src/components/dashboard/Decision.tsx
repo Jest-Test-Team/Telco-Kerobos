@@ -4,7 +4,7 @@ import { useTranslations } from 'next-intl'
 import { useEffect, useRef, useState } from 'react'
 import { newId } from '@/lib/api'
 import { reasonProblem, type Case, type Gap, type ReasonProblem, type SignalName } from '@/shared/operator'
-import { ErrorText, Masked } from '../ui'
+import { ErrorText, Masked, Live } from '../ui'
 import type { Notice } from './CaseDetail'
 import { useDash } from './context'
 import { Dialog, Icon, SIGNAL_ICON, signalClass, useTimes } from './parts'
@@ -322,6 +322,8 @@ export function Decision({ found, load, notice, setNotice, seenWaiting, reloadin
           )}
           <p className="wrap-anywhere">{t('dash.confirm.reason', { reason: reason.trim() })}</p>
           <p className="font-medium">{t('dash.confirm.final')}</p>
+          {/* The page's notice is out of reach behind this dialog, so the wait is told here. */}
+          <Live>{saving && notice?.key === 'dash.decision.unknown' && <p className="warning"><Icon>⚠</Icon>{t('dash.decision.unknownReading')}</p>}</Live>
           <div className="flex flex-wrap gap-3">
             <button type="button" className="btn-secondary" disabled={saving} onClick={() => setConfirming(undefined)}>{t('dash.confirm.back')}</button>
             <button type="button" className="btn-primary" disabled={saving} aria-busy={saving} onClick={() => void send(confirming)}>
