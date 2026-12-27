@@ -42,7 +42,8 @@ pnpm test:unit          # stand-in and server rules against docs/api/openapi.yam
 pnpm build && pnpm test:e2e     # every state in both languages, with axe
 ```
 
-Against a running phase 1 service (build first):
+Against a running phase 1 service (build first). Start it from a fresh database: a run uses up about 80 of the
+500 usable test numbers, and no number is used twice against one database.
 
 ```sh
 TG_REAL_URL=http://127.0.0.1:8080 TG_REAL_KEYS=/path/to/demo-keys.json pnpm test:real
