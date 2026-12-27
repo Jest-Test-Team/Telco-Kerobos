@@ -1,0 +1,162 @@
+{
+  "meta": {
+    "title": "驗證您的手機門號"
+  },
+  "banner": "示範：模擬電信網路。所有服務供應商均為模擬，不會實際傳送任何訊息。",
+  "switch": {
+    "label": "語言"
+  },
+  "common": {
+    "loading": "載入中…",
+    "tryAgain": "重試",
+    "differentNumber": "改用其他門號",
+    "startAgain": "重新開始",
+    "done": "完成",
+    "endingIn": "末三碼 {digits} 的門號",
+    "reference": "參考編號：{reference}",
+    "tomorrowAt": "{day} {time}"
+  },
+  "load": {
+    "failed": "無法載入此頁面，請重試",
+    "offline": "您目前離線，請恢復連線後重試"
+  },
+  "form": {
+    "title": "驗證您的手機門號",
+    "country": "國家／地區",
+    "countries": {
+      "GB": "英國 (+44)",
+      "TW": "台灣 (+886)",
+      "US": "美國 (+1)"
+    },
+    "phone": "手機號碼",
+    "intro": "我們會向電信網路查核此門號。若無法查核，我們可以傳送驗證碼給您。",
+    "continue": "繼續",
+    "scenario": "僅供示範：情境",
+    "invalid": "請輸入有效的手機號碼",
+    "invalidExample": "請輸入有效的手機號碼，例如 07700 900123",
+    "unsupported": "我們無法驗證此類型的號碼",
+    "startFailed": "無法開始查核，請重試"
+  },
+  "scenario": {
+    "network_confirms": "電信網路確認相符",
+    "network_not_confirmed": "電信網路未確認",
+    "network_unavailable": "網路查核暫時無法使用",
+    "unsupported_connection": "連線方式不支援",
+    "code_expires_quickly": "驗證碼快速過期",
+    "verification_expires_quickly": "驗證流程快速逾時",
+    "sms_unavailable": "簡訊服務無法使用",
+    "voice_unavailable": "語音服務無法使用",
+    "send_ambiguous": "傳送結果不明",
+    "sim_swap_detected": "近期更換 SIM 卡",
+    "sim_swap_insufficient_history": "SIM 卡紀錄不足",
+    "sim_swap_unavailable": "SIM 卡檢查無法使用",
+    "manual_review": "需要人工審核",
+    "review_missing_signals": "檢查不全的人工審核",
+    "denied": "拒絕",
+    "rate_limited": "嘗試次數過多",
+    "review_expires_quickly": "審核快速逾時",
+    "code_cooldown": "驗證碼暫停",
+    "check_outcome_unknown": "驗證結果不明",
+    "review_queue_full": "審核佇列已滿"
+  },
+  "checking": {
+    "title": "正在查核您的門號",
+    "asking": "正在向電信網路查詢…",
+    "usual": "通常只需幾秒鐘。",
+    "slow": "這次花費的時間比平常久",
+    "offline": "您目前離線，恢復連線後將繼續"
+  },
+  "fallback": {
+    "title": "我們可以改傳驗證碼給您",
+    "not_confirmed": "電信網路無法確認此門號",
+    "unavailable": "電信網路查核目前無法使用",
+    "not_checked": "目前的連線方式無法查核",
+    "willSend": "我們將傳送 6 位數驗證碼至 <number></number>",
+    "sms": "傳送簡訊驗證碼",
+    "voice": "語音來電告知驗證碼",
+    "sending": "傳送中…",
+    "noSms": "目前無法傳送簡訊",
+    "noVoice": "目前無法撥打電話",
+    "failed": "發生錯誤，請重試"
+  },
+  "code": {
+    "title": "輸入驗證碼",
+    "sentTo": "已傳送至 <number></number>",
+    "calling": "我們正在撥打 <number></number>",
+    "unknownDelivery": "可能未能送達您的手機。若未收到，請重新索取驗證碼。",
+    "unknownDeliveryIn": "可能未能送達您的手機。若未收到，請於 {time} 後重新索取驗證碼",
+    "label": "6 位數驗證碼",
+    "expiresIn": "驗證碼將於 {time} 後過期",
+    "verificationExpiresIn": "此驗證流程將於 {time} 後結束",
+    "verify": "驗證",
+    "verifying": "驗證中…",
+    "didntGet": "沒有收到嗎？",
+    "resend": "重新傳送驗證碼",
+    "resendIn": "重新傳送驗證碼（{time} 後可用）",
+    "recall": "重新來電",
+    "recallIn": "重新來電（{time} 後可用）",
+    "incomplete": "請輸入完整的 6 位數",
+    "incorrect": "驗證碼不正確。最多還可嘗試 {count} 次",
+    "expired": "驗證碼已過期",
+    "outcomeUnknown": "無法確定該驗證碼是否已通過。請再試一次，或重新索取",
+    "submitFailed": "無法檢查您的驗證碼，請重試",
+    "resent": "已傳送新的驗證碼，先前的驗證碼已失效",
+    "cantResend": "目前無法傳送新的驗證碼。現有驗證碼在過期前仍可使用",
+    "noMore": "此次驗證無法再傳送驗證碼"
+  },
+  "inbox": {
+    "title": "示範：模擬訊息（並未實際傳送）",
+    "sms": "簡訊",
+    "voice": "語音來電",
+    "code": "驗證碼 {code}",
+    "replaced": "已由新驗證碼取代",
+    "empty": "沒有收到模擬訊息",
+    "failed": "無法載入模擬訊息",
+    "refresh": "重新整理"
+  },
+  "wait": {
+    "codeChecksAt": "驗證碼暫停使用，請於 {time} 後再試",
+    "codeChecksIn": "驗證碼暫停使用，請於 {time} 後再試",
+    "numberAt": "目前還無法再傳送驗證碼至此門號，請於 {time} 後再試",
+    "numberIn": "目前還無法再傳送驗證碼至此門號，請於 {time} 後再試",
+    "sourceAt": "嘗試次數過多，請於 {time} 後再試",
+    "sourceIn": "嘗試次數過多，請於 {time} 後再試",
+    "service": "目前無法傳送驗證碼，請稍後再試"
+  },
+  "result": {
+    "verifiedTitle": "門號驗證成功",
+    "control": "您持有並可使用 <number></number>",
+    "method": "驗證方式",
+    "methods": {
+      "number_verification": "電信網路",
+      "sms_otp": "簡訊",
+      "voice_otp": "語音來電"
+    },
+    "when": "時間",
+    "approvedTitle": "審核完成",
+    "approvedBody": "您可以繼續。您持有並可使用此門號",
+    "deniedTitle": "我們無法完成此次驗證",
+    "failedTitle": "我們無法確認此門號",
+    "failedPause": "您可於 {time} 後再次使用驗證碼",
+    "reviewTimeoutTitle": "我們未能及時完成審核",
+    "reviewTimeoutBody": "這並不代表拒絕，您也沒有做錯任何事。請重新開始",
+    "timeoutTitle": "此次驗證已逾時",
+    "unavailableTitle": "目前無法完成驗證",
+    "unavailableBody": "這並不代表拒絕，也不表示您的門號有問題。請稍後再試",
+    "notFoundTitle": "找不到此次驗證",
+    "sessionTitle": "無法在此顯示這次驗證",
+    "sessionBody": "請聯絡您原先使用的服務，並備妥參考編號"
+  },
+  "review": {
+    "title": "需要人工審核",
+    "person": "將由專人審核此申請。",
+    "incomplete": "驗證尚未完成，您不需要做任何事。",
+    "closes": "若 {time} 前無人審核，此申請將關閉，您可以重新開始。",
+    "number": "門號",
+    "reference": "參考編號",
+    "checked": "上次查詢",
+    "check": "再次查詢",
+    "stale": "無法查詢最新狀態，以下為 {time} 時的狀態",
+    "return": "您可以關閉此頁面，稍後以同一瀏覽器返回。"
+  }
+}
