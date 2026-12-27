@@ -18,7 +18,8 @@ The schema in section 2 is the exact text loaded and tested; see section 11 for 
 
 Transactions run at the default `READ COMMITTED` level. Lock order for every writer:
 **subscriber row → verification rows → review case → tenant review lock**. A step may be skipped, never taken
-out of order. Spend locks the global budget row, then the tenant's, after any of these.
+out of order. After the subscriber row come the advisory locks of the sources a limit counts (one per key, taken
+in key order), then verification rows. Spend locks the global budget row, then the tenant's, after any of these.
 
 ## 2. Schema
 
@@ -60,6 +61,11 @@ CREATE TABLE tenants (
   name           text NOT NULL,
   max_pending_reviews int NOT NULL DEFAULT 20 CHECK (max_pending_reviews >= 0),
   sim_swap_window_hours int NOT NULL DEFAULT 240 CHECK (sim_swap_window_hours BETWEEN 1 AND 2400),
+  -- automatic destination velocity block (starting values, untested)
+  velocity_min_sends int NOT NULL DEFAULT 50 CHECK (velocity_min_sends > 0),
+  velocity_min_completion_percent int NOT NULL DEFAULT 10 CHECK (velocity_min_completion_percent BETWEEN 0 AND 100),
+  velocity_rise_floor int NOT NULL DEFAULT 100 CHECK (velocity_rise_floor > 0),
+  velocity_rise_factor int NOT NULL DEFAULT 5 CHECK (velocity_rise_factor > 0),
   disabled_at    timestamptz,
   created_at     timestamptz NOT NULL DEFAULT clock()
 );
@@ -102,6 +108,7 @@ CREATE TABLE subscribers (
   sim_swap_observed_at   timestamptz,  -- latest detection, by the time the provider observed it
   sim_swap_cleared_at    timestamptz,  -- latest clean result covering the window, to order late results
   sim_swap_until         timestamptz,  -- coalesce(swapped_at, undated_since) + tenant window
+  has_verification     boolean NOT NULL DEFAULT false,  -- false: standalone checks only, kept 25 h
   created_at           timestamptz NOT NULL DEFAULT clock(),
   last_seen_at         timestamptz NOT NULL DEFAULT clock(),
   PRIMARY KEY (tenant_id, subscriber_id)
@@ -149,7 +156,7 @@ CREATE TABLE verifications (
   policy_version   int NOT NULL,
   session_binding  text NOT NULL,
   initiator_ref    text NOT NULL,
-  end_user_ip_hmac bytea NOT NULL,   -- keyed hash of the address given at start
+  end_user_ip_hmac bytea NOT NULL,   -- keyed hash of the address given at start (IPv6: of its /64)
   end_user_ref     text,
   txn_id           text NOT NULL,
   txn_digest       text NOT NULL,
@@ -159,7 +166,7 @@ CREATE TABLE verifications (
   phone_ciphertext bytea,          -- only while a send may still be needed
   phone_key_version int,
   provider_mode    text NOT NULL CHECK (provider_mode IN ('mock','production')),
-  send_count       smallint NOT NULL DEFAULT 0 CHECK (send_count BETWEEN 0 AND 3),
+  send_count       smallint NOT NULL DEFAULT 0 CHECK (send_count BETWEEN 0 AND 2),
   support_reference text NOT NULL,
   created_at       timestamptz NOT NULL DEFAULT clock(),
   expires_at       timestamptz NOT NULL,
@@ -202,7 +209,7 @@ CREATE TABLE code_sends (
 );
 -- At most one usable code, and at most one send in flight. A send in flight does not yet replace the usable code.
 CREATE UNIQUE INDEX code_sends_one_live ON code_sends (tenant_id, verification_id)
-  WHERE superseded_at IS NULL AND consumed_at IS NULL AND state IN ('accepted','ambiguous');
+  WHERE superseded_at IS NULL AND consumed_at IS NULL AND state IN ('accepted','ambiguous','rejected');
 CREATE UNIQUE INDEX code_sends_one_in_flight ON code_sends (tenant_id, verification_id)
   WHERE state IN ('pending','sending');
 
@@ -357,8 +364,8 @@ CREATE TABLE audit_events (
   detail      jsonb NOT NULL DEFAULT '{}',  -- ids, states, reason_id, reason HMAC; never free text or numbers
   PRIMARY KEY (occurred_at, event_id)
 ) PARTITION BY RANGE (occurred_at);
-CREATE TABLE audit_events_2026_12 PARTITION OF audit_events FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
-CREATE TABLE audit_events_2027_01 PARTITION OF audit_events FOR VALUES FROM ('2027-01-01') TO ('2027-02-01');
+CREATE TABLE audit_events_2026_12 PARTITION OF audit_events FOR VALUES FROM ('2026-12-01 00:00+00') TO ('2027-01-01 00:00+00');
+CREATE TABLE audit_events_2027_01 PARTITION OF audit_events FOR VALUES FROM ('2027-01-01 00:00+00') TO ('2027-02-01 00:00+00');
 CREATE TABLE audit_events_default PARTITION OF audit_events DEFAULT;
 
 CREATE FUNCTION audit_is_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -389,17 +396,21 @@ CREATE TABLE idempotency (
   state       text NOT NULL DEFAULT 'in_progress' CHECK (state IN ('in_progress','done')),
   http_status smallint,
   body_ciphertext bytea,           -- may hold an evidence token
+  owner       text NOT NULL,     -- the attempt that may act under this key; another takes over after the lease
+  locked_until timestamptz NOT NULL DEFAULT clock() + interval '30 seconds',
+  ref         text,              -- what the key's effect made, written in the same transaction as the effect
   created_at  timestamptz NOT NULL DEFAULT clock(),
   expires_at  timestamptz NOT NULL DEFAULT clock() + interval '24 hours',
   PRIMARY KEY (tenant_id, operation, idem_key)
 );
 
 -- Rate-limit state
-CREATE TABLE limit_events (      -- exact sliding windows for number and source limits
+CREATE TABLE limit_events (      -- exact sliding windows for number, source and address limits
   tenant_id  text NOT NULL,
-  scope      text NOT NULL,      -- number_wrong, number_send, source_wrong, source_send, number_simswap
-  limit_key  bytea NOT NULL,     -- subscriber id bytes, or HMAC of a source or IP
-  at         timestamptz NOT NULL DEFAULT clock()
+  scope      text NOT NULL,      -- which limit
+  limit_key  bytea NOT NULL,     -- subscriber id bytes, or HMAC of what is counted
+  at         timestamptz NOT NULL DEFAULT clock(),
+  ref        uuid                -- the send it counts; removed if that send certainly did not happen
 );
 CREATE TABLE cooldowns (
   tenant_id text NOT NULL,
@@ -409,22 +420,42 @@ CREATE TABLE cooldowns (
   level     smallint NOT NULL DEFAULT 1,
   PRIMARY KEY (tenant_id, scope, limit_key)
 );
-CREATE TABLE limit_counters (    -- fixed windows for high-rate tenant and IP limits
-  tenant_id    text NOT NULL,    -- '-' before authentication
-  scope        text NOT NULL,
-  limit_key    bytea NOT NULL,
-  window_start timestamptz NOT NULL,
-  shard        smallint NOT NULL,
-  hits         int NOT NULL DEFAULT 1,
-  PRIMARY KEY (tenant_id, scope, limit_key, window_start, shard)
+CREATE TABLE rate_buckets (      -- request rates: one row per caller address or tenant (GCRA)
+  tenant_id  text NOT NULL,      -- '-' for a caller address
+  scope      text NOT NULL,
+  limit_key  bytea NOT NULL,
+  tat        timestamptz NOT NULL,  -- when the bucket will be empty again
+  PRIMARY KEY (tenant_id, scope, limit_key)
 );
+CREATE TABLE code_stats (        -- submitted and wrong codes per tenant and second, for the attack threshold
+  tenant_id text NOT NULL,
+  at        timestamptz NOT NULL,
+  shard     smallint NOT NULL,
+  submitted int NOT NULL,
+  wrong     int NOT NULL,
+  PRIMARY KEY (tenant_id, at, shard)
+);
+CREATE TABLE attack_modes (      -- elevated mode holds while until is in the future
+  tenant_id text PRIMARY KEY,
+  until     timestamptz NOT NULL
+);
+CREATE TABLE alarms (
+  tenant_id  text NOT NULL,      -- '*' for the deployment
+  kind       text NOT NULL,
+  opened_at  timestamptz NOT NULL DEFAULT clock(),
+  cleared_at timestamptz,
+  logged_at  timestamptz
+);
+CREATE UNIQUE INDEX alarms_one_open ON alarms (tenant_id, kind) WHERE cleared_at IS NULL;
 CREATE TABLE prices (
   adapter_id text NOT NULL, channel text NOT NULL, country text NOT NULL,
   max_cost_minor int NOT NULL CHECK (max_cost_minor > 0),
   PRIMARY KEY (adapter_id, channel, country)
 );
 CREATE TABLE budgets (           -- one row per tenant plus '*' for global; lock to reserve
-  budget_id text PRIMARY KEY, daily_cap_minor bigint NOT NULL, kill_switch boolean NOT NULL DEFAULT false
+  budget_id text PRIMARY KEY, daily_cap_minor bigint NOT NULL, kill_switch boolean NOT NULL DEFAULT false,
+  -- the most of each of the tenant's caps one destination country may use
+  country_share_percent int NOT NULL DEFAULT 50 CHECK (country_share_percent BETWEEN 0 AND 100)
 );
 CREATE TABLE spend (
   tenant_id    text NOT NULL,
@@ -466,6 +497,9 @@ CREATE INDEX q_history             ON audit_events (tenant_id, target_id, occurr
 CREATE INDEX q_outbox_claim        ON outbox (available_at, outbox_id) WHERE done_at IS NULL;
 CREATE INDEX q_stuck_sends         ON code_sends (created_at) WHERE state IN ('pending','sending','ambiguous');
 CREATE INDEX q_limit_window        ON limit_events (tenant_id, scope, limit_key, at);
+CREATE INDEX q_limit_ref           ON limit_events (tenant_id, ref) WHERE ref IS NOT NULL;
+CREATE INDEX q_limit_purge         ON limit_events (at);
+CREATE INDEX q_verification_purge  ON verifications (created_at);
 CREATE INDEX q_spend_window        ON spend (tenant_id, at) WHERE state <> 'released';
 CREATE INDEX q_idem_purge          ON idempotency (expires_at);
 CREATE INDEX q_subscriber_purge    ON subscribers (last_seen_at);
@@ -480,7 +514,8 @@ DECLARE t text;
 BEGIN
   FOREACH t IN ARRAY ARRAY['tenants','audiences','policies','subscribers','subscriber_lookups',
     'pairwise_subjects','verifications','code_sends','evidence_issues','operators','review_cases','review_reasons',
-    'audit_events','outbox','idempotency','limit_events','cooldowns','limit_counters','spend'] LOOP
+    'audit_events','outbox','idempotency','limit_events','cooldowns','rate_buckets','code_stats','attack_modes',
+    'alarms','spend'] LOOP
     EXECUTE format('ALTER TABLE tg.%I ENABLE ROW LEVEL SECURITY', t);
     EXECUTE format('CREATE POLICY tenant_only ON tg.%I TO tg_app USING (tenant_id = tg.current_tenant()) '
                    'WITH CHECK (tenant_id = tg.current_tenant())', t);
@@ -507,11 +542,11 @@ GRANT SELECT, DELETE ON mock.demo_messages TO tg_worker;
 GRANT USAGE ON SCHEMA tg TO tg_app, tg_worker, tg_archiver, tg_admin;
 -- tg_app: every write it may make directly. Section 3.1 says why.
 GRANT SELECT ON tenants, audiences, policies, prices, operators, budgets, review_cases, review_reasons,
-  cooldowns, audit_events TO tg_app;
+  cooldowns, attack_modes, audit_events TO tg_app;
 GRANT SELECT ON subscribers, subscriber_lookups, pairwise_subjects, verifications, code_sends, evidence_issues,
   outbox, idempotency, limit_events TO tg_app;
 GRANT INSERT (tenant_id, subscriber_id) ON subscribers TO tg_app;
-GRANT UPDATE (last_seen_at) ON subscribers TO tg_app;
+GRANT UPDATE (last_seen_at, has_verification) ON subscribers TO tg_app;
 GRANT INSERT ON subscriber_lookups, pairwise_subjects, verifications, evidence_issues, callback_events TO tg_app;
 GRANT UPDATE (status, method, possession, sim_swap_state, signals, network_check, system_decision, decision,
   decision_source, decision_reasons, oldest_observed_at, phone_ciphertext, phone_key_version, send_count,
@@ -521,10 +556,10 @@ GRANT INSERT (tenant_id, operation_id, verification_id, channel, adapter_id, cod
 GRANT UPDATE (superseded_at) ON code_sends TO tg_app;
 GRANT UPDATE (superseded_at, consumed_at) ON evidence_issues TO tg_app;
 GRANT INSERT (tenant_id, kind, ref_id, available_at) ON outbox TO tg_app;
-GRANT INSERT (tenant_id, operation, idem_key, fingerprint) ON idempotency TO tg_app;
-GRANT UPDATE (state, http_status, body_ciphertext) ON idempotency TO tg_app;
+GRANT INSERT (tenant_id, operation, idem_key, fingerprint, owner) ON idempotency TO tg_app;
+GRANT UPDATE (state, http_status, body_ciphertext, owner, locked_until, ref) ON idempotency TO tg_app;
 GRANT DELETE ON idempotency TO tg_app;
-GRANT INSERT (tenant_id, scope, limit_key) ON limit_events TO tg_app;
+GRANT INSERT (tenant_id, scope, limit_key, ref) ON limit_events TO tg_app;
 GRANT INSERT (tenant_id, actor_type, actor_id, action, target_id, case_version, detail) ON audit_events TO tg_app;
 -- administrator CLI
 GRANT SELECT, INSERT, UPDATE ON tenants, api_keys, audiences, policies, operators, prices, budgets TO tg_admin;
@@ -533,8 +568,9 @@ GRANT INSERT ON audit_events TO tg_admin;
 GRANT SELECT, INSERT ON audit_events TO tg_worker;
 GRANT SELECT ON audit_events TO tg_archiver;
 GRANT SELECT, UPDATE, DELETE ON verifications, code_sends, evidence_issues, review_cases, review_reasons, outbox,
-  idempotency, limit_events, cooldowns, limit_counters, spend, callback_events, subscribers, subscriber_lookups,
-  pairwise_subjects, operator_sessions, oidc_states TO tg_worker;
+  idempotency, limit_events, cooldowns, rate_buckets, code_stats, attack_modes, alarms, spend, callback_events,
+  subscribers, subscriber_lookups, pairwise_subjects, operator_sessions, oidc_states TO tg_worker;
+GRANT SELECT ON budgets TO tg_worker;  -- the kill switch is looked at again before dispatch
 GRANT INSERT ON outbox TO tg_worker;
 
 -- Every budget or kill-switch change is audited, whoever makes it.
@@ -557,23 +593,83 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = tg, pg_temp AS $$
 REVOKE ALL ON FUNCTION auth_api_key(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION auth_api_key(text), current_tenant() TO tg_app;
 
--- Fixed-window request counters. Pre-authentication callers have no tenant and count under '-'.
-CREATE FUNCTION bump_counter(p_scope text, p_key bytea, p_window_start timestamptz, p_shard int)
-RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
+-- Request rates. Every bucket given is taken from only if all of them have room; otherwise nothing changes and the
+-- refused ones are returned with their waits. The 'ip' bucket is shared by all tenants. GCRA: with one request
+-- every p_interval_us on average, p_burst may arrive at once.
+CREATE FUNCTION take_rate(p_scopes text[], p_keys bytea[], p_interval_us bigint[], p_burst int[])
+RETURNS TABLE (scope text, wait interval) LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
+#variable_conflict use_column
 DECLARE
-  v_tenant text := coalesce(current_tenant(), '-');
-  total bigint;
+  owner text;
+  t timestamptz;
+  tats timestamptz[] := '{}';
+  held timestamptz;
+  step interval;
+  refused boolean := false;
 BEGIN
-  INSERT INTO limit_counters (tenant_id, scope, limit_key, window_start, shard)
-    VALUES (v_tenant, p_scope, p_key, p_window_start, p_shard)
-    ON CONFLICT (tenant_id, scope, limit_key, window_start, shard) DO UPDATE SET hits = limit_counters.hits + 1;
-  SELECT sum(hits) INTO total FROM limit_counters
-    WHERE tenant_id = v_tenant AND scope = p_scope AND limit_key = p_key AND window_start = p_window_start;
-  RETURN total;
+  FOR i IN 1 .. cardinality(p_scopes) LOOP   -- callers pass 'ip' before 'tenant': one lock order
+    owner := CASE WHEN p_scopes[i] = 'ip' THEN '-' ELSE current_tenant() END;
+    INSERT INTO rate_buckets (tenant_id, scope, limit_key, tat) VALUES (owner, p_scopes[i], p_keys[i], clock())
+      ON CONFLICT DO NOTHING;
+    SELECT r.tat INTO held FROM rate_buckets r WHERE r.tenant_id = owner AND r.scope = p_scopes[i]
+      AND r.limit_key = p_keys[i] FOR UPDATE;
+    tats := tats || held;
+  END LOOP;
+  t := clock();
+  FOR i IN 1 .. cardinality(p_scopes) LOOP
+    step := p_interval_us[i] * interval '1 microsecond';
+    -- a bucket is never more than p_burst steps ahead; one that is means the clock went back, and it starts over
+    IF tats[i] - t > p_burst[i] * step THEN tats[i] := t; END IF;
+    IF greatest(tats[i], t) - t > (p_burst[i] - 1) * step THEN
+      refused := true;
+      scope := p_scopes[i];
+      wait := greatest(tats[i], t) - t - (p_burst[i] - 1) * step;
+      RETURN NEXT;
+    END IF;
+  END LOOP;
+  IF refused THEN RETURN; END IF;
+  FOR i IN 1 .. cardinality(p_scopes) LOOP
+    owner := CASE WHEN p_scopes[i] = 'ip' THEN '-' ELSE current_tenant() END;
+    UPDATE rate_buckets r SET tat = greatest(tats[i], t) + p_interval_us[i] * interval '1 microsecond'
+      WHERE r.tenant_id = owner AND r.scope = p_scopes[i] AND r.limit_key = p_keys[i];
+  END LOOP;
 END $$;
 
--- Atomic code check. The subscriber row lock serialises every verification and replica for one number.
-CREATE FUNCTION submit_code(p_verification_id text, p_code_hmac bytea, p_max int DEFAULT 5)
+-- Is the tenant under attack? Crossed when, in the last hour, wrong codes are at least 100 and at least 15% of
+-- submitted codes, or at least 1000. The mode lasts until an hour after the threshold was last crossed. It never
+-- refuses anyone by itself: it only tightens the per-number rule in submit_code.
+CREATE FUNCTION under_attack() RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
+DECLARE
+  v_tenant text := current_tenant();
+  t timestamptz := clock();
+  sent bigint;
+  bad bigint;
+  last_from timestamptz;
+BEGIN
+  SELECT coalesce(sum(submitted), 0), coalesce(sum(wrong), 0) INTO sent, bad FROM code_stats
+    WHERE tenant_id = v_tenant AND at > t - interval '1 hour';
+  IF bad >= 1000 OR (bad >= 100 AND bad * 100 >= sent * 15) THEN
+    -- the window stays crossed until the newest bucket that still carries it over leaves
+    SELECT max(x.at) INTO last_from FROM (
+      SELECT at, sum(sum(submitted)) OVER w AS s, sum(sum(wrong)) OVER w AS r FROM code_stats
+       WHERE tenant_id = v_tenant AND at > t - interval '1 hour' GROUP BY at WINDOW w AS (ORDER BY at DESC)) x
+     WHERE x.r >= 1000 OR (x.r >= 100 AND x.r * 100 >= x.s * 15);
+    INSERT INTO attack_modes (tenant_id, until) VALUES (v_tenant, last_from + interval '2 hours')
+      ON CONFLICT (tenant_id) DO UPDATE SET until = excluded.until;
+    INSERT INTO alarms (tenant_id, kind) VALUES (v_tenant, 'elevated_mode')
+      ON CONFLICT (tenant_id, kind) WHERE cleared_at IS NULL DO NOTHING;
+    RETURN true;
+  END IF;
+  UPDATE attack_modes SET until = t + interval '1 hour' WHERE tenant_id = v_tenant AND until > t + interval '1 hour';
+  RETURN EXISTS (SELECT 1 FROM attack_modes WHERE tenant_id = v_tenant AND until > t);
+END $$;
+REVOKE ALL ON FUNCTION under_attack() FROM PUBLIC;
+
+-- Atomic code check. The subscriber row lock serialises every verification and replica for one number; an
+-- advisory lock per source key does the same across numbers. p_initiator is NULL for a service initiator.
+CREATE FUNCTION submit_code(p_verification_id text, p_code_hmac bytea, p_initiator bytea, p_session bytea,
+                            p_address bytea, p_max int DEFAULT 5)
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
 DECLARE
   v_tenant text := current_tenant();
@@ -581,55 +677,87 @@ DECLARE
   v verifications%ROWTYPE;
   s code_sends%ROWTYPE;
   k bytea;
-  wrong int;
+  correct boolean;
+  elevated boolean;
+  r record;
+  wrong_count int;
   lvl smallint;
+  hold interval;
   until_at timestamptz;
 BEGIN
   SELECT * INTO v FROM verifications WHERE tenant_id = v_tenant AND verification_id = p_verification_id;
   IF NOT FOUND THEN RETURN 'not_found'; END IF;
   k := uuid_send(v.subscriber_id);
   PERFORM 1 FROM subscribers WHERE tenant_id = v_tenant AND subscriber_id = v.subscriber_id FOR NO KEY UPDATE;
+  PERFORM pg_advisory_xact_lock(hashtextextended(x.name, 0)) FROM (
+    SELECT 'wrong:' || v_tenant || ':' || u.scope || ':' || encode(u.key, 'hex') AS name
+      FROM (VALUES ('wrong_init', p_initiator), ('wrong_sess', p_session), ('wrong_ip', p_address)) u(scope, key)
+     WHERE u.key IS NOT NULL ORDER BY 1) x;
 
-  IF EXISTS (SELECT 1 FROM cooldowns WHERE tenant_id = v_tenant AND scope = 'number_wrong'
-             AND limit_key = k AND blocked_until > clock()) THEN
+  IF EXISTS (SELECT 1 FROM cooldowns c WHERE c.tenant_id = v_tenant AND c.blocked_until > clock()
+             AND (c.scope, c.limit_key) IN (('number_wrong', k), ('wrong_init', p_initiator),
+                                            ('wrong_sess', p_session), ('wrong_ip', p_address))) THEN
     RETURN 'rate_limited';
   END IF;
   SELECT * INTO v FROM verifications WHERE tenant_id = v_tenant AND verification_id = p_verification_id FOR UPDATE;
   IF v.expires_at <= clock() THEN RETURN 'verification_expired'; END IF;
   IF v.status <> 'code_sent' THEN RETURN 'invalid_state'; END IF;
 
+  -- A send the provider rejected for this number looks like any other to the caller.
   SELECT * INTO s FROM code_sends WHERE tenant_id = v_tenant AND verification_id = p_verification_id
-    AND superseded_at IS NULL AND consumed_at IS NULL AND state IN ('accepted','ambiguous') FOR UPDATE;
+    AND superseded_at IS NULL AND consumed_at IS NULL AND state IN ('accepted','ambiguous','rejected') FOR UPDATE;
   IF NOT FOUND OR s.code_expires_at <= clock() THEN RETURN 'code_expired'; END IF;
+  IF s.failed_attempts >= 5 THEN RETURN 'attempts_exhausted'; END IF;
 
-  IF s.code_hmac = p_code_hmac THEN   -- HMAC values, so comparison timing does not reveal the code
+  correct := s.code_hmac = p_code_hmac AND s.state <> 'rejected';  -- HMACs: timing does not reveal the code
+  INSERT INTO code_stats (tenant_id, at, shard, submitted, wrong)
+    VALUES (v_tenant, date_trunc('second', clock()), floor(random() * 8), 1, CASE WHEN correct THEN 0 ELSE 1 END)
+    ON CONFLICT (tenant_id, at, shard) DO UPDATE
+    SET submitted = code_stats.submitted + 1, wrong = code_stats.wrong + excluded.wrong;
+  IF correct THEN
+    PERFORM under_attack();
     UPDATE code_sends SET consumed_at = clock()
       WHERE tenant_id = v_tenant AND operation_id = s.operation_id;
     RETURN 'correct';                 -- caller applies policy in this same transaction
   END IF;
 
-  INSERT INTO limit_events (tenant_id, scope, limit_key) VALUES (v_tenant, 'number_wrong', k);
+  elevated := under_attack();
   UPDATE code_sends SET failed_attempts = least(failed_attempts + 1, 5)
     WHERE tenant_id = v_tenant AND operation_id = s.operation_id;
-  SELECT count(*) INTO wrong FROM limit_events WHERE tenant_id = v_tenant AND scope = 'number_wrong'
-    AND limit_key = k AND at > clock() - interval '15 minutes';
-  IF wrong < max_wrong THEN RETURN 'code_incorrect'; END IF;
-
-  SELECT level INTO lvl FROM cooldowns WHERE tenant_id = v_tenant AND scope = 'number_wrong' AND limit_key = k
-    AND blocked_until > clock() - interval '24 hours';
-  until_at := clock() + CASE WHEN lvl IS NULL THEN interval '15 minutes' ELSE interval '1 hour' END;
-  INSERT INTO cooldowns (tenant_id, scope, limit_key, blocked_until, level)
-    VALUES (v_tenant, 'number_wrong', k, until_at,
-            CASE WHEN lvl IS NULL THEN 1 ELSE 2 END)
-    ON CONFLICT (tenant_id, scope, limit_key)
-    DO UPDATE SET blocked_until = excluded.blocked_until, level = excluded.level;
+  FOR r IN SELECT * FROM (VALUES
+      ('number_wrong', k, CASE WHEN elevated THEN least(max_wrong, 2) ELSE max_wrong END),
+      ('wrong_init', p_initiator, 5), ('wrong_sess', p_session, 5), ('wrong_ip', p_address, 20)) u(scope, key, most)
+    WHERE u.key IS NOT NULL LOOP
+    INSERT INTO limit_events (tenant_id, scope, limit_key) VALUES (v_tenant, r.scope, r.key);
+    SELECT count(*) INTO wrong_count FROM limit_events WHERE tenant_id = v_tenant AND scope = r.scope
+      AND limit_key = r.key AND at > clock() - interval '15 minutes';
+    CONTINUE WHEN wrong_count < r.most;
+    -- a repeat within 24 h of the last cooldown's end is longer
+    lvl := coalesce((SELECT level FROM cooldowns WHERE tenant_id = v_tenant AND scope = r.scope
+      AND limit_key = r.key AND blocked_until > clock() - interval '24 hours'), 0) + 1;
+    lvl := least(lvl, CASE WHEN r.scope IN ('wrong_init', 'wrong_sess') THEN 3 ELSE 2 END);
+    hold := CASE
+      WHEN r.scope IN ('wrong_init', 'wrong_sess') THEN
+        (ARRAY[interval '1 hour', interval '6 hours', interval '24 hours'])[lvl]
+      WHEN r.scope = 'number_wrong' AND elevated THEN interval '1 hour'
+      ELSE (ARRAY[interval '15 minutes', interval '1 hour'])[lvl] END;
+    INSERT INTO cooldowns (tenant_id, scope, limit_key, blocked_until, level)
+      VALUES (v_tenant, r.scope, r.key, clock() + hold, lvl)
+      ON CONFLICT (tenant_id, scope, limit_key)
+      DO UPDATE SET blocked_until = excluded.blocked_until, level = excluded.level;
+    until_at := greatest(until_at, clock() + hold);
+  END LOOP;
+  IF until_at IS NULL THEN RETURN 'code_incorrect'; END IF;
+  -- only the verification whose own wrong guess used up a limit fails
   UPDATE verifications SET status = 'failed', possession = 'not_verified', completed_at = clock(),
     restart_available_at = until_at, phone_ciphertext = NULL WHERE tenant_id = v_tenant AND verification_id = p_verification_id;
   RETURN 'attempts_exhausted';
 END $$;
 
-REVOKE ALL ON FUNCTION bump_counter(text, bytea, timestamptz, int), submit_code(text, bytea, int) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION bump_counter(text, bytea, timestamptz, int), submit_code(text, bytea, int) TO tg_app;
+REVOKE ALL ON FUNCTION take_rate(text[], bytea[], bigint[], int[]),
+  submit_code(text, bytea, bytea, bytea, bytea, int) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION take_rate(text[], bytea[], bigint[], int[]),
+  submit_code(text, bytea, bytea, bytea, bytea, int) TO tg_app;
 
 -- Does a remembered detection decide this verification? Its own clean answer outranks the memory only if it
 -- covers the tenant's window and was observed after the detection; equal times go to the detection.
@@ -889,38 +1017,141 @@ END $$;
 REVOKE ALL ON FUNCTION record_no_sim_swap(uuid, timestamptz, int) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION record_no_sim_swap(uuid, timestamptz, int) TO tg_app;
 
--- Reserve money before dispatch. Locking the global row, then the tenant row, serialises reservations.
-CREATE FUNCTION reserve_spend(p_operation uuid, p_country text, p_amount int)
-RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
+-- How long until a spend window has room for p_amount, NULL if it has now. A NULL tenant or country means all.
+CREATE FUNCTION spend_wait(p_tenant text, p_country text, p_window interval, p_cap bigint, p_amount int,
+                           p_at timestamptz) RETURNS interval
+LANGUAGE plpgsql SET search_path = tg, pg_temp AS $$
+DECLARE
+  total bigint;
+  first_free timestamptz;
+BEGIN
+  SELECT coalesce(sum(amount_minor), 0) INTO total FROM spend WHERE state <> 'released' AND at > p_at - p_window
+    AND (p_tenant IS NULL OR tenant_id = p_tenant) AND (p_country IS NULL OR country = p_country);
+  IF total + p_amount <= p_cap THEN RETURN NULL; END IF;
+  IF p_amount > p_cap THEN RETURN p_window; END IF;  -- it never fits: ask again a window later
+  SELECT min(x.at) INTO first_free FROM (
+    SELECT at, sum(amount_minor) OVER (ORDER BY at) AS freed FROM spend WHERE state <> 'released'
+      AND at > p_at - p_window AND (p_tenant IS NULL OR tenant_id = p_tenant)
+      AND (p_country IS NULL OR country = p_country)) x
+   WHERE x.freed >= total + p_amount - p_cap;
+  RETURN first_free + p_window - p_at;
+END $$;
+REVOKE ALL ON FUNCTION spend_wait(text, text, interval, bigint, int, timestamptz) FROM PUBLIC;
+
+-- Reserve money before dispatch. Locking the global row, then the tenant row, serialises reservations. Returns
+-- nothing when the money fits (and, with p_commit, is reserved); otherwise each cap in the way with its wait, or
+-- 'kill_switch' with none. Alarms open at 50% and 80% of the tenant's two caps and of the global cap.
+CREATE FUNCTION reserve_spend(p_operation uuid, p_country text, p_amount int, p_commit boolean)
+RETURNS TABLE (scope text, wait interval) LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
+#variable_conflict use_column
 DECLARE
   v_tenant text := current_tenant();
   g budgets%ROWTYPE;
   b budgets%ROWTYPE;
   t timestamptz;
+  c record;
+  w interval;
+  total bigint;
+  blocked boolean := false;
 BEGIN
-  IF v_tenant IS NULL OR p_amount <= 0 THEN RETURN 'refused'; END IF;
+  IF v_tenant IS NULL OR p_amount <= 0 THEN scope := 'kill_switch'; RETURN NEXT; RETURN; END IF;
   SELECT * INTO g FROM budgets WHERE budget_id = '*' FOR UPDATE;
-  IF NOT FOUND OR g.kill_switch THEN RETURN 'kill_switch'; END IF;
+  IF NOT FOUND OR g.kill_switch THEN scope := 'kill_switch'; RETURN NEXT; RETURN; END IF;
   SELECT * INTO b FROM budgets WHERE budget_id = v_tenant FOR UPDATE;
-  IF NOT FOUND OR b.kill_switch THEN RETURN 'kill_switch'; END IF;
+  IF NOT FOUND OR b.kill_switch THEN scope := 'kill_switch'; RETURN NEXT; RETURN; END IF;
   t := clock();   -- taken after the locks, so windows include every earlier reservation
-  IF (SELECT coalesce(sum(amount_minor), 0) FROM spend WHERE tenant_id = v_tenant AND state <> 'released'
-      AND at > t - interval '24 hours') + p_amount > b.daily_cap_minor
-   OR (SELECT coalesce(sum(amount_minor), 0) FROM spend WHERE tenant_id = v_tenant AND state <> 'released'
-      AND at > t - interval '1 hour') + p_amount > b.daily_cap_minor / 10 THEN
-    RETURN 'tenant_cap';
-  END IF;
-  IF (SELECT coalesce(sum(amount_minor), 0) FROM spend WHERE state <> 'released'
-      AND at > t - interval '24 hours') + p_amount > g.daily_cap_minor THEN
-    RETURN 'global_cap';
-  END IF;
+  FOR c IN SELECT * FROM (VALUES
+      ('tenant', v_tenant, NULL::text, interval '24 hours', b.daily_cap_minor),
+      ('tenant', v_tenant, NULL, interval '1 hour', b.daily_cap_minor / 10),
+      ('global', NULL, NULL, interval '24 hours', g.daily_cap_minor),
+      ('destination', v_tenant, p_country, interval '24 hours', b.daily_cap_minor * b.country_share_percent / 100),
+      ('destination', v_tenant, p_country, interval '1 hour', b.daily_cap_minor / 10 * b.country_share_percent / 100)
+    ) u(scope, tenant, country, span, cap) LOOP
+    w := spend_wait(c.tenant, c.country, c.span, c.cap, p_amount, t);
+    IF w IS NOT NULL THEN
+      blocked := true;
+      scope := c.scope; wait := w;
+      RETURN NEXT;
+    END IF;
+  END LOOP;
+  IF blocked OR NOT p_commit THEN RETURN; END IF;
   INSERT INTO spend (tenant_id, operation_id, country, amount_minor, at)
     VALUES (v_tenant, p_operation, p_country, p_amount, t);
-  RETURN 'reserved';
+  FOR c IN SELECT * FROM (VALUES
+      (v_tenant, v_tenant, 'spend_24h', interval '24 hours', b.daily_cap_minor),
+      (v_tenant, v_tenant, 'spend_1h', interval '1 hour', b.daily_cap_minor / 10),
+      ('*', NULL, 'spend_24h', interval '24 hours', g.daily_cap_minor)) u(owner, tenant, kind, span, cap) LOOP
+    SELECT coalesce(sum(amount_minor), 0) INTO total FROM spend WHERE state <> 'released' AND at > t - c.span
+      AND (c.tenant IS NULL OR tenant_id = c.tenant);
+    INSERT INTO alarms (tenant_id, kind) SELECT c.owner, c.kind || '_' || p FROM unnest(ARRAY[50, 80]) p
+      WHERE total * 100 >= c.cap * p
+      ON CONFLICT (tenant_id, kind) WHERE cleared_at IS NULL DO NOTHING;
+  END LOOP;
 END $$;
-REVOKE ALL ON FUNCTION reserve_spend(uuid, text, int) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION reserve_spend(uuid, text, int) TO tg_app;
+REVOKE ALL ON FUNCTION reserve_spend(uuid, text, int, boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION reserve_spend(uuid, text, int, boolean) TO tg_app;
 CREATE INDEX q_spend_global ON spend (at) WHERE state <> 'released';
+
+-- Automatic destination velocity block (contract, "Anti-enumeration and SMS pumping"): returns how long sends to
+-- this prefix stay blocked, or NULL. A prefix is blocked for 1 h when sends to it rise suddenly, or when too few
+-- of the codes sent to it are ever used. Starting values, untested. A refusal never extends a block.
+CREATE FUNCTION destination_block(p_prefix bytea) RETURNS interval
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
+DECLARE
+  v_tenant text := current_tenant();
+  cfg tenants%ROWTYPE;
+  t timestamptz := clock();
+  until_at timestamptz;
+  recent int; earlier int; matured int; used int;
+BEGIN
+  SELECT blocked_until INTO until_at FROM cooldowns WHERE tenant_id = v_tenant AND scope = 'destination'
+    AND limit_key = p_prefix AND blocked_until > t;
+  IF FOUND THEN RETURN until_at - t; END IF;
+  SELECT * INTO cfg FROM tenants WHERE tenant_id = v_tenant;
+  SELECT count(*) FILTER (WHERE at > t - interval '10 minutes'),
+         count(*) FILTER (WHERE at <= t - interval '10 minutes') INTO recent, earlier
+    FROM limit_events WHERE tenant_id = v_tenant AND scope = 'dest_send' AND limit_key = p_prefix
+     AND at > t - interval '24 hours';
+  -- codes live 5 minutes, so an older one that was not used never will be
+  SELECT count(*), count(c.consumed_at) INTO matured, used
+    FROM limit_events e JOIN code_sends c ON c.tenant_id = e.tenant_id AND c.operation_id = e.ref
+   WHERE e.tenant_id = v_tenant AND e.scope = 'dest_send' AND e.limit_key = p_prefix
+     AND e.at > t - interval '65 minutes' AND e.at <= t - interval '5 minutes';
+  IF NOT (recent >= cfg.velocity_rise_floor AND recent * 144 >= cfg.velocity_rise_factor * earlier)
+     AND NOT (matured >= cfg.velocity_min_sends AND used * 100 < matured * cfg.velocity_min_completion_percent) THEN
+    RETURN NULL;
+  END IF;
+  INSERT INTO cooldowns (tenant_id, scope, limit_key, blocked_until) VALUES (v_tenant, 'destination', p_prefix,
+      t + interval '1 hour')
+    ON CONFLICT (tenant_id, scope, limit_key) DO UPDATE SET blocked_until = excluded.blocked_until;
+  INSERT INTO alarms (tenant_id, kind) VALUES (v_tenant, 'destination_velocity')
+    ON CONFLICT (tenant_id, kind) WHERE cleared_at IS NULL DO NOTHING;
+  RETURN interval '1 hour';
+END $$;
+REVOKE ALL ON FUNCTION destination_block(bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION destination_block(bytea) TO tg_app;
+
+-- Monthly audit partitions exist two months ahead; the sweeper calls this, having no right to create tables.
+CREATE FUNCTION ensure_audit_partitions() RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
+DECLARE
+  month date;
+BEGIN
+  FOR i IN 0 .. 2 LOOP
+    month := date_trunc('month', clock() AT TIME ZONE 'UTC') + make_interval(months => i);
+    BEGIN
+      EXECUTE format('CREATE TABLE IF NOT EXISTS tg.%I PARTITION OF tg.audit_events FOR VALUES FROM (%L) TO (%L)',
+        'audit_events_' || to_char(month, 'YYYY_MM'), month::text || ' 00:00+00',
+        (month + interval '1 month')::date::text || ' 00:00+00');
+    EXCEPTION WHEN duplicate_table OR unique_violation THEN NULL;  -- another replica made it
+      WHEN check_violation THEN  -- rows for that month already sit in the default partition
+        INSERT INTO alarms (tenant_id, kind) VALUES ('*', 'audit_default_partition')
+          ON CONFLICT (tenant_id, kind) WHERE cleared_at IS NULL DO NOTHING;
+    END;
+  END LOOP;
+END $$;
+REVOKE ALL ON FUNCTION ensure_audit_partitions() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION ensure_audit_partitions() TO tg_worker;
 ```
 
 `mock` is created only where providers are simulated; a production migration leaves it out, with its grants,
@@ -943,20 +1174,20 @@ the setting and filters every statement by it. `PUBLIC` cannot execute them. `tg
 
 | Table | Direct writes | Why | Not allowed, and done by |
 |---|---|---|---|
-| `subscribers` | insert id; update `last_seen_at` | first sight of a number | SIM swap memory: `record_sim_swap`, `record_no_sim_swap` |
+| `subscribers` | insert id; update `last_seen_at`, `has_verification` | first sight of a number | SIM swap memory: `record_sim_swap`, `record_no_sim_swap` |
 | `subscriber_lookups`, `pairwise_subjects` | insert | new number, key re-version, new audience | change or delete |
 | `verifications` | insert; update flow columns | the policy engine lives in the application | approve, queue, expire a review, rewrite a queued or finished row, lift a block (trigger); identity and transaction columns (no privilege) |
 | `code_sends` | insert; update `superseded_at` | a new send replaces the old | state and provider reference: dispatcher; attempts and consumption: `submit_code` |
 | `evidence_issues` | insert; update `superseded_at`, `consumed_at` | issue and online verify | unsetting either mark (trigger) |
 | `outbox` | insert | send and event rows | claim and complete: dispatcher |
-| `idempotency` | insert; update and delete while `in_progress` | claim, store, release after `5xx`/`429` | touching a finished record (restrictive policy) |
-| `limit_events` | insert scope and key | send and source limits | delete, back-date |
+| `idempotency` | insert; update and delete while `in_progress` | claim, take over, store, release | touching a finished record (restrictive policy) |
+| `limit_events` | insert scope, key and ref | every counted limit | delete, back-date |
 | `audit_events` | insert, without id or time | evidence, sign-in, checks | update, delete |
 | `callback_events`, `mock.demo_messages` | insert | dedupe; mock inbox | - |
 | `review_cases`, `review_reasons` | none | - | `queue_review`, `decide_review`, `record_sim_swap`, sweeper |
-| `cooldowns` | none | - | `submit_code` |
-| `limit_counters` | none | - | `bump_counter`, which only adds one |
-| `spend` | none | - | `reserve_spend`; settling a reservation: dispatcher |
+| `cooldowns` | none (read) | - | `submit_code`, `destination_block` |
+| `rate_buckets`, `code_stats`, `attack_modes`, `alarms` | none | - | `take_rate`, `under_attack`, `submit_code`, `reserve_spend`, `destination_block`, sweeper |
+| `spend` | none | - | `reserve_spend`; settling a reservation: the worker role |
 | `budgets`, `prices`, `tenants`, `audiences`, `policies`, `operators` | none (read) | - | administrator |
 
 **Administrator path.** Budgets, the kill switch, prices, tenants, keys, policies and operators are changed only
@@ -989,14 +1220,14 @@ after the longest subscriber retention. Removing it earlier would forget cooldow
 
 ### 5.1 Attempt counting (`submit_code`)
 
-`SELECT submit_code($1, $2)` in the request transaction. It locks the subscriber row, so every submission for
-one number is serialised across verifications and replicas, then the verification. On `correct` the caller
-applies policy before commit. The code HMAC is computed by the application; the function never sees a code. The
-caller can lower the threshold (elevated mode) but not raise it, and cannot change the window.
-
-The function covers the number rule only. Still to write in P2, under the same lock: source and IP cooldowns,
-the 1 h cooldown of elevated mode, and the provider-checked path, which reserves an attempt before the provider
-call and settles it afterwards.
+`submit_code(verification, code_hmac, initiator, session, address, max)` runs in the request transaction, after
+the application has locked the subscriber row and the sources and checked every cooldown and the limit of 30
+submissions per address in 10 minutes. It serialises every submission for one number across verifications and
+replicas, counts a wrong code against the number and against each source, and starts the cooldowns, their
+repeats and elevated mode. On `correct` the caller applies policy before commit. The code HMAC is computed by the
+application; the function never sees a code. The caller can lower the threshold but not raise it, and cannot
+change a window. Still to write: the provider-checked path, which reserves an attempt before the provider call
+and settles it afterwards.
 
 ### 5.2 Review (`queue_review`, `decide_review`, `expire_review`)
 
@@ -1055,11 +1286,20 @@ UPDATE tg.subscribers SET sim_swap_cleared_at = NULL
 
 ### 5.4 Spend (`reserve_spend`)
 
-The dispatch transaction reserves before the outbox row exists. Locking the global row serialises all
-reservations; that is simple and exact, and at the v1 load target (50 operations/s) expected to be acceptable
-but unmeasured. If it becomes a bottleneck, keep per-tenant locks and reserve global money in blocks. An
-ambiguous send stays `reserved` (counted) until reconciled. Per-country shares of the cap are not in the
-function yet.
+The dispatch transaction reserves before the outbox row exists. `reserve_spend` locks the global budget row and
+then the tenant's, which serialises all reservations: simple and exact. If it becomes a bottleneck, keep
+per-tenant locks and reserve global money in blocks. It applies the global 24 h cap, the tenant's 24 h and 1 h
+caps (the 1 h cap is a tenth), each country's share of the 24 h cap (`budgets.country_share_percent`, 50) and the
+kill switches, raises the 50% and 80% alarms, and answers how long until the amount would fit. A price that is not
+in `prices` is refused before anything is reserved.
+
+A reservation becomes `spent` when the provider accepts, `released` when nothing was sent, and stays `reserved`
+(counted) when the outcome is unknown. The kill switch is read again in the transaction that marks a send
+`sending`.
+
+`destination_block(prefix)` blocks sends to one number range (the number without its last four digits) for a
+while when many codes were sent to it and few completed, or when it rises far above its usual rate. The numbers
+are in `tenants.velocity_*`; they are starting values and untested against real traffic.
 
 ### 5.5 Evidence: issue, block, consume
 
@@ -1114,14 +1354,34 @@ RETURNING e.jti;
 
 ### 5.6 Idempotency
 
-```sql
--- q_idem_claim: no row returned means the key exists; read it and replay, or answer 409 in progress / 422
-INSERT INTO tg.idempotency (tenant_id, operation, idem_key, fingerprint) VALUES ($1,$2,$3,$4)
-ON CONFLICT DO NOTHING RETURNING idem_key;
-```
+The rule: **a key is held by one attempt at a time, under a 30 s lease; a retry after the lease has run out
+takes the key over and runs the operation again, and every step of the operation that must not happen twice is
+found, not repeated.**
 
-The claim commits with the work it protects where the work is local. Around a provider call it commits first,
-and the dispatch state makes recovery safe (architecture §6.2). `5xx` and `429` delete the claim.
+A key's row has `owner` (the attempt that holds it), `locked_until` and `ref` (what the operation already made).
+
+1. The claim inserts the row and commits. A second request with the key answers `409 idempotency_in_progress`
+   while the lease runs, and `422` if its body differs.
+2. An operation that is one transaction stores its answer in that transaction (submit a code, issue evidence,
+   the end of a start and of a SIM swap check). A crash therefore leaves either both the effect and the answer, or
+   neither.
+3. An operation that commits something before it ends writes `ref` in that same commit: the verification a start
+   created, the send operation a code request reserved, the count of a SIM swap check. A retry that takes over
+   resumes from `ref`. It does not create a second verification, count twice or make a second send.
+4. A send is never repeated after it may have left. A send found `pending` was never handed to a provider: it is
+   marked `not_sent`, its money and counts are given back, and the retry makes a new one. A send found `sending`
+   may have reached the provider: it is marked `ambiguous`, stays counted, and the answer says `unknown`.
+5. Every write of an attempt names its `owner`. An attempt that was only slow, and lost its key, can store nothing;
+   the state changes under it are conditional updates and row locks, so it cannot apply an effect twice either.
+6. A `5xx` or `429` answer is not stored: the claim is deleted, or, with a `ref`, its lease is ended so that the
+   retry resumes it. `401`, `403` and `404` are not stored.
+
+Why this is safe: (no second send) the only call that leaves the process follows a committed change from
+`pending` to `sending`, which succeeds once, and no path goes back; (no second accepted code) acceptance consumes
+the code under the subscriber lock in the transaction that stores the answer; (no second evidence) the issue and
+the stored token are one transaction. The sweeper settles sends that no retry ever comes back for, after 30 s.
+
+`services/internal/processes` kills the service process at every step of every such operation and retries.
 
 ### 5.7 Deadlocks
 
@@ -1177,14 +1437,18 @@ Only the outbox plan was inspected. Check the others with `EXPLAIN (ANALYZE, BUF
 
 ## 8. Rate-limit state
 
-- **Number and source limits** are exact sliding windows in `limit_events`, counted under the subscriber row lock.
-  Rows older than 25 h are deleted in batches.
-- **Tenant and IP request rates** use `limit_counters`, fixed windows split into shards to avoid one hot row,
-  through `bump_counter(scope, key, window_start, shard)`, which adds one and returns the window total. A fixed
-  window allows up to twice the rate at a boundary; accepted for these limits only.
-- **Cooldowns** are rows with `blocked_until`; a refused call writes nothing.
-- A request that hits several limits is checked against all before anything is counted.
-- Database failure means `503`; no limit fails open.
+Every counter is in Postgres, so replicas share it.
+
+- **Number, source and address limits** are exact sliding windows in `limit_events`, counted under the subscriber
+  row lock or the advisory lock of the source.
+- **Tenant and caller-address request rates** are token buckets (GCRA) in `rate_buckets`, taken by `take_rate`.
+  A refused request takes nothing. If the database clock goes back, a bucket further ahead than its burst is
+  reset.
+- **Cooldowns** are rows with `blocked_until`; a refused call writes nothing and extends nothing.
+- A request that hits several limits is checked against all before anything is counted; the longest wait is the
+  answer.
+- A database failure, also reading or writing a counter, means `503` and no send; no limit fails open. A counter
+  table that was emptied, not lost, cannot be told from a quiet day.
 
 ## 9. Retention and partitioning
 
@@ -1196,7 +1460,9 @@ All periods are proposals for the owner (`docs/open-questions.md`).
 | Code ciphertext | until dispatched | set NULL on leaving `pending` |
 | Demo messages | 10 minutes | sweeper; reads already filter on `expires_at` |
 | Idempotency | 24 h | batch delete |
-| Limit events and counters | 25 h | batch delete |
+| Limit events, code statistics, rate buckets, elevated mode | 25 h | batch delete |
+| Cooldowns | 24 h after they end | batch delete |
+| Outbox, mock scenarios, cleared alarms | 90 days | batch delete |
 | Verifications, sends, evidence records, review cases | 90 days | batch delete, children first |
 | Operator reason text | 90 days | `reason = NULL, redacted_at = tg.clock()`; the audit row keeps only the reason id |
 | Subscribers and pairwise subjects | 13 months idle, never before `sim_swap_until` | batch delete; afterwards the person gets a new `sub` |
@@ -1205,6 +1471,9 @@ All periods are proposals for the owner (`docs/open-questions.md`).
 | Keyed `end_user_ip` | with the verification | batch delete |
 | Spend rows | 13 months | batch delete |
 | Audit | 13 months online, longer in the archive | owner detaches and drops a monthly partition after checking the archive |
+
+The sweeper expires every second (demo messages with it) and runs the batched deletes every minute. It creates the
+audit partitions two months ahead (`ensure_audit_partitions`); detaching and dropping old ones is not built.
 
 Deleting verifications needs review cases removed first, so the sweeper role does both; the final-state trigger
 blocks updates, not deletes. Only `audit_events` is partitioned: it is append-only, ages by time and is the one
@@ -1228,7 +1497,7 @@ holds ids and states, never free text or numbers. Export and reconciliation are 
 | Lock waits and time in `reserve_spend`, `submit_code` | hot rows | p95 over 100 ms |
 | `pg_stat_statements` top total and mean time | query regressions | weekly review |
 | Sequential scans on the large tables | missing index | any sustained |
-| Dead tuples and autovacuum age on `limit_events`, `limit_counters`, `idempotency`, `outbox`, `verifications` | high churn | dead over 20% |
+| Dead tuples and autovacuum age on `limit_events`, `rate_buckets`, `idempotency`, `outbox`, `verifications` | high churn | dead over 20% |
 | Table and index size, bloat | growth | trend |
 | Oldest unclaimed outbox item | dispatcher stuck | over 30 s |
 | Sends `sending` over 60 s; `ambiguous` count and age | reconciliation | any over 24 h |
@@ -1237,7 +1506,7 @@ holds ids and states, never free text or numbers. Export and reconciliation are 
 | Spend against caps | abuse | 50% and 80% |
 | Connections, replication lag, disk, backup age, restore test | operations | per deployment |
 
-Give `limit_events` and `limit_counters` more aggressive autovacuum settings once load shows what is needed.
+Give `limit_events` and `rate_buckets` more aggressive autovacuum settings once load shows what is needed.
 
 ## 12. What was run
 
@@ -1246,6 +1515,8 @@ evidence statements (§5.5) from this document, so what ran is what is written h
 through a login role that is a member of `tg_app`, sweeper statements as `tg_worker`, objects owned by the
 non-superuser `tg_owner`. 125 checks passed, none failed. The script was temporary and is not in the repository;
 P1 should turn it into CI tests.
+The table below is that run, on the design draft; `bump_counter` has since been replaced by `take_rate`. What is
+tested now is in `services/`.
 
 | Test | Result |
 |---|---|
@@ -1265,6 +1536,6 @@ P1 should turn it into CI tests.
 
 A race test that finds no deadlock does not prove there is none; hence the retry rule (§5.7).
 
-**Not run:** source and IP limits, elevated mode, the provider-checked path, the global spend cap, per-country
-shares, retention jobs other than the SIM memory purge, audit export, partition maintenance, a restore, and any
-load test.
+**Since then, in `services/`:** the limits, cooldowns, elevated mode, spend caps and shares, idempotency across
+killed processes, tenant separation and retention have Go tests on PostgreSQL 17. **Not run:** the
+provider-checked path, audit export, a restore.

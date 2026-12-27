@@ -122,3 +122,7 @@ export function Link({ to, children, className, current }: { to: string; childre
     </a>
   )
 }
+
+/** What to say after an outcome we don't know: it depends on where reading the case again stands. */
+export const unknownKey = (reading: boolean, unread: boolean) =>
+  reading ? 'dash.decision.unknownReading' : unread ? 'dash.decision.unknownNotRead' : 'dash.decision.unknown'

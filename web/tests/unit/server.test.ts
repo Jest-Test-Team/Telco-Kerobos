@@ -1,4 +1,6 @@
-import { describe, expect, test } from 'vitest'
+import { NextRequest } from 'next/server'
+import { afterEach, describe, expect, test, vi } from 'vitest'
+import { current, handle } from '../../src/server/bff'
 import { loadConfig } from '../../src/server/config'
 import { ContractError, sanitiseProblem, sanitiseView } from '../../src/server/sanitise'
 
@@ -43,5 +45,36 @@ describe('what may reach the browser', () => {
     expect(sanitiseProblem(401, { code: 'unauthorized' }, '5')).toEqual({ code: 'service_unavailable' })
     expect(sanitiseProblem(429, { code: 'rate_limited', limit_scope: 'code_checks', retry_after_seconds: 840, title: 'x' }))
       .toEqual({ code: 'rate_limited', limit_scope: 'code_checks', retry_after_seconds: 840 })
+  })
+})
+
+describe('what is logged when the service cannot be read', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  const SECRET = '+447700900456 314159' // a fictional number and code
+  const thrown = (name: string) => () => Promise.reject(Object.assign(new Error(SECRET), { name }))
+
+  test.each([
+    ['not JSON', 'api', async () => new Response(SECRET)],
+    ['wrong shape', 'api', async () => Response.json({ status: SECRET })],
+    ['timed out', 'api', thrown('TimeoutError')],
+    ['unreachable', 'api', thrown('TypeError')],
+    ['bad configuration', SECRET, async () => new Response()],
+  ])('%s: our own words only', async (words, backend, answer) => {
+    vi.stubEnv('TELCOGUARD_BACKEND', backend)
+    vi.stubEnv('TELCOGUARD_API_URL', 'http://127.0.0.1:9')
+    vi.stubEnv('TELCOGUARD_API_KEY', 'test-key')
+    vi.stubGlobal('fetch', answer)
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const request = new NextRequest('http://127.0.0.1/api/verification', {
+      headers: { cookie: `tg_session=${'A'.repeat(43)}; tg_vrf=vrf_${'0'.repeat(32)}` },
+    })
+    const response = await handle(request, current)
+    expect(await response.json()).toEqual({ state: 'problem', problem: { code: 'service_unavailable' } })
+    expect(logged.mock.calls).toEqual([[`verification route failed: ${words}`]])
   })
 })

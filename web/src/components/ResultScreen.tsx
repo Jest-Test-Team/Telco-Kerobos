@@ -99,8 +99,11 @@ function WaitingForReview({ snapshot, receive }: StepProps) {
   const [failed, setFailed] = useState(false)
   const [checking, setChecking] = useState(false)
   const nextCheck = useRef(receivedAt + POLL_MS)
-  const askedAtClose = useRef(false)
+  /** The one extra check at closing time. */
+  const atClose = useRef<'ahead' | 'due' | 'asked'>('ahead')
   const busy = useRef(false)
+  /** Retry-After of the last answer: no check of our own before this. */
+  const retryUntil = useRef(0)
 
   const check = useCallback(async () => {
     if (busy.current) return
@@ -112,7 +115,10 @@ function WaitingForReview({ snapshot, receive }: StepProps) {
     else {
       setFailed(true)
       const retry = reply.state === 'problem' ? reply.problem.retry_after_seconds : undefined
-      if (retry) nextCheck.current = Date.now() + Math.max(retry * 1000, POLL_MS)
+      if (retry) {
+        retryUntil.current = Date.now() + retry * 1000
+        nextCheck.current = Date.now() + Math.max(retry * 1000, POLL_MS)
+      }
     }
     setChecking(false)
     busy.current = false
@@ -120,10 +126,13 @@ function WaitingForReview({ snapshot, receive }: StepProps) {
 
   useEffect(() => {
     if (document.visibilityState !== 'visible') return
-    const closed = !askedAtClose.current && now + offset >= closesAt
-    if (closed) askedAtClose.current = true
+    // Remembered once due: an answer that was slow to arrive carries an old server time.
+    if (atClose.current === 'ahead' && now + offset >= closesAt) atClose.current = 'due'
+    // It waits for a check in flight and for Retry-After.
+    const closed = atClose.current === 'due' && !busy.current && Date.now() >= retryUntil.current
+    if (closed) atClose.current = 'asked'
     if (closed || now >= nextCheck.current) void check()
-  }, [now, offset, closesAt, check])
+  }, [now, offset, closesAt, check, checking])
 
   const closingSoon = closesAt - (now + offset) <= 5 * 60_000
 

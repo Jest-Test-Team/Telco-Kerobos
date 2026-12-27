@@ -3,9 +3,9 @@ import { createHash, randomBytes } from 'node:crypto'
 import { isIP } from 'node:net'
 import { NextResponse, type NextRequest } from 'next/server'
 import { COUNTRIES, DEMO_SCENARIOS, type ApiReply, type Problem } from '../shared/types'
-import { loadConfig, type Config } from './config'
-import { sanitiseMessages, sanitiseProblem, sanitiseView } from './sanitise'
-import type { UpstreamRequest, UpstreamResponse } from './upstream'
+import { ConfigError, loadConfig, type Config } from './config'
+import { ContractError, sanitiseMessages, sanitiseProblem, sanitiseView } from './sanitise'
+import { UpstreamError, type UpstreamRequest, type UpstreamResponse } from './upstream'
 
 const SESSION = 'tg_session'
 const VERIFICATION = 'tg_vrf'
@@ -56,6 +56,16 @@ const statusFor = (reply: ApiReply) => {
   return 409
 }
 
+/**
+ * All that is logged about a failure. Only these words of our own: the text of an error can quote an
+ * answer or a request, and those can hold a number or a code.
+ */
+const describe = (error: unknown) =>
+  error instanceof UpstreamError ? error.failure
+    : error instanceof ContractError ? 'wrong shape'
+      : error instanceof ConfigError ? 'bad configuration'
+        : 'unexpected error'
+
 /** Runs a route with the browser's session, and turns every unexpected failure into a neutral error. */
 export async function handle(request: NextRequest, run: (context: Context) => Promise<ApiReply>): Promise<NextResponse> {
   let reply: ApiReply
@@ -81,8 +91,7 @@ export async function handle(request: NextRequest, run: (context: Context) => Pr
       reply = await run(context)
     }
   } catch (error) {
-    // Never log request or response bodies: they can hold a number or a code.
-    console.error('verification route failed:', error instanceof Error ? error.message : 'unknown error')
+    console.error(`verification route failed: ${describe(error)}`)
     reply = problemReply({ code: 'service_unavailable' })
   }
 

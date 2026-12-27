@@ -123,6 +123,10 @@ func TestFailoverOnlyAfterADefiniteFailure(t *testing.T) {
 		t.Errorf("%d accepted", n)
 	}
 
+	// a verification has two sends, so the next two cases use one of their own
+	vid = e.Start("+447700900704", sms, nil).String("verification_id")
+	first.outcome, second.outcome = provider.Accepted, provider.Accepted
+	e.SendCode(vid, "sms")
 	first.outcome = provider.Ambiguous
 	second.calls.Store(0)
 	e.Advance(time.Minute)
@@ -131,13 +135,18 @@ func TestFailoverOnlyAfterADefiniteFailure(t *testing.T) {
 	}
 
 	// all definitely not sent: 503, and the earlier code is still the usable one
+	vid = e.Start("+447700900705", sms, nil).String("verification_id")
+	first.outcome = provider.Accepted
+	e.SendCode(vid, "sms")
 	first.outcome, second.outcome = provider.NotSent, provider.NotSent
 	e.Advance(time.Minute)
-	before := testenv.One[string](e, live)
+	usable := live + " AND verification_id = '" + vid + "'"
+	before := testenv.One[string](e, usable)
 	if r := e.SendCode(vid, "sms"); r.Status != 503 {
 		t.Errorf("%s", r.Raw)
 	}
-	if testenv.One[string](e, live) != before || testenv.One[int](e, "SELECT send_count::int FROM tg.verifications") != 2 {
+	if testenv.One[string](e, usable) != before ||
+		testenv.One[int](e, "SELECT send_count::int FROM tg.verifications WHERE verification_id=$1", vid) != 1 {
 		t.Error("a failed resend replaced or counted")
 	}
 }
