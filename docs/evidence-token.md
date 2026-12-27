@@ -1,6 +1,6 @@
 # TelcoGuard evidence token, profile `tg-hybrid-1`
 
-Status: design draft, no TelcoGuard code exists. The API is `docs/api/openapi.yaml`; claim and enum names here
+Status: design draft. `services/` implements it for the phase 1 demonstration. The API is `docs/api/openapi.yaml`; claim and enum names here
 match its `EvidenceClaims` schema.
 
 ## 1. What evidence means, and what it does not

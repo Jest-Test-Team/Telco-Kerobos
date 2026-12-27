@@ -1,6 +1,6 @@
 # TelcoGuard v1 architecture
 
-Status: design draft, no code exists. Contract: `docs/api/openapi.yaml`. Token: `docs/evidence-token.md`.
+Status: design draft. Phase 1 (the core on simulated providers) is built in `services/`. Contract: `docs/api/openapi.yaml`. Token: `docs/evidence-token.md`.
 Data: `docs/postgres.md`.
 
 ## 1. Scope
@@ -111,6 +111,9 @@ callback query strings are never logged.
 ## 4. Main flows
 
 ### 4.1 Network verification, then evidence
+
+The SIM swap check is made at start for every method when no final answer comes earlier; a detected or remembered
+swap denies there. The diagrams show the further checks.
 
 ```mermaid
 sequenceDiagram
