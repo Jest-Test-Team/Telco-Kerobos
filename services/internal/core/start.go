@@ -122,8 +122,10 @@ func normalise(number, country string) (phone, error) {
 	case !phonenumbers.IsValidNumber(n):
 		return phone{}, Fail(422, "invalid_number")
 	}
+	// premium and non-mobile ranges, where numbering metadata identifies them
 	switch phonenumbers.GetNumberType(n) {
-	case phonenumbers.PREMIUM_RATE, phonenumbers.SHARED_COST:
+	case phonenumbers.PREMIUM_RATE, phonenumbers.SHARED_COST, phonenumbers.FIXED_LINE, phonenumbers.TOLL_FREE,
+		phonenumbers.VOIP, phonenumbers.PAGER, phonenumbers.UAN, phonenumbers.VOICEMAIL:
 		return phone{}, Fail(422, "unsupported_number")
 	}
 	nsn := phonenumbers.GetNationalSignificantNumber(n)
