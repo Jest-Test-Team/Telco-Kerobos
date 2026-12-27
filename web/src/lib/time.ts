@@ -13,6 +13,23 @@ export function useNow(intervalMs = 1000): number {
   return now
 }
 
+/** A moment, on both of this device's clocks. */
+export interface Moment {
+  wall: number
+  steady: number
+}
+
+export const moment = (): Moment => ({ wall: Date.now(), steady: performance.now() })
+
+/** Longer ago than anything on this device. */
+export const NEVER: Moment = { wall: 0, steady: 0 }
+
+/**
+ * Time passed since then. The steady clock keeps going when the computer's clock is set back, but may stop
+ * while the computer sleeps, which the computer's clock counts. So the longer of the two.
+ */
+export const since = (then: Moment) => Math.max(Date.now() - then.wall, performance.now() - then.steady)
+
 export const countdown = (ms: number) => {
   const seconds = Math.max(0, Math.ceil(ms / 1000))
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
