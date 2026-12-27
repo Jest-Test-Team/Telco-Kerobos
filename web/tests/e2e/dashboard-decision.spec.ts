@@ -26,6 +26,28 @@ async function holdReads(page: Page) {
   return { arrived, release }
 }
 
+/** The press ids this tab sends, as they leave the browser. */
+function pressIds(page: Page) {
+  const ids: string[] = []
+  page.on('request', (request) => {
+    if (request.method() !== 'POST') return
+    const id = (request.postDataJSON() as { press_id?: string } | null)?.press_id
+    if (id) ids.push(id)
+  })
+  return ids
+}
+
+/** Another reviewer signs in from a second tab of the same browser, without this tab hearing of it yet. */
+async function takeOver(page: Page, locale: Parameters<typeof signIn>[1]) {
+  // Held off so that a timed session read cannot notice the change half way.
+  await page.route('**/api/operator/session', (route) => route.abort())
+  await page.context().clearCookies({ name: /tg_/ })
+  const other = await page.context().newPage()
+  await signIn(other, locale, 'reviewer_b')
+  await other.close()
+  await page.unroute('**/api/operator/session')
+}
+
 for (const locale of LOCALES) {
   const t = TEXT[locale]
   const panel = (page: Parameters<typeof decision>[0]) => decision(page)
@@ -120,7 +142,7 @@ for (const locale of LOCALES) {
     test('each unanswered press keeps its own key, whatever is pressed in between', async ({ page, service }) => {
       await openCase(page, locale, service, 'waiting')
       const other = `${GOOD_REASON} again`
-      // A, B, A with no answer, more answers that settle nothing, then a refusal: A keeps one key until then.
+      // A, B, A with no answer, more answers that settle nothing, then a definite refusal: A keeps one key until then.
       const presses = [
         ['reject', GOOD_REASON, 500, 'internal_error'], // A, and its answer is lost on the way back
         ['approve', GOOD_REASON, 500, 'internal_error'], // B: another decision
@@ -128,7 +150,10 @@ for (const locale of LOCALES) {
         ['reject', GOOD_REASON, 503, 'service_unavailable'], // A
         ['approve', GOOD_REASON, 409, 'idempotency_in_progress'], // B
         ['reject', other, 500, 'internal_error'], // C: another reason
-        ['reject', GOOD_REASON, 403, 'forbidden'], // A is refused for good
+        ['reject', GOOD_REASON, 403, 'forbidden'], // A: refused before the key is looked at
+        ['reject', GOOD_REASON, 404, 'not_found'], // A
+        ['reject', GOOD_REASON, 403, 'csrf_failed'], // A
+        ['reject', GOOD_REASON, 422, 'idempotency_mismatch'], // A is answered for good
         ['reject', GOOD_REASON, 500, 'internal_error'], // the same content is now a new request
       ] as const
       await page.route('**/api/operator/verifications/*/decision', async (route) => {
@@ -143,10 +168,31 @@ for (const locale of LOCALES) {
         await expect(dialog(page)).toHaveCount(0)
         await expect(reasonBox(page, locale)).toBeEnabled()
       }
-      const [a, b, a2, a3, b2, c, a4, fresh] = await keysSent(service, 'decision')
-      expect([a2, a3, a4]).toEqual([a, a, a])
+      const [a, b, a2, a3, b2, c, a4, a5, a6, a7, fresh] = await keysSent(service, 'decision')
+      expect([a2, a3, a4, a5, a6, a7]).toEqual([a, a, a, a, a, a])
       expect(b2).toBe(b)
       expect(new Set([a, b, c, fresh]).size).toBe(4)
+    })
+
+    test('another operator signing in from another tab takes over none of the kept presses', async ({ page, service }) => {
+      await openCase(page, locale, service, 'waiting')
+      const sent = pressIds(page)
+      await service.control('fault', { operation: 'decision', reply: problemReply(500, 'internal_error') })
+      await choose(page, locale, 'reject')
+      await confirm(page, locale, 'reject')
+      await expect(dialog(page)).toHaveCount(0)
+      await takeOver(page, locale)
+      // This tab still holds the first operator's page. Its next try is refused, and shows who is signed in now.
+      await choose(page, locale, 'reject')
+      await confirm(page, locale, 'reject')
+      await expect(page.getByTestId('operator')).toContainText('Test Reviewer B')
+      await expect(reasonBox(page, locale)).toHaveValue('')
+      await choose(page, locale, 'reject')
+      await confirm(page, locale, 'reject')
+      await expect(heading(page, t.rejectedStatus)).toBeVisible()
+      expect(sent).toHaveLength(3)
+      expect(sent[1]).toBe(sent[0])
+      expect(sent[2]).not.toBe(sent[0])
     })
 
     test('a reason with a NUL character is refused by the screen and by the dashboard server', async ({ page, service }) => {
@@ -597,7 +643,10 @@ for (const locale of LOCALES) {
         [GOOD_REASON, 429, 'rate_limited'], // A
         [GOOD_REASON, 503, 'service_unavailable'], // A
         [other, 409, 'idempotency_in_progress'], // B
-        [GOOD_REASON, 403, 'forbidden'], // A is refused for good
+        [GOOD_REASON, 403, 'forbidden'], // A: refused before the key is looked at
+        [GOOD_REASON, 404, 'not_found'], // A
+        [GOOD_REASON, 403, 'csrf_failed'], // A
+        [GOOD_REASON, 422, 'idempotency_mismatch'], // A is answered for good
         [GOOD_REASON, 500, 'internal_error'], // the same content is now a new request
       ] as const
       await page.route('**/api/operator/verifications/*/block-evidence', async (route) => {
@@ -612,10 +661,29 @@ for (const locale of LOCALES) {
         await expect(dialog(page)).toHaveCount(0)
         await expect(block(page).getByRole('button', { name: t.block })).toBeEnabled()
       }
-      const [a, b, a2, a3, b2, a4, fresh] = await keysSent(service, 'block')
-      expect([a2, a3, a4]).toEqual([a, a, a])
+      const [a, b, a2, a3, b2, a4, a5, a6, a7, fresh] = await keysSent(service, 'block')
+      expect([a2, a3, a4, a5, a6, a7]).toEqual([a, a, a, a, a, a])
       expect(b2).toBe(b)
       expect(new Set([a, b, fresh]).size).toBe(3)
+    })
+
+    test('another operator signing in from another tab takes over none of the kept blocks', async ({ page, service }) => {
+      await openCase(page, locale, service, 'approved')
+      const sent = pressIds(page)
+      await service.control('fault', { operation: 'block', reply: problemReply(500, 'internal_error') })
+      await ask(page)
+      await press(page)
+      await expect(dialog(page)).toHaveCount(0)
+      await takeOver(page, locale)
+      await ask(page)
+      await press(page)
+      await expect(page.getByTestId('operator')).toContainText('Test Reviewer B')
+      await ask(page)
+      await press(page)
+      await expect(block(page).getByRole('button')).toHaveCount(0)
+      expect(sent).toHaveLength(3)
+      expect(sent[1]).toBe(sent[0])
+      expect(sent[2]).not.toBe(sent[0])
     })
 
     test('a reason with a NUL character is refused before anything is sent', async ({ page, service }) => {

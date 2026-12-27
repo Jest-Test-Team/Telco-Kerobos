@@ -205,7 +205,8 @@ export function Dashboard() {
         <SessionWarning endsAt={endsAt} atLimit={atLimit} left={endsAt - serverNow} onStay={() => void readSession(false)} />
       )}
       {id ? (
-        <CaseDetail key={id} id={id} />
+        // Another operator, signed in from another tab, starts the case afresh: nothing typed or kept carries over.
+        <CaseDetail key={`${operator.operator_id} ${id}`} id={id} />
       ) : rest ? (
         <div className="space-y-4">
           <Heading>{t('dash.detail.notFound')}</Heading>

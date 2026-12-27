@@ -62,7 +62,7 @@ test('review_queue_full: a proven number is neither approved nor queued', async 
   }
   const result = await call('/v1/verifications/{verification_id}/result', 'GET', `${path}/result`, binding, undefined, relyingKey())
   expect(result.status).toBe(200)
-  expect(result.body).toMatchObject({ status: 'unavailable', possession: 'verified', decision: null, decision_source: null })
+  expect(result.body).toMatchObject({ status: 'unavailable', possession: 'verified', system_decision: null, decision: null, decision_source: null })
   expect(result.body.decision_reasons).toContain('review_queue_full')
 })
 
