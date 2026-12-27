@@ -2,10 +2,9 @@
  * How to reach a running phase 1 service, from the environment:
  * TG_REAL_URL (its loopback address) and TG_REAL_KEYS (the path of the demo-keys.json it wrote).
  */
-import { createHash, randomBytes, randomInt } from 'node:crypto'
-import { readFileSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { randomBytes, randomInt } from 'node:crypto'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 
 export function realService() {
   const url = process.env['TG_REAL_URL']
@@ -14,7 +13,7 @@ export function realService() {
   const file = JSON.parse(readFileSync(path, 'utf8'))
   const tenant = file.tenants.find((t: { name: string }) => t.name === 'demo-a')
   const key: string = tenant.keys.find((k: { name: string }) => k.name === 'full').key
-  return { url, key, tenantId: String(tenant.tenant_id) }
+  return { url, key, keysPath: path }
 }
 
 /**
@@ -23,13 +22,20 @@ export function realService() {
  * refused where a later test expects a code. The simulated operator gives numbers ending 200 to 699
  * their own SIM swap answers, so only the others are used; a scenario then decides alone.
  *
- * How many were drawn is kept in a temporary file named after the database's tenant, because the two
- * halves of the run, and each new Playwright worker, are separate processes. They never run at once.
+ * How many were drawn is kept beside the key file, because the two halves of the run, and each new
+ * Playwright worker, are separate processes. They never run at once. The file is named after the id of the
+ * key in use (never the key): demo-seed makes new keys, so a fresh database starts a new count. Its folder
+ * tells git to ignore everything in it, wherever the key file is.
  */
 export function freshNumber(): string {
   const plain = Array.from({ length: 1000 }, (_, n) => n).filter((n) => n < 200 || n >= 700)
-  const name = createHash('sha256').update(realService().tenantId).digest('hex').slice(0, 16)
-  const file = join(tmpdir(), `telcoguard-test-numbers-${name}`)
+  const { key, keysPath } = realService()
+  const keyId = /^tg_([0-9a-f]{12})_[0-9a-f]{64}$/.exec(key)?.[1]
+  if (!keyId) throw new Error('the key in TG_REAL_KEYS is not in the form tg_<id>_<secret>')
+  const folder = join(dirname(keysPath), '.telcoguard-test-numbers')
+  mkdirSync(folder, { recursive: true })
+  writeFileSync(join(folder, '.gitignore'), '*\n')
+  const file = join(folder, keyId)
   let used = 0
   try {
     used = Number(readFileSync(file, 'utf8'))
