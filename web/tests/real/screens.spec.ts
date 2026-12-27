@@ -1,13 +1,19 @@
 import { randomInt } from 'node:crypto'
 import { expect, test as base, type Page } from '@playwright/test'
 import { LOCALES, TEXT, button, checkScreen, enter, fill, heading, inboxCode, open, wrongFor, type Locale } from '../e2e/helpers.ts'
-import { freshNumber, realService } from './settings.ts'
+import { closeWaitingCases, freshNumber, realService } from './settings.ts'
 
 // Random, not counted: Playwright starts a new worker after a failure, and a counter would start over.
 const address = () => `10.${randomInt(256)}.${randomInt(256)}.${randomInt(1, 255)}`
 
 const test = base.extend({
   extraHTTPHeaders: async ({}, use) => { await use({ 'x-forwarded-for': address() }) },
+})
+
+/** Numbers that may have left a case waiting for review in the running test. */
+const queued: string[] = []
+test.afterEach(async () => {
+  for (const number of queued.splice(0)) await closeWaitingCases(number)
 })
 
 async function begin(page: Page, locale: Locale, scenario: string, number = freshNumber()) {
@@ -21,6 +27,7 @@ async function codeStep(page: Page, locale: Locale, scenario: string, channel: '
   await expect(heading(page, TEXT[locale].codeTitle)).toBeVisible()
 }
 async function review(page: Page, locale: Locale, scenario = 'manual_review', number = freshNumber()) {
+  queued.push(number)
   await codeStep(page, locale, scenario, 'sms', number)
   await enter(page, locale, await inboxCode(page))
 }
@@ -66,7 +73,9 @@ for (const locale of LOCALES) {
 
     for (const scenario of ['network_not_confirmed', 'network_unavailable', 'unsupported_connection']) {
       test(`S3 to a verified result (${scenario})`, async ({ page }) => {
-        await begin(page, locale, scenario)
+        const number = freshNumber()
+        if (scenario === 'network_not_confirmed') queued.push(number)
+        await begin(page, locale, scenario, number)
         await expect(heading(page, t.fallbackTitle)).toBeVisible()
         await checkScreen(page, locale)
         await button(page, t.sms).click()
