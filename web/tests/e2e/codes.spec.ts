@@ -393,6 +393,18 @@ for (const locale of LOCALES) {
       await checkScreen(page, locale)
     })
 
+    test('S4 time is up here before it is at the service: asks again, then timed out', async ({ page }) => {
+      await page.clock.install()
+      await toCode(page, locale, 'verification_expires_quickly')
+      const early = page.waitForResponse((r) => r.url().endsWith('/api/verification') && r.request().method() === 'GET')
+      await page.clock.fastForward(16_000) // this device reaches the end; the service has not
+      expect((await (await early).json()).view.status).toBe('code_sent')
+      await control('advance', { seconds: 16 })
+      await page.clock.runFor(20_000)
+      await expect(heading(page, t.timeout)).toBeVisible()
+      await checkScreen(page, locale)
+    })
+
     test('S4 reload keeps the step', async ({ page }) => {
       await toCode(page, locale, 'network_unavailable')
       await page.reload()

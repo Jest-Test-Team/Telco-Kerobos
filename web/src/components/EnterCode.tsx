@@ -9,6 +9,8 @@ import { SimulatedInbox } from './SimulatedInbox'
 import type { StepProps } from './VerifyFlow'
 import { ErrorText, Heading, Live, Masked } from './ui'
 
+const ASK_AGAIN_MS = 2000
+
 type Message =
   | { key: 'incomplete' | 'outcomeUnknown' | 'submitFailed' | 'cantResend' | 'expired' }
   | { key: 'incorrect'; count: number }
@@ -26,7 +28,7 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
   const [pause, setPause] = useState<Pause | null>(null)
   const [noMore, setNoMore] = useState(false)
   const press = useRef<{ id: string; code: string } | null>(null)
-  const asked = useRef<string | null>(null)
+  const asked = useRef<{ what: string; at: number } | null>(null)
 
   const { view, offset } = snapshot
   const code = view.code!
@@ -39,14 +41,18 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
   const codesPaused = waiting && pause.scope === 'code_checks'
 
   // When a clock runs out, ask the service what that means rather than deciding here.
+  // This device can get there a moment early (the service's times may be whole seconds), so an
+  // answer that the verification is still open is not the last word: ask about its end again.
   useEffect(() => {
-    const due = serverNow >= allEnds ? `all ${view.expires_at}` : codeExpired ? `code ${code.expires_at}` : null
-    if (!due || asked.current === due) return
-    asked.current = due
+    const over = serverNow >= allEnds
+    const due = over ? `all ${view.expires_at}` : codeExpired ? `code ${code.expires_at}` : null
+    if (!due) return
+    if (asked.current?.what === due && !(over && now - asked.current.at >= ASK_AGAIN_MS)) return
+    asked.current = { what: due, at: now }
     void api('GET').then((reply) => {
       if (!receive(reply)) asked.current = null
     })
-  }, [serverNow, allEnds, codeExpired, view.expires_at, code.expires_at, receive])
+  }, [now, serverNow, allEnds, codeExpired, view.expires_at, code.expires_at, receive])
 
   const limited = (problem: Problem) => {
     if (problem.code !== 'rate_limited' || !problem.retry_after_seconds) return false
