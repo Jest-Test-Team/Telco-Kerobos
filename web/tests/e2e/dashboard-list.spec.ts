@@ -65,9 +65,41 @@ for (const locale of LOCALES) {
       await service.seed('waiting_closing')
       await signIn(page, locale, 'reviewer_a', '?view=waiting')
       await expect(rows(page)).toHaveCount(1)
-      // The service cannot be asked, so the row is what was loaded, marked by its closing time.
+      // The list cannot be read again, so the row is what was loaded, marked by its closing time.
       await service.control('fault', { operation: 'list', reply: problemReply(503, 'service_unavailable'), times: 99 })
+      // The session check's answer is held back, then let through: the row is marked both before and after.
+      let release = () => {}
+      const released = new Promise<void>((resolve) => (release = resolve))
+      await page.route('**/api/operator/session', async (route) => {
+        await released
+        await route.continue()
+      })
+      // Five minutes pass for the service and for this device.
+      await service.control('advance', { seconds: 5 * 60 })
       await page.clock.fastForward(5 * 60_000)
+      await expect(rows(page).nth(0)).toContainText(t.closedTime)
+      const answered = page.waitForResponse('**/api/operator/session')
+      release()
+      await (await answered).finished()
+      await page.clock.runFor(2000) // the page has ticked on the answer
+      await expect(rows(page).nth(0)).toContainText(t.closedTime)
+      await screen(page, locale)
+    })
+
+    test("this computer's clock set back: a closed case is still marked, and the page keeps checking", async ({ page, service }) => {
+      await page.clock.install()
+      await service.seed('waiting_closing')
+      await signIn(page, locale, 'reviewer_a', '?view=waiting')
+      await expect(rows(page).nth(0)).toContainText(t.closingSoon)
+      const asked = async (operation: string) => (await service.log()).filter((r) => r.operation === operation).length
+      const before = { list: await asked('list'), session: await asked('session') }
+      await service.control('fault', { operation: 'list', reply: problemReply(503, 'service_unavailable'), times: 99 })
+      await page.clock.setSystemTime(Date.now() - 60 * 60_000)
+      await service.control('advance', { seconds: 5 * 60 })
+      await page.clock.fastForward(5 * 60_000)
+      await expect(rows(page).nth(0)).toContainText(t.closedTime)
+      await expect.poll(() => asked('list')).toBeGreaterThan(before.list)
+      await expect.poll(() => asked('session')).toBeGreaterThan(before.session)
       await expect(rows(page).nth(0)).toContainText(t.closedTime)
       await screen(page, locale)
     })
