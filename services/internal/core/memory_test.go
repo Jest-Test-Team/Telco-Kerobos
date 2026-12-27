@@ -299,6 +299,15 @@ func TestBT7_AppliesAtSendAllowAndQueue(t *testing.T) {
 			}
 
 			reset()
+			atSendNoAnswer := start(noAnswer) // no answer of its own, then the number is remembered
+			later()
+			e.SendCode(atSendNoAnswer, "sms")
+			check(atSendNoAnswer, "unavailable")
+			if e.Code(atSendNoAnswer) != "" {
+				t.Error("a code was sent")
+			}
+
+			reset()
 			atAllow := start(nil)
 			e.SendCode(atAllow, "sms")
 			code := e.Code(atAllow)
