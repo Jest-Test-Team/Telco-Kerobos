@@ -67,10 +67,10 @@ func build(t *testing.T) string {
 
 // cluster is one database that any number of service processes share.
 type cluster struct {
-	t            *testing.T
-	db           string // its URL
-	admin        *pgxpool.Pool
-	config       string
+	t       *testing.T
+	db      string // its URL
+	admin   *pgxpool.Pool
+	config  string
 	tenants []seed.Tenant
 	outside func() *pgxpool.Pool // the server's own database, to take this one away
 }
