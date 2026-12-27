@@ -230,6 +230,8 @@ for (const locale of LOCALES) {
 
     test('verification timed out', async ({ page }) => {
       await start(page, locale, 'verification_expires_quickly')
+      // The service's clock must not move until the start is answered, or it is created after the jump.
+      await expect(heading(page, t.fallbackTitle)).toBeVisible()
       await control('advance', { seconds: 16 })
       await page.reload()
       await expect(heading(page, t.timeout)).toBeVisible()
