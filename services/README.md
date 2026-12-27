@@ -131,7 +131,7 @@ These fail clearly and never look as if they worked.
 
 | What | Answer | Phase |
 | --- | --- | --- |
-| Every `/v1/operator/...` route | 501 with problem code `service_unavailable`. **Temporary:** the contract has no 501; this goes away when the routes are built | 3 |
+| Every `/v1/operator/...` route | 501 with problem code `service_unavailable`. **Temporary:** the contract has no 501; this goes away when the routes are built. The operator dashboard under `web/` needs these routes, so it does not work against this service | 3 |
 | `POST /v1/provider-callbacks/{adapter_id}`, every adapter | 404 | 4 |
 | `demo_scenario` `review_queue_full` | 400 naming the phase | 3 |
 | `demo_scenario` `check_outcome_unknown` | 400 naming the phase | later (provider-checked codes) |

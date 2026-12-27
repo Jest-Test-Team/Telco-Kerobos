@@ -1,6 +1,6 @@
 /** One request to the verification API, and its answer. The stand-in implements the same shape. */
 export interface UpstreamRequest {
-  method: 'GET' | 'POST'
+  method: 'GET' | 'POST' | 'DELETE'
   /** `/v1/...` path. */
   path: string
   query?: Record<string, string>
@@ -41,6 +41,32 @@ export function httpUpstream(options: {
       status: response.status,
       headers: (retryAfter ? { 'retry-after': retryAfter } : {}) as Record<string, string>,
       body: await response.json(),
+    }
+  }
+}
+
+/**
+ * The operator routes of the real service. No API key is added: the only credential is the operator's
+ * own session token, which the caller puts in `Authorization`.
+ */
+export function operatorUpstream(options: { apiUrl: string; timeoutMs: number }): Upstream {
+  return async ({ method, path, query, headers, body }) => {
+    const url = new URL(options.apiUrl.replace(/\/$/, '') + path)
+    for (const [name, value] of Object.entries(query ?? {})) url.searchParams.set(name, value)
+    const response = await fetch(url, {
+      method,
+      headers: { ...headers, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: 'no-store',
+      redirect: 'error',
+      signal: AbortSignal.timeout(options.timeoutMs),
+    })
+    const retryAfter = response.headers.get('retry-after')
+    return {
+      status: response.status,
+      headers: (retryAfter ? { 'retry-after': retryAfter } : {}) as Record<string, string>,
+      // A 204 has no body, and a route that is not built may answer with something that is not JSON.
+      body: await response.json().catch(() => null),
     }
   }
 }
