@@ -1,5 +1,7 @@
 /** D0: every sign-in and session state in the draft, in both languages. */
-import { LOCALES, TEXT, button, expect, heading, openCase, choose, confirmButton, decision, pick, problemReply, screen, signIn, test } from './dashboard-helpers.ts'
+import {
+  LOCALES, TEXT, button, expect, heading, openCase, choose, confirmButton, decision, pick, problemReply, screen, signIn, test, GOOD_REASON,
+} from './dashboard-helpers.ts'
 
 for (const locale of LOCALES) {
   const t = TEXT[locale]
@@ -115,21 +117,21 @@ for (const locale of LOCALES) {
       await screen(page, locale)
     })
 
-    test('a sign-in that was already used, or took too long', async ({ page }) => {
+    test('a sign-in that was already used reads like a failed one', async ({ page }) => {
       const returns: string[] = []
       page.on('request', (r) => { if (r.url().includes('/api/operator/callback')) returns.push(r.url()) })
       await signIn(page, locale)
       await page.context().clearCookies({ name: /tg_/ })
       await page.goto(returns[0]!)
-      await expect(page.getByText(t.expired)).toBeVisible()
+      await expect(page.getByText(t.failed)).toBeVisible()
       await expect(page.getByTestId('operator')).toHaveCount(0)
     })
 
-    test('the sign-in that expired is explained on the dashboard page', async ({ page }) => {
+    test('an unknown sign-in reads like a failed one, on the dashboard page', async ({ page }) => {
       await page.goto(`/api/operator/callback?state=unknown&code=x`)
       // Without a language to return to, the dashboard opens in English; the switch keeps the message.
       await button(page, locale === 'en' ? 'EN' : '中文').click()
-      await expect(page.getByText(t.expired)).toBeVisible()
+      await expect(page.getByText(t.failed)).toBeVisible()
       await screen(page, locale)
     })
 
@@ -189,6 +191,61 @@ for (const locale of LOCALES) {
       await expect(page).toHaveURL(new RegExp(`/${locale}/dashboard/${id}$`))
       await expect(decision(page).getByRole('textbox')).toHaveValue('')
     })
+
+    test('disabled during a session: every call is refused, the data goes, and signing in again is refused', async ({ page, service }) => {
+      const id = await openCase(page, locale, service, 'approved')
+      await service.control('disable', { account: 'reviewer_a' })
+      const statuses = await page.evaluate(async (id) => Promise.all(
+        ['session', 'verifications', `verifications/${id}`].map(async (path) => (await fetch(`/api/operator/${path}`)).status),
+      ), id)
+      expect(statuses).toEqual([401, 401, 401])
+      // The screen finds out at its next call: here, an attempt to block.
+      await page.getByTestId('block').getByRole('button', { name: t.block }).click()
+      await page.getByRole('dialog').getByLabel(t.reason).fill(GOOD_REASON)
+      await page.getByRole('dialog').getByRole('button', { name: t.blockConfirm, exact: true }).click()
+      await expect(page.getByText(t.ended)).toBeVisible()
+      await expect(page.getByText(t.notSaved)).toBeVisible()
+      expect(await page.content()).not.toMatch(/•••|TG-/)
+      await screen(page, locale)
+      await button(page, t.signIn).click()
+      await pick(page, 'reviewer_a')
+      await expect(page.getByText(t.noAccess)).toBeVisible()
+      await expect(page.getByTestId('operator')).toHaveCount(0)
+    })
+
+    test('disabled while only viewing: the next refresh signs out and removes the case', async ({ page, service }) => {
+      await page.clock.install()
+      await openCase(page, locale, service, 'waiting')
+      await service.control('disable', { account: 'reviewer_a' })
+      await page.clock.fastForward(31_000)
+      await expect(page.getByText(t.ended)).toBeVisible()
+      expect(await page.content()).not.toMatch(/•••|TG-/)
+    })
+
+    for (const write of ['decision', 'block'] as const) {
+      test(`role lowered during a session: stays signed in, and a ${write} is refused with nothing saved`, async ({ page, service }) => {
+        await openCase(page, locale, service, write === 'decision' ? 'waiting' : 'approved')
+        if (write === 'decision') await choose(page, locale, 'reject')
+        else {
+          await page.getByTestId('block').getByRole('button', { name: t.block }).click()
+          await page.getByRole('dialog').getByLabel(t.reason).fill(GOOD_REASON)
+        }
+        await service.control('permissions', { account: 'reviewer_a', permissions: ['view_verifications'] })
+        const refused = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().includes('/api/operator/verifications/'))
+        if (write === 'decision') await confirmButton(page, locale, 'reject').click()
+        else await page.getByRole('dialog').getByRole('button', { name: t.blockConfirm, exact: true }).click()
+        expect((await refused).status()).toBe(403)
+        const where = write === 'decision' ? page.getByTestId('notice') : page.getByTestId('block')
+        await expect(where).toContainText(t.permissionGone)
+        await expect(page.getByTestId('operator')).toContainText(t.viewer)
+        await expect(page.getByRole('dialog')).toHaveCount(0)
+        await expect(decision(page).getByRole('button')).toHaveCount(0)
+        await expect(page.getByTestId('block').getByRole('button')).toHaveCount(0)
+        await expect(page.getByTestId('case-status')).not.toHaveText(t.rejectedStatus)
+        await expect(page.getByTestId('evidence')).not.toContainText(t.blockedAt)
+        await screen(page, locale)
+      })
+    }
 
     test('signed out by choice: the Back button shows no earlier data', async ({ page, service }) => {
       const [id] = await service.seed('waiting')

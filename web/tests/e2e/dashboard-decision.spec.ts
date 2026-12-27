@@ -117,6 +117,36 @@ for (const locale of LOCALES) {
       expect((await service.log()).filter((r) => r.operation === 'decision')).toEqual([])
     })
 
+    test('a reason with a NUL character is refused by the screen and by the dashboard server', async ({ page, service }) => {
+      const id = await openCase(page, locale, service, 'waiting')
+      const reason = 'Checked\u0000 by desk'
+      await reasonBox(page, locale).fill(reason)
+      await panel(page).getByRole('button', { name: t.approve }).click()
+      await expect(panel(page).getByText(t.hiddenCharacter)).toBeVisible()
+      await expect(reasonBox(page, locale)).toBeFocused()
+      await expect(dialog(page)).toHaveCount(0)
+      await screen(page, locale)
+      // Sent past the screen, straight to our own server.
+      const answers = await page.evaluate(async ({ id, reason }) => {
+        const session = await (await fetch('/api/operator/session')).json()
+        const post = async (action: string, body: unknown) => {
+          const response = await fetch(`/api/operator/verifications/${id}/${action}`, {
+            method: 'POST', body: JSON.stringify(body),
+            headers: { 'Content-Type': 'application/json', 'TG-CSRF-Token': session.data.csrf_token },
+          })
+          return [response.status, (await response.json()).problem?.code]
+        }
+        const press_id = 'p'.repeat(32)
+        return [
+          await post('decision', { decision: 'approve', reason, review_version: 1, press_id }),
+          await post('decision', { decision: 'reject', reason, review_version: 1, press_id }),
+          await post('block-evidence', { reason, press_id }),
+        ]
+      }, { id, reason })
+      expect(answers).toEqual(Array(3).fill([422, 'reason_invalid']))
+      expect((await service.log()).filter((r) => r.operation === 'decision' || r.operation === 'block')).toEqual([])
+    })
+
     test('the confirmation: focus on its heading, tick required, Escape returns focus', async ({ page, service }) => {
       await openCase(page, locale, service, 'waiting_gaps')
       await choose(page, locale, 'approve')
@@ -524,6 +554,27 @@ for (const locale of LOCALES) {
       const [first, repeat, changed] = await keysSent(service, 'block')
       expect(repeat).toBe(first)
       expect(changed).not.toBe(first)
+    })
+
+    test('a reason with a NUL character is refused before anything is sent', async ({ page, service }) => {
+      await openCase(page, locale, service, 'approved')
+      await ask(page, 'Checked\u0000 by desk')
+      await press(page)
+      await expect(dialog(page).getByText(t.hiddenCharacter)).toBeVisible()
+      await screen(page, locale)
+      expect((await service.log()).filter((r) => r.operation === 'block')).toEqual([])
+    })
+
+    test('the service says a reason is required: the field is marked', async ({ page, service }) => {
+      await openCase(page, locale, service, 'approved')
+      await service.control('fault', { operation: 'block', reply: problemReply(422, 'reason_required') })
+      await ask(page)
+      await press(page)
+      await expect(dialog(page).getByText(t.needReason)).toBeVisible()
+      await expect(dialog(page).getByLabel(t.reason)).toHaveAttribute('aria-invalid', 'true')
+      await expect(dialog(page).getByLabel(t.reason)).toHaveValue(GOOD_REASON)
+      await expect(block(page)).not.toContainText(t.saveFailed)
+      await screen(page, locale)
     })
 
     test('a fresh sign-in is needed to block', async ({ page, service }) => {

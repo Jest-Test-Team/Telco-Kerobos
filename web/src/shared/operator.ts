@@ -140,7 +140,7 @@ export interface OperatorProblem {
 
 export type OperatorReply<T> = { ok: true; data: T } | { ok: false; problem: OperatorProblem }
 
-export type ReasonProblem = 'reason_required' | 'reason_short' | 'reason_long' | 'reason_personal'
+export type ReasonProblem = 'reason_required' | 'reason_nul' | 'reason_short' | 'reason_long' | 'reason_personal'
 
 /** Spaces, punctuation and symbols do not hide a number: they are removed before digits are counted. */
 export const hasLongNumber = (text: string, digits = 6) =>
@@ -151,8 +151,10 @@ export function reasonProblem(value: string): ReasonProblem | null {
   const reason = value.trim()
   const length = [...reason].length
   if (length === 0) return 'reason_required'
+  if (reason.includes('\0')) return 'reason_nul'
   if (length < 5) return 'reason_short'
   if (length > 200) return 'reason_long'
-  if (/[@＠]/.test(reason) || hasLongNumber(reason)) return 'reason_personal'
+  // NFKC first: a full-width or small `@` counts too.
+  if (reason.normalize('NFKC').includes('@') || hasLongNumber(reason)) return 'reason_personal'
   return null
 }

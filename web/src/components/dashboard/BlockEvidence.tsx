@@ -64,7 +64,7 @@ export function BlockEvidence({ found, load, reading, unread }: {
       setReason('')
     } else {
       const code = reply.problem.code
-      if (code === 'reason_invalid') { setFieldError('reason_invalid'); close = false }
+      if (code === 'reason_invalid' || code === 'reason_required') { setFieldError(code); close = false }
       else if (code === 'reauth_required') { setRefused(true); setReason('') }
       else if (code !== 'unauthorized') {
         const text =

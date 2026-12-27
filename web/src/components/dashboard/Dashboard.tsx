@@ -12,7 +12,7 @@ import { CaseList } from './CaseList'
 import { Dash, type DashboardContext } from './context'
 import { Icon, Placeholders, useTimes } from './parts'
 
-type Outcome = 'failed' | 'expired' | 'old' | 'no_access' | 'too_many' | 'unavailable'
+type Outcome = 'failed' | 'old' | 'no_access' | 'too_many' | 'unavailable'
 type Auth =
   | { kind: 'loading' }
   | { kind: 'in'; session: SessionView; offset: number }

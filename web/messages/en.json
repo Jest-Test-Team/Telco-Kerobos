@@ -177,8 +177,7 @@
       "too_many": "Too many attempts. Try again in {time}",
       "unavailable": "Sign-in isn't available right now",
       "no_access": "Your account doesn't have access to this dashboard",
-      "old": "Your sign-in page didn't ask you to sign in again, so you can't decide yet. Try again, or contact your administrator",
-      "expired": "That sign-in expired. Try again"
+      "old": "Your sign-in page didn't ask you to sign in again, so you can't decide yet. Try again, or contact your administrator"
     },
     "session": {
       "ending": "You'll be signed out in {minutes, plural, one {# minute} other {# minutes}}",
@@ -403,6 +402,7 @@
       "hint": "5 to 200 characters. No phone numbers, emails or names.",
       "field": {
         "reason_required": "Enter a reason",
+        "reason_nul": "This reason has a hidden character that can't be saved. Type it again",
         "reason_short": "Write at least 5 characters",
         "reason_long": "Use 200 characters or fewer",
         "reason_personal": "Remove the email address or the number with 6 or more digits",

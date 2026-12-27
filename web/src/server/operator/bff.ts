@@ -175,9 +175,9 @@ export async function completeSignIn(request: NextRequest): Promise<NextResponse
     if (typeof pending.returnTo === 'string' && RETURN_PATH.test(pending.returnTo)) back = pending.returnTo
     const state = request.nextUrl.searchParams.get('state')
     const code = request.nextUrl.searchParams.get('code')
-    // The state must be the one this browser started with, and not already used.
-    if (!state || state !== pending.state) outcome = 'expired'
-    else if (!code || code.length > 2048) outcome = 'failed'
+    // The state must be the one this browser started with. A used, expired or unknown one reads exactly like
+    // a failed check (contract, "createOperatorSession"): the answer does not say which it was.
+    if (!state || state !== pending.state || !code || code.length > 2048) outcome = 'failed'
     else {
       const response = await config.operator({ method: 'POST', path: '/v1/operator/sessions', body: { state, code } })
       const body = response.body as { session_token?: unknown } | null
@@ -247,6 +247,9 @@ export const readCase = (request: NextRequest, id: string) =>
     return result.ok && result.data.verification_id !== id ? fail({ code: 'service_unavailable' }) : result
   })
 
+/** No reason may hold a NUL character (contract, `ReviewReason`), so it is not passed on. */
+const hasNul = (reason: unknown) => typeof reason === 'string' && reason.includes('\0')
+
 /** One key per press of a button, tied to this session, so a repeat of the same press is answered alike. */
 const idempotencyKey = (context: Context, action: string, press: unknown): string | null =>
   typeof press === 'string' && /^[A-Za-z0-9-]{16,64}$/.test(press)
@@ -259,6 +262,7 @@ export const decide = (request: NextRequest, id: string) =>
     const input = await json(request)
     const key = idempotencyKey(context, `decision ${id}`, input['press_id'])
     if (!key) return fail({ code: 'invalid_request' })
+    if (hasNul(input['reason'])) return fail({ code: 'reason_invalid' })
     // Only the contract's fields are passed on. The service validates them; who decides comes from the token.
     const { decision, reason, review_version, acknowledged_gaps } = input
     return answer(
@@ -278,6 +282,7 @@ export const blockEvidence = (request: NextRequest, id: string) =>
     const input = await json(request)
     const key = idempotencyKey(context, `block ${id}`, input['press_id'])
     if (!key) return fail({ code: 'invalid_request' })
+    if (hasNul(input['reason'])) return fail({ code: 'reason_invalid' })
     return answer(
       await context.call({
         method: 'POST',
