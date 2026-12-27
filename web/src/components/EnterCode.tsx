@@ -10,7 +10,7 @@ import type { StepProps } from './VerifyFlow'
 import { ErrorText, Heading, Live, Masked } from './ui'
 
 type Message =
-  | { key: 'incomplete' | 'outcomeUnknown' | 'submitFailed' | 'cantResend' | 'noMore' | 'expired' }
+  | { key: 'incomplete' | 'outcomeUnknown' | 'submitFailed' | 'cantResend' | 'expired' }
   | { key: 'incorrect'; count: number }
   | { key: 'resent' }
 
@@ -106,7 +106,8 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
       const problem = reply.state === 'problem' ? reply.problem : undefined
       if (problem?.code === 'send_limit_reached') {
         setNoMore(true)
-        setMessage({ key: 'noMore' })
+        // This page was behind, for example after a send from another tab.
+        receive(await api('GET'))
       } else if (!problem || (!limited(problem) && !(await follow(problem)))) {
         setMessage({ key: 'cantResend' })
         // The answer may have been lost after the code went out.
@@ -120,6 +121,8 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
   const resends = (['sms', 'voice'] as const).filter((channel) =>
     view.next_actions.includes(channel === code.channel ? 'resend_code' : channel === 'sms' ? 'send_sms' : 'send_voice'),
   )
+  // What the service offers decides this; nothing here counts sends.
+  const noSends = noMore || resends.length === 0
   const resendLabel = (channel: Channel) => {
     if (channel === code.channel) {
       const base = channel === 'sms' ? 'resend' : 'recall'
@@ -137,7 +140,8 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
       {code.delivery === 'unknown' && (
         <p className="notice">
           <span aria-hidden="true">ⓘ</span>
-          {resendWait > 0 ? t('code.unknownDeliveryIn', { time: countdown(resendWait) }) : t('code.unknownDelivery')}
+          {noSends ? t('code.unknownDeliveryNoMore')
+            : resendWait > 0 ? t('code.unknownDeliveryIn', { time: countdown(resendWait) }) : t('code.unknownDelivery')}
         </p>
       )}
       <form method="post" noValidate className="space-y-2" onSubmit={(event) => { event.preventDefault(); void submit() }}>
@@ -151,11 +155,14 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
         <Live>
           {shownError && (
             <ErrorText id="code-message">
-              {shownError.key === 'incorrect' ? t('code.incorrect', { count: shownError.count }) : t(`code.${shownError.key}`)}
+              {shownError.key === 'incorrect' ? t('code.incorrect', { count: shownError.count })
+                : shownError.key === 'outcomeUnknown' && noSends ? t('code.outcomeUnknownNoMore')
+                : t(`code.${shownError.key}`)}
             </ErrorText>
           )}
           {codeExpired && message?.key !== 'expired' && <ErrorText>{t('code.expired')}</ErrorText>}
           {message?.key === 'resent' && <p className="notice"><span aria-hidden="true">✓</span>{t('code.resent')}</p>}
+          {noSends && <p className="notice"><span aria-hidden="true">ⓘ</span>{t('code.noMore')}</p>}
         </Live>
         {!expired && (
           <p className="text-slate-700">
@@ -169,7 +176,7 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
           {busy === 'submit' ? t('code.verifying') : t('code.verify')}
         </button>
       </form>
-      {!noMore && resends.length > 0 && (
+      {!noSends && (
         <div className="flex flex-wrap items-center gap-x-4">
           <span>{t('code.didntGet')}</span>
           {resends.map((channel) => (
@@ -183,7 +190,7 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
       )}
       <div className="flex flex-col gap-3">
         <button type="button" className="btn-secondary" onClick={restart}>{t('common.differentNumber')}</button>
-        {codesPaused && <button type="button" className="btn-secondary" onClick={restart}>{t('common.startAgain')}</button>}
+        {(codesPaused || (noSends && expired && view.next_actions.includes('restart'))) && <button type="button" className="btn-secondary" onClick={restart}>{t('common.startAgain')}</button>}
       </div>
       <SimulatedInbox sent={code.expires_at} />
     </div>
