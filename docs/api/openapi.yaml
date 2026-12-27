@@ -169,7 +169,7 @@ info:
     One alarm per tenant opens at the first such refusal; further refusals and idempotent replays add none. It
     clears when fewer than half the tenant cap are waiting and nothing has been refused for 5 minutes. The
     operator list returns the tenant cap as `pending_review_limit`. **What remains:** many sources together can
-    still fill the queue, and an attacker with many IPv6 addresses passes the address share.
+    still fill the queue, and an attacker with many IPv6 `/64` prefixes passes the address share.
 
     If any later check for the same number in the same tenant (another verification or `POST /v1/sim-swap/check`)
     finds `sim_swap: detected`, every waiting case for it is closed (`review.state: closed`, `status: denied`,
@@ -304,7 +304,7 @@ info:
     | `tenant` | all authenticated calls | 50/s, burst 100 |
     | `tenant` | SMS and voice spend | money, reserved before dispatch: rolling 24 h cap, and a rolling 1 h cap of 10% of it |
     | `global` | SMS and voice spend, all tenants | 24 h cap, at least the sum of all tenant caps, and a kill switch |
-    | `number` | code sends, SMS and voice combined | 1 per 60 s; 5 per hour, falling to 2 per hour once 10 were sent in 24 h; 3 per verification |
+    | `number` | code sends, SMS and voice combined | 1 per 60 s; 5 per hour, falling to 2 per hour once 10 were sent in 24 h; 2 per verification |
     | `source` | share of a number's sends, per `initiator_ref` and per `session_binding` | 2 per hour (1 while the number is at 2 per hour) and 4 per 24 h |
     | `source` | share of a number's sends, per `end_user_ip` | 3 per hour (no daily share) |
     | `code_checks` | wrong codes per number, across reissues and audiences | 5 per 15 min starts a cooldown |
@@ -322,6 +322,10 @@ info:
     does not reveal other people's activity or elevated mode. If counters are unavailable the request is refused with `503`; limits never
     fail open. The caller address is the TCP peer, or the address given by a configured trusted proxy;
     forwarding headers from anyone else are ignored.
+
+    **How an address is counted.** Both the caller address and `end_user_ip`, in every limit and share that uses
+    them, count per address for IPv4 and per `/64` prefix for IPv6. An IPv4-mapped IPv6 address
+    (`::ffff:192.0.2.1`) counts as its IPv4 address.
 
     ## Wrong codes
     A cooldown stops both sending and checking codes, ends by itself, and needs no operator or recovery step.
@@ -517,7 +521,7 @@ paths:
         `503`, the status is unchanged and any earlier code stays usable.
 
         In `next_actions`, `resend_code` means the same channel as `code.channel`; `send_sms` or `send_voice` also
-        appears when switching channel is allowed. After 3 sends all three disappear and a late request gets
+        appears when switching channel is allowed. After 2 sends all three disappear and a late request gets
         `409 send_limit_reached` (no retry time, because waiting does not help). This holds for provider-checked
         codes too.
       parameters:

@@ -116,7 +116,7 @@ Known gaps, planned for phase 2:
 - An 11th start within 10 minutes from one end-user address is accepted; the contract allows ten. The screen test
   `too many starts from one address` in the same file therefore fails, in `en` and in `zh-Hant-TW`.
 
-Already active although planned later: idempotency keys, the 60 s wait and three-send limit, the number's
+Already active although planned later: idempotency keys, the 60 s wait and the two-send limit, the number's
 cooldown after wrong codes, and the review queue cap and shares.
 
 ## Dependencies

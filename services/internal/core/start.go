@@ -243,7 +243,7 @@ func (s *Service) Start(ctx context.Context, p Principal, r StartRequest) (*View
 			p.TenantID, id, subscriber, r.Purpose, r.Audience, locale, allowed,
 			evidence.Signals{SimSwap: unchecked, Mismatch: unchecked},
 			networkCheck{Result: "not_checked", Reason: "not_requested"}, rules.Version, r.SessionBinding, r.InitiatorRef,
-			s.Keys.MAC("ip", p.TenantID, ip.Unmap().String()), r.EndUserRef, r.Transaction.ID, r.Transaction.Digest,
+			s.Keys.MAC("ip", p.TenantID, AddressKey(ip)), r.EndUserRef, r.Transaction.ID, r.Transaction.Digest,
 			txnExpires, num.masked, s.Keys.Seal("phone", []byte(num.e164), p.TenantID+"/"+id), ref, at, at.Add(lifetime))
 		if err != nil {
 			return err

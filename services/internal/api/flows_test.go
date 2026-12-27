@@ -130,15 +130,14 @@ func TestSendRules(t *testing.T) {
 	e.Advance(59 * time.Second)
 	want(t, e.SendCode(vid, "voice"), 429, "retry_after_seconds", "1")
 	e.Advance(time.Second)
-	want(t, e.SendCode(vid, "voice"), 200, "method", "voice_otp")
+	want(t, e.SendCode(vid, "voice"), 200, "method", "voice_otp", "next_actions", "[submit_code restart]")
 	second := e.Code(vid)
 	if first != second {
 		want(t, e.Submit(vid, first), 422, "code", "code_incorrect") // the new code replaced the old one
 	}
 	e.Advance(time.Minute)
-	want(t, e.SendCode(vid, "sms"), 200, "next_actions", "[submit_code restart]")
-	e.Advance(time.Minute)
 	want(t, e.SendCode(vid, "sms"), 409, "code", "send_limit_reached")
+	want(t, e.SendCode(vid, "voice"), 409, "code", "send_limit_reached")
 	want(t, e.Submit(vid, e.Code(vid)), 200, "status", "verified")
 	want(t, e.SendCode(vid, "sms"), 409, "code", "invalid_state")
 }

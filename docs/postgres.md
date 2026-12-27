@@ -149,7 +149,7 @@ CREATE TABLE verifications (
   policy_version   int NOT NULL,
   session_binding  text NOT NULL,
   initiator_ref    text NOT NULL,
-  end_user_ip_hmac bytea NOT NULL,   -- keyed hash of the address given at start
+  end_user_ip_hmac bytea NOT NULL,   -- keyed hash of the address given at start (IPv6: of its /64)
   end_user_ref     text,
   txn_id           text NOT NULL,
   txn_digest       text NOT NULL,
@@ -159,7 +159,7 @@ CREATE TABLE verifications (
   phone_ciphertext bytea,          -- only while a send may still be needed
   phone_key_version int,
   provider_mode    text NOT NULL CHECK (provider_mode IN ('mock','production')),
-  send_count       smallint NOT NULL DEFAULT 0 CHECK (send_count BETWEEN 0 AND 3),
+  send_count       smallint NOT NULL DEFAULT 0 CHECK (send_count BETWEEN 0 AND 2),
   support_reference text NOT NULL,
   created_at       timestamptz NOT NULL DEFAULT clock(),
   expires_at       timestamptz NOT NULL,

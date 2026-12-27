@@ -277,7 +277,7 @@ Reviewers cannot clear that within 20 minutes, and a tired reviewer approves too
 - One alarm per tenant opens at the first such refusal and clears when fewer than half the cap are waiting and
   nothing has been refused for 5 minutes. Separate warnings: half the cap waiting, and one reviewer approving
   more than 20 cases in an hour (untested). Every approval still needs the gaps acknowledged and a reason.
-- Many sources together can still fill the queue, and many IPv6 addresses pass the address share.
+- Many sources together can still fill the queue, and many IPv6 /64 prefixes pass the address share.
 - While the SIM swap circuit is open, checks answer `unavailable` / `circuit_open` at once; a probe goes out
   every 30 s. Possession can still be proven, cases queue up to the cap, and the rest end `unavailable`.
   Remembered detections still deny. A tenant that prefers no queue sets the unknown outcome to `deny`.

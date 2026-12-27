@@ -15,7 +15,10 @@ import (
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider"
 )
 
-const resendWait = 60 * time.Second
+const (
+	resendWait = 60 * time.Second
+	maxSends   = 2 // code sends per verification
+)
 
 type SendRequest struct {
 	Channel string  `json:"channel"`
@@ -60,7 +63,7 @@ func maySend(ctx context.Context, tx pgx.Tx, v *verification, channel string, at
 	if v.Status != "code_available" && v.Status != "code_sent" || !slices.Contains(v.Methods, channelMethod[channel]) {
 		return Fail(409, "invalid_state")
 	}
-	if v.SendCount >= 3 {
+	if v.SendCount >= maxSends {
 		return Fail(409, "send_limit_reached")
 	}
 	var last *time.Time
