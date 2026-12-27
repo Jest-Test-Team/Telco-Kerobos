@@ -15,7 +15,7 @@ import (
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider"
 )
 
-const resendWait = 60 * time.Second
+const maxSends = 2 // code sends per verification
 
 type SendRequest struct {
 	Channel string  `json:"channel"`
@@ -36,42 +36,103 @@ func owned(ctx context.Context, tx pgx.Tx, tenant, id, binding string, lock bool
 	return v, nil
 }
 
-// cooldown refuses while the number is cooling down after wrong codes.
-func cooldown(ctx context.Context, tx pgx.Tx, v *verification, at time.Time) error {
-	var until time.Time
-	err := tx.QueryRow(ctx, `SELECT blocked_until FROM tg.cooldowns WHERE tenant_id=$1 AND scope='number_wrong'
-		AND limit_key = uuid_send($2::uuid) AND blocked_until > tg.clock()`, v.Tenant, v.Subscriber).Scan(&until)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+// cooling refuses while a wrong-code cooldown covers this verification, or its demo_scenario says so.
+func cooling(ctx context.Context, tx pgx.Tx, v *verification, src sources, at time.Time, b *blocks) error {
+	if v.script == "code_cooldown" {
+		var first *time.Time
+		if err := tx.QueryRow(ctx, `SELECT min(created_at) FROM tg.code_sends WHERE tenant_id=$1 AND verification_id=$2
+			AND state <> 'not_sent'`, v.Tenant, v.ID).Scan(&first); err != nil {
+			return err
+		}
+		if first != nil { // the simulation's cooldown: on this verification only, from its first code
+			b.add("code_checks", first.Add(15*time.Minute).Sub(at))
+		}
 	}
-	if err != nil {
-		return err
-	}
-	return rateLimited("code_checks", until.Sub(at))
+	return coolings(ctx, tx, v.Tenant, v.Subscriber, src, at, b)
 }
 
-func maySend(ctx context.Context, tx pgx.Tx, v *verification, channel string, at time.Time) error {
-	if err := cooldown(ctx, tx, v, at); err != nil {
-		return err
+// plan is a send that every limit has let through.
+type plan struct {
+	operation string
+	keys      sendKeys
+	senders   []provider.CodeSender
+	country   string
+	cost      int
+}
+
+// maySend locks what a send counts and reads every limit in its way. The caller holds the subscriber row. A
+// refusal is returned apart from errors, because a destination block found here has to be committed.
+func (s *Service) maySend(ctx context.Context, tx pgx.Tx, v *verification, channel, number string, at time.Time) (p plan, refusal, err error) {
+	p.keys = s.sendKeys(v, number)
+	if err := lock(ctx, tx, v.Tenant, p.keys.keys()...); err != nil {
+		return p, nil, err
 	}
-	if v.inProgress() && !v.Expires.After(at) || v.Status == "expired" {
-		return Fail(410, "verification_expired")
+	var cool blocks
+	if err := cooling(ctx, tx, v, p.keys.sources, at, &cool); err != nil {
+		return p, nil, err
 	}
-	if v.Status != "code_available" && v.Status != "code_sent" || !slices.Contains(v.Methods, channelMethod[channel]) {
-		return Fail(409, "invalid_state")
+	var state error
+	switch {
+	case v.inProgress() && !v.Expires.After(at) || v.Status == "expired":
+		state = Fail(410, "verification_expired")
+	case v.Status != "code_available" && v.Status != "code_sent" || !slices.Contains(v.Methods, channelMethod[channel]):
+		state = Fail(409, "invalid_state")
+	case v.SendCount >= maxSends:
+		state = Fail(409, "send_limit_reached")
 	}
-	if v.SendCount >= 3 {
-		return Fail(409, "send_limit_reached")
+	if state != nil {
+		if len(cool) > 0 {
+			return p, refuse(ctx, cool), nil
+		}
+		return p, state, nil
 	}
-	var last *time.Time
-	if err := tx.QueryRow(ctx, `SELECT max(created_at) FROM tg.code_sends WHERE tenant_id=$1 AND verification_id=$2
-		AND state <> 'not_sent'`, v.Tenant, v.ID).Scan(&last); err != nil {
-		return err
+	num, err := normalise(number, "")
+	if err != nil {
+		return p, nil, err
 	}
-	if last != nil && last.Add(resendWait).After(at) {
-		return rateLimited("number", last.Add(resendWait).Sub(at))
+	p.country = num.region
+	ids, cost, err := s.priced(ctx, tx, channel, p.country)
+	if err != nil {
+		return p, nil, err
 	}
-	return nil
+	for _, sender := range s.Providers.Senders[channel] {
+		if slices.Contains(ids, sender.ID()) {
+			p.senders = append(p.senders, sender)
+		}
+	}
+	p.cost = cost
+	b, err := sendBlocks(ctx, tx, v, p.keys, at)
+	if err != nil {
+		return p, nil, err
+	}
+	b = append(cool, b...)
+	if err := tx.QueryRow(ctx, "SELECT gen_random_uuid()::text").Scan(&p.operation); err != nil {
+		return p, nil, err
+	}
+	if len(p.senders) > 0 {
+		spend, err := spendBlocks(ctx, tx, p.operation, p.country, p.cost, false)
+		if err != nil {
+			return p, nil, err
+		}
+		b = append(b, spend...)
+	}
+	var held *time.Duration
+	if err := tx.QueryRow(ctx, "SELECT tg.destination_block($1)", p.keys.destination.id).Scan(&held); err != nil {
+		return p, nil, counters(err)
+	}
+	if held != nil {
+		b.add("destination", *held)
+	}
+	if err := refuse(ctx, b); err != nil {
+		return p, err, nil
+	}
+	if len(p.senders) == 0 {
+		if len(s.Providers.Senders[channel]) == 0 {
+			return p, Fail(503, "provider_unavailable"), nil
+		}
+		return p, Fail(422, "unsupported_number"), nil // no known price
+	}
+	return p, nil, nil
 }
 
 // Send makes a new code and asks a provider to deliver it, after a fresh enough SIM swap check.
@@ -79,18 +140,39 @@ func (s *Service) Send(ctx context.Context, p Principal, id, binding string, r S
 	if channelMethod[r.Channel] == "" || r.Locale != nil && *r.Locale != "en" && *r.Locale != "zh-Hant-TW" {
 		return nil, invalid("channel or locale")
 	}
+	claim := claimFrom(ctx)
+	if claim.ref() != "" {
+		view, again, err := s.resumeSend(ctx, p, id, claim.ref())
+		if !again {
+			return view, err
+		}
+	}
 	var v *verification
+	var number string
 	var window int
 	var recheck bool
+	var refusal error
 	err := s.tx(ctx, p.TenantID, func(tx pgx.Tx) (err error) {
+		refusal = nil
 		if v, err = owned(ctx, tx, p.TenantID, id, binding, false); err != nil {
+			return err
+		}
+		if err := lockSubscriber(ctx, tx, p.TenantID, v.Subscriber); err != nil {
+			return err
+		}
+		if v, err = load(ctx, tx, p.TenantID, id, false); err != nil {
 			return err
 		}
 		at, err := now(ctx, tx)
 		if err != nil {
 			return err
 		}
-		if err := maySend(ctx, tx, v, r.Channel, at); err != nil {
+		if v.Phone != nil {
+			if number, err = s.number(v); err != nil {
+				return err
+			}
+		}
+		if _, refusal, err = s.maySend(ctx, tx, v, r.Channel, number, at); err != nil || refusal != nil {
 			return err
 		}
 		o := v.Signals.SimSwap.ObservedAt
@@ -100,9 +182,8 @@ func (s *Service) Send(ctx context.Context, p Principal, id, binding string, r S
 	if err != nil {
 		return nil, err
 	}
-	number, err := s.number(v)
-	if err != nil {
-		return nil, err
+	if refusal != nil {
+		return nil, refusal
 	}
 	var sim *provider.SimSwapResult
 	if recheck {
@@ -117,13 +198,11 @@ func (s *Service) Send(ctx context.Context, p Principal, id, binding string, r S
 	if r.Locale != nil {
 		op.Locale = *r.Locale
 	}
-	senders := s.Providers.Senders[r.Channel]
-	if len(senders) == 0 {
-		return nil, Fail(503, "provider_unavailable")
-	}
 	var view *View // set when policy blocks the send
+	var senders []provider.CodeSender
+	crashPoint("send.before_reserve")
 	err = s.tx(ctx, p.TenantID, func(tx pgx.Tx) error {
-		view = nil
+		view, refusal = nil, nil
 		if err := lockSubscriber(ctx, tx, p.TenantID, v.Subscriber); err != nil {
 			return err
 		}
@@ -143,7 +222,9 @@ func (s *Service) Send(ctx context.Context, p Principal, id, binding string, r S
 		if err != nil {
 			return err
 		}
-		if err := maySend(ctx, tx, cur, r.Channel, at); err != nil {
+		send, no, err := s.maySend(ctx, tx, cur, r.Channel, number, at)
+		if err != nil || no != nil {
+			refusal = no
 			return err
 		}
 		if answer != nil {
@@ -153,31 +234,94 @@ func (s *Service) Send(ctx context.Context, p Principal, id, binding string, r S
 			return err
 		}
 		if !cur.inProgress() {
-			view, err = s.view(ctx, tx, p.TenantID, id)
+			if view, err = s.view(ctx, tx, p.TenantID, id); err != nil {
+				return err
+			}
+			return claim.finish(ctx, tx, view, nil)
+		}
+		// the money, the code and what the send counts are written together, before anything is dispatched
+		late, err := spendBlocks(ctx, tx, send.operation, send.country, send.cost, true)
+		if err != nil {
+			return err
+		}
+		if err := late.err(); err != nil {
 			return err
 		}
 		lifetime := 5 * time.Minute
 		if cur.script == "code_expires_quickly" {
 			lifetime = 10 * time.Second
 		}
-		return tx.QueryRow(ctx, `INSERT INTO tg.code_sends (tenant_id, verification_id, channel, adapter_id,
-			code_model, code_hmac, code_key_version, code_expires_at) VALUES ($1,$2,$3,$4,'telcoguard',$5,1,$6)
-			RETURNING operation_id::text`, p.TenantID, id, r.Channel, senders[0].ID(),
-			s.codeMAC(cur, op.Code), at.Add(lifetime)).Scan(&op.OperationID)
+		op.OperationID, senders = send.operation, send.senders
+		if _, err := tx.Exec(ctx, `INSERT INTO tg.code_sends (tenant_id, operation_id, verification_id, channel,
+			adapter_id, code_model, code_hmac, code_key_version, code_expires_at)
+			VALUES ($1,$2,$3,$4,$5,'telcoguard',$6,1,$7)`, p.TenantID, op.OperationID, id, r.Channel, senders[0].ID(),
+			s.codeMAC(cur, op.Code), at.Add(lifetime)); err != nil {
+			return err
+		}
+		if err := count(ctx, tx, p.TenantID, &op.OperationID, send.keys.keys()...); err != nil {
+			return err
+		}
+		return claim.mark(ctx, tx, op.OperationID)
 	})
-	if err != nil || view != nil {
-		return view, err
+	if err != nil {
+		return nil, err
 	}
+	if refusal != nil || view != nil {
+		return view, refusal
+	}
+	crashPoint("send.reserved")
 	// once a send is recorded it is carried out, whatever happens to the request
 	ctx = context.WithoutCancel(ctx)
 	if err := s.dispatch(ctx, op, senders); err != nil {
 		return nil, err
 	}
-	err = s.tx(ctx, p.TenantID, func(tx pgx.Tx) error {
-		view, err = s.view(ctx, tx, p.TenantID, id)
-		return err
+	crashPoint("send.settled")
+	return s.sent(ctx, p.TenantID, id)
+}
+
+// sent answers a send that has happened.
+func (s *Service) sent(ctx context.Context, tenant, id string) (view *View, err error) {
+	err = s.tx(ctx, tenant, func(tx pgx.Tx) error {
+		if view, err = s.view(ctx, tx, tenant, id); err != nil {
+			return err
+		}
+		return claimFrom(ctx).finish(ctx, tx, view, nil)
 	})
 	return view, err
+}
+
+// resumeSend takes up a send whose attempt died. It is never dispatched again: one that was never handed to a
+// provider is closed as not sent, after which the request may make a send of its own; one that may have reached
+// a provider is unknown, keeps its reservation and is answered as such.
+func (s *Service) resumeSend(ctx context.Context, p Principal, id, operation string) (view *View, again bool, err error) {
+	var state, adapter string
+	read := func() error {
+		return db.InTenant(ctx, s.DB.Worker, p.TenantID, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT state, adapter_id FROM tg.code_sends WHERE tenant_id=$1 AND operation_id=$2
+				AND verification_id=$3`, p.TenantID, operation, id).Scan(&state, &adapter)
+		})
+	}
+	if err := read(); err != nil {
+		return nil, false, err
+	}
+	op := provider.SendOp{Target: provider.Target{Tenant: p.TenantID, VerificationID: id}, OperationID: operation}
+	switch state {
+	case "pending":
+		err = s.settle(ctx, op, adapter, provider.NotSent, "pending")
+	case "sending":
+		err = s.settle(ctx, op, adapter, provider.Ambiguous, "sending")
+	}
+	if err == nil {
+		err = read()
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if state == "not_sent" {
+		return nil, true, nil
+	}
+	view, err = s.sent(ctx, p.TenantID, id)
+	return view, false, err
 }
 
 func (s *Service) codeMAC(v *verification, code string) []byte {
@@ -185,12 +329,21 @@ func (s *Service) codeMAC(v *verification, code string) []byte {
 }
 
 // dispatch moves the send to "sending", calls providers and records what happened. It runs as the worker role.
+// A kill switch thrown since the reservation still stops it here.
 func (s *Service) dispatch(ctx context.Context, op provider.SendOp, senders []provider.CodeSender) error {
 	tag, err := s.DB.Worker.Exec(ctx, `UPDATE tg.code_sends SET state='sending' WHERE tenant_id=$1 AND operation_id=$2
-		AND state='pending'`, op.Tenant, op.OperationID)
-	if err != nil || tag.RowsAffected() != 1 {
-		return errors.Join(errors.New("send not claimed"), err)
+		AND state='pending' AND NOT EXISTS (SELECT 1 FROM tg.budgets WHERE budget_id IN ('*', $1) AND kill_switch)`,
+		op.Tenant, op.OperationID)
+	if err != nil {
+		return err
 	}
+	if tag.RowsAffected() != 1 {
+		if err := s.settle(ctx, op, senders[0].ID(), provider.NotSent, "pending"); err != nil {
+			return err
+		}
+		return Fail(503, "service_unavailable")
+	}
+	crashPoint("send.claimed")
 	outcome, used := provider.NotSent, senders[0]
 	for _, sender := range senders {
 		used = sender
@@ -206,7 +359,8 @@ func (s *Service) dispatch(ctx context.Context, op provider.SendOp, senders []pr
 	default:
 		outcome = provider.Ambiguous
 	}
-	if err := s.settle(ctx, op, used.ID(), outcome); err != nil {
+	crashPoint("send.dispatched")
+	if err := s.settle(ctx, op, used.ID(), outcome, "sending"); err != nil {
 		return err
 	}
 	if outcome == provider.NotSent {
@@ -215,12 +369,23 @@ func (s *Service) dispatch(ctx context.Context, op provider.SendOp, senders []pr
 	return nil
 }
 
-// settle records a send's outcome. Only an accepted or unknown send replaces the earlier code.
-func (s *Service) settle(ctx context.Context, op provider.SendOp, adapter string, outcome provider.SendOutcome) error {
+// settle records the outcome of a send that is still in state from, and does nothing otherwise. Only an
+// accepted, rejected or unknown send replaces the earlier code and is counted. A send that certainly did not
+// happen gives back its money and what it counted.
+func (s *Service) settle(ctx context.Context, op provider.SendOp, adapter string, outcome provider.SendOutcome, from string) error {
 	return db.InTenant(ctx, s.DB.Worker, op.Tenant, func(tx pgx.Tx) error {
 		var status string
 		if err := tx.QueryRow(ctx, `SELECT status FROM tg.verifications WHERE tenant_id=$1 AND verification_id=$2
 			FOR UPDATE`, op.Tenant, op.VerificationID).Scan(&status); err != nil {
+			return err
+		}
+		var channel string
+		err := tx.QueryRow(ctx, `SELECT channel FROM tg.code_sends WHERE tenant_id=$1 AND operation_id=$2 AND state=$3
+			FOR UPDATE`, op.Tenant, op.OperationID, from).Scan(&channel)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
 		live := status == "code_available" || status == "code_sent"
@@ -237,11 +402,24 @@ func (s *Service) settle(ctx context.Context, op provider.SendOp, adapter string
 			WHERE tenant_id=$1 AND operation_id=$2`, op.Tenant, op.OperationID, string(outcome), adapter, live); err != nil {
 			return err
 		}
-		if outcome == provider.NotSent || !live {
+		// an ambiguous send keeps its reservation: it may have been charged
+		spent := map[provider.SendOutcome]string{provider.Accepted: "spent", provider.Rejected: "spent",
+			provider.NotSent: "released"}[outcome]
+		if spent != "" {
+			if _, err := tx.Exec(ctx, "UPDATE tg.spend SET state=$3 WHERE tenant_id=$1 AND operation_id=$2",
+				op.Tenant, op.OperationID, spent); err != nil {
+				return err
+			}
+		}
+		if outcome == provider.NotSent {
+			_, err := tx.Exec(ctx, "DELETE FROM tg.limit_events WHERE tenant_id=$1 AND ref=$2", op.Tenant, op.OperationID)
+			return err
+		}
+		if !live {
 			return nil
 		}
-		_, err := tx.Exec(ctx, `UPDATE tg.verifications SET status='code_sent', method=$3, send_count=send_count+1
-			WHERE tenant_id=$1 AND verification_id=$2`, op.Tenant, op.VerificationID, channelMethod[op.Channel])
+		_, err = tx.Exec(ctx, `UPDATE tg.verifications SET status='code_sent', method=$3, send_count=send_count+1
+			WHERE tenant_id=$1 AND verification_id=$2`, op.Tenant, op.VerificationID, channelMethod[channel])
 		return err
 	})
 }

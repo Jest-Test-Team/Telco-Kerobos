@@ -56,6 +56,8 @@ func principal(e *testenv.Env, tenant int) core.Principal {
 // hear makes the standalone check with a scripted provider answer, then puts the simulation back.
 func hear(e *testenv.Env, answer said, maxAge ...int) *core.SimSwapResponse {
 	e.T.Helper()
+	// these tests ask about one number far more often than the 10 checks an hour allow
+	e.Exec("DELETE FROM tg.limit_events WHERE scope = 'number_simswap'")
 	real := e.Svc.Providers.SimSwap
 	defer func() { e.Svc.Providers.SimSwap = real }()
 	e.Svc.Providers.SimSwap = answer
@@ -266,71 +268,87 @@ func permutations(in []said) [][]said {
 // The memory applies before a send, before an automatic allow and before queueing, whether or not sim_swap is
 // required. The stored signal keeps what the verification observed and nothing is sent or queued.
 func TestBT7_AppliesAtSendAllowAndQueue(t *testing.T) {
+	// clean answers that arrive after the detection and must not outrank it (B-T5's, here at each of these points)
+	outranked := map[string]func(e *testenv.Env, detectedAt time.Time){
+		"nothing after": func(*testenv.Env, time.Time) {},
+		"narrower clean": func(e *testenv.Env, _ time.Time) {
+			e.Advance(time.Second)
+			hear(e, clean(e.Now()), 239)
+		},
+		"clean of the same time": func(e *testenv.Env, detectedAt time.Time) { hear(e, clean(detectedAt)) },
+	}
 	for _, required := range []string{"{sim_swap}", "{}"} {
-		t.Run("required="+required, func(t *testing.T) {
-			e := env(t)
-			e.Exec("UPDATE tg.policies SET required_signals = $1::text[]", required)
-			check := func(vid, signal string) {
-				t.Helper()
-				r := e.Result(vid)
-				got := r.Body["signals"].(map[string]any)["sim_swap"].(map[string]any)["state"]
-				reasons := fmt.Sprint(r.Body["decision_reasons"])
-				if r.String("status") != "denied" || r.String("decision") != "deny" || got != signal ||
-					!strings.Contains(reasons, "sim_swap_detected") {
-					t.Errorf("%s", r.Raw)
+		for after, answer := range outranked {
+			t.Run("required="+required+"/"+after, func(t *testing.T) {
+				e := env(t)
+				e.Exec("UPDATE tg.policies SET required_signals = $1::text[]", required)
+				check := func(vid, signal string) {
+					t.Helper()
+					r := e.Result(vid)
+					got := r.Body["signals"].(map[string]any)["sim_swap"].(map[string]any)["state"]
+					reasons := fmt.Sprint(r.Body["decision_reasons"])
+					if r.String("status") != "denied" || r.String("decision") != "deny" || got != signal ||
+						!strings.Contains(reasons, "sim_swap_detected") {
+						t.Errorf("%s", r.Raw)
+					}
 				}
-			}
-			start := func(extra map[string]any) string {
-				return e.Start(number, []string{"sms_otp"}, extra).String("verification_id")
-			}
-			noAnswer := map[string]any{"demo_scenario": "sim_swap_unavailable"}
-			later := func() { e.Advance(time.Second); hear(e, detected(e.Now())) }
-			reset := func() {
-				e.Advance(time.Minute)
-				e.Exec("UPDATE tg.subscribers SET sim_swap_until=NULL, sim_swap_undated_since=NULL, sim_swap_observed_at=NULL")
-			}
+				start := func(extra map[string]any) string {
+					return e.Start(number, []string{"sms_otp"}, extra).String("verification_id")
+				}
+				noAnswer := map[string]any{"demo_scenario": "sim_swap_unavailable"}
+				later := func() {
+					e.Advance(time.Second)
+					at := e.Now()
+					hear(e, detected(at))
+					answer(e, at)
+				}
+				reset := func() {
+					e.Advance(time.Minute)
+					e.Exec("UPDATE tg.subscribers SET sim_swap_until=NULL, sim_swap_undated_since=NULL, sim_swap_observed_at=NULL, sim_swap_cleared_at=NULL")
+				}
 
-			atSend := start(nil) // clean at start, before the detection
-			later()
-			e.SendCode(atSend, "sms")
-			check(atSend, "not_detected")
-			if e.Code(atSend) != "" {
-				t.Error("a code was sent")
-			}
+				atSend := start(nil) // clean at start, before the detection
+				later()
+				e.SendCode(atSend, "sms")
+				check(atSend, "not_detected")
+				if e.Code(atSend) != "" {
+					t.Error("a code was sent")
+				}
 
-			reset()
-			atSendNoAnswer := start(noAnswer) // no answer of its own, then the number is remembered
-			later()
-			e.SendCode(atSendNoAnswer, "sms")
-			check(atSendNoAnswer, "unavailable")
-			if e.Code(atSendNoAnswer) != "" {
-				t.Error("a code was sent")
-			}
+				reset()
+				atSendNoAnswer := start(noAnswer) // no answer of its own, then the number is remembered
+				later()
+				e.SendCode(atSendNoAnswer, "sms")
+				check(atSendNoAnswer, "unavailable")
+				if e.Code(atSendNoAnswer) != "" {
+					t.Error("a code was sent")
+				}
 
-			reset()
-			atAllow := start(nil)
-			e.SendCode(atAllow, "sms")
-			code := e.Code(atAllow)
-			later()
-			e.Submit(atAllow, code)
-			check(atAllow, "not_detected")
+				reset()
+				atAllow := start(nil)
+				e.SendCode(atAllow, "sms")
+				code := e.Code(atAllow)
+				later()
+				e.Submit(atAllow, code)
+				check(atAllow, "not_detected")
 
-			reset()
-			atQueue := start(noAnswer)
-			e.SendCode(atQueue, "sms")
-			code = e.Code(atQueue)
-			later()
-			e.Submit(atQueue, code)
-			check(atQueue, "unavailable")
+				reset()
+				atQueue := start(noAnswer)
+				e.SendCode(atQueue, "sms")
+				code = e.Code(atQueue)
+				later()
+				e.Submit(atQueue, code)
+				check(atQueue, "unavailable")
 
-			// the network path: no answer at start, and the number already remembered
-			byNetwork := e.Start(number, []string{"number_verification"}, map[string]any{
-				"demo_scenario": "sim_swap_unavailable", "network_authorization": "mock-network-authorization"})
-			check(byNetwork.String("verification_id"), "unavailable")
-			if n := testenv.One[int](e, "SELECT count(*) FROM tg.review_cases"); n != 0 {
-				t.Errorf("%d cases queued", n)
-			}
-		})
+				// the network path: no answer at start, and the number already remembered
+				byNetwork := e.Start(number, []string{"number_verification"}, map[string]any{
+					"demo_scenario": "sim_swap_unavailable", "network_authorization": "mock-network-authorization"})
+				check(byNetwork.String("verification_id"), "unavailable")
+				if n := testenv.One[int](e, "SELECT count(*) FROM tg.review_cases"); n != 0 {
+					t.Errorf("%d cases queued", n)
+				}
+			})
+		}
 	}
 }
 
@@ -393,6 +411,35 @@ func TestBT9_StaleAnswerWritesNothing(t *testing.T) {
 	e.Set(t0.Add(time.Minute))
 	stale(hear(e, clean(t0.Add(29*time.Second)))) // later than the detection, but 31 s old on arrival
 	wantMemory(e, before)
+
+	// the same with the service restarted before the next check: nothing of the stale answer was held in the process
+	for _, remembered := range []bool{true, false} {
+		forget(e)
+		e.Set(t0)
+		if remembered {
+			hear(e, detected(t0))
+		}
+		e.Set(t0.Add(time.Minute))
+		was := memory(e)
+		stale(hear(e, detected(t0.Add(29*time.Second))))
+		stale(hear(e, clean(t0.Add(29*time.Second))))
+		e.Restart()
+		wantMemory(e, was)
+		if remembered {
+			if r := hear(e, said{state: "unavailable", observed: e.Now()}); r.RecommendedDecision != "deny" {
+				t.Errorf("no answer after the restart: %+v", r)
+			}
+		}
+		if r := hear(e, clean(t0.Add(-time.Second))); r.SimSwap.State != "unavailable" || r.RecommendedDecision != "deny" {
+			t.Errorf("remembered %v, another stale answer: %+v", remembered, r)
+		}
+		wantMemory(e, was)
+		// only a fresh answer, later than the detection, clears it
+		if r := hear(e, clean(t0.Add(time.Minute))); r.RecommendedDecision != "allow" {
+			t.Errorf("remembered %v, a fresh later clean answer: %+v", remembered, r)
+		}
+		wantMemory(e, none)
+	}
 
 	// an idempotent replay writes nothing
 	forget(e)

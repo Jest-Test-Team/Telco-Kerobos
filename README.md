@@ -14,7 +14,7 @@ documents cover the evidence token, the database, open questions and what a real
 1. Start the service from `services/`, as `services/README.md` says. `demo-seed` writes the demo keys to
    `services/.local/demo-keys.json`.
 2. Start the screens from `web/`, as `web/README.md` says, with `TELCOGUARD_BACKEND=api` and `TELCOGUARD_API_KEY`
-   set to the key `full` of tenant `demo-a` from that file. Keep the key in the server's environment only. Set
+   set to the key `web` of tenant `demo-a` from that file (the demo relying service takes the key `relying`). Keep the key in the server's environment only. Set
    `TELCOGUARD_API_URL` if the service does not listen on `http://127.0.0.1:8080`.
 
 The screens are then at `http://127.0.0.1:3000/en/verify` and `http://127.0.0.1:3000/zh-Hant-TW/verify`.

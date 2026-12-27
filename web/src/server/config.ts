@@ -17,6 +17,8 @@ export interface Config {
   secureCookies: boolean
 }
 
+export class ConfigError extends Error {}
+
 const shared = globalThis as unknown as { telcoguardStandIn?: StandIn }
 
 /**
@@ -31,7 +33,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   let standIn: StandIn | undefined
   if (backend === 'standin') {
     if (env['TELCOGUARD_API_URL'] || env['TELCOGUARD_API_KEY']) {
-      throw new Error('TELCOGUARD_BACKEND=standin conflicts with a configured real service')
+      throw new ConfigError('TELCOGUARD_BACKEND=standin conflicts with a configured real service')
     }
     if (!shared.telcoguardStandIn) {
       shared.telcoguardStandIn = new StandIn()
@@ -41,12 +43,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     upstream = operator = standIn.upstream
   } else if (backend === 'api') {
     const apiKey = env['TELCOGUARD_API_KEY']
-    if (!apiKey) throw new Error('TELCOGUARD_API_KEY is not set')
+    if (!apiKey) throw new ConfigError('TELCOGUARD_API_KEY is not set')
     const apiUrl = env['TELCOGUARD_API_URL'] || 'http://127.0.0.1:8080'
     upstream = httpUpstream({ apiKey, apiUrl, timeoutMs: 9_500 })
     operator = operatorUpstream({ apiUrl, timeoutMs: 8_000 })
   } else {
-    throw new Error('TELCOGUARD_BACKEND must be "api" or "standin"')
+    throw new ConfigError('TELCOGUARD_BACKEND must be "api" or "standin"')
   }
   return {
     upstream,

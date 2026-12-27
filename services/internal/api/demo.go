@@ -39,7 +39,7 @@ func (a *API) inbox(c call) (answer, error) {
 		}
 		rows, err := tx.Query(c.ctx, `SELECT m.channel, m.code, m.sent_at, EXISTS (SELECT 1 FROM tg.code_sends s
 				WHERE s.tenant_id = m.tenant_id AND s.verification_id = m.verification_id
-				  AND s.state IN ('accepted','ambiguous') AND s.created_at > m.sent_at)
+				  AND s.state IN ('accepted','ambiguous','rejected') AND s.created_at > m.sent_at)
 			FROM mock.demo_messages m WHERE m.tenant_id=$1 AND m.verification_id=$2 AND m.expires_at > tg.clock()
 			ORDER BY m.sent_at DESC`, c.p.TenantID, c.query)
 		if err != nil {

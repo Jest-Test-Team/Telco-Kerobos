@@ -25,55 +25,88 @@ func (s *Service) Submit(ctx context.Context, p Principal, id, binding string, r
 	if !codeR.MatchString(r.Code) {
 		return nil, invalid("code")
 	}
-	if _, err := netip.ParseAddr(r.EndUserIP); err != nil {
+	ip, err := netip.ParseAddr(r.EndUserIP)
+	if err != nil || ip.Zone() != "" {
 		return nil, invalid("end_user_ip")
 	}
+	claim := claimFrom(ctx)
 	var view *View
-	var refusal error // committed with the attempt it counted
-	err := s.tx(ctx, p.TenantID, func(tx pgx.Tx) error {
+	var refusal error // committed with what it counted and with the stored answer
+	err = s.tx(ctx, p.TenantID, func(tx pgx.Tx) error {
 		view, refusal = nil, nil
 		v, err := owned(ctx, tx, p.TenantID, id, binding, false)
 		if err != nil {
 			return err
 		}
-		var result string
-		if err := tx.QueryRow(ctx, "SELECT tg.submit_code($1, $2)", id, s.codeMAC(v, r.Code)).Scan(&result); err != nil {
+		if err := lockSubscriber(ctx, tx, p.TenantID, v.Subscriber); err != nil {
 			return err
 		}
 		at, err := now(ctx, tx)
 		if err != nil {
 			return err
 		}
+		src := s.sources(p.TenantID, v.InitiatorRef, v.SessionBinding, s.Keys.MAC("ip", p.TenantID, AddressKey(ip)))
+		submitted := key{"submit_ip", src.address}
+		if err := lock(ctx, tx, p.TenantID, submitted); err != nil {
+			return err
+		}
+		var b blocks
+		if err := cooling(ctx, tx, v, src, at, &b); err != nil {
+			return err
+		}
+		w, err := events(ctx, tx, p.TenantID, submitted)
+		if err != nil {
+			return err
+		}
+		b.add("ip", below(w, submitsPerIP, 10*time.Minute, at))
+		if err := refuse(ctx, b); err != nil {
+			return err // nothing was written
+		}
+		if err := count(ctx, tx, p.TenantID, nil, submitted); err != nil {
+			return err
+		}
+		var result string
+		if err := tx.QueryRow(ctx, "SELECT tg.submit_code($1,$2,$3,$4,$5)", id, s.codeMAC(v, r.Code),
+			src.initiator, src.session, src.address).Scan(&result); err != nil {
+			return counters(err)
+		}
 		switch result {
 		case "correct":
 		case "rate_limited":
-			refusal = cooldown(ctx, tx, v, at)
-			return nil
+			var b blocks // another number's wrong code started a cooldown on one of these sources just now
+			if err := coolings(ctx, tx, p.TenantID, v.Subscriber, src, at, &b); err != nil {
+				return err
+			}
+			if err := b.err(); err != nil {
+				return err
+			}
+			return rateLimited("code_checks", time.Second)
 		case "not_found":
 			return Fail(404, "not_found")
 		case "verification_expired":
-			return Fail(410, "verification_expired")
+			refusal = Fail(410, "verification_expired")
 		case "invalid_state":
+			refusal = Fail(409, "invalid_state")
 			if v.Status == "expired" {
-				return Fail(410, "verification_expired")
+				refusal = Fail(410, "verification_expired")
 			}
-			return Fail(409, "invalid_state")
 		case "code_expired":
-			return Fail(409, "code_expired")
+			refusal = Fail(409, "code_expired")
 		case "code_incorrect":
 			var left int
 			if err := tx.QueryRow(ctx, `SELECT 5 - failed_attempts FROM tg.code_sends WHERE tenant_id=$1 AND verification_id=$2
-				AND superseded_at IS NULL AND consumed_at IS NULL AND state IN ('accepted','ambiguous')`,
+				AND superseded_at IS NULL AND consumed_at IS NULL AND state IN ('accepted','ambiguous','rejected')`,
 				p.TenantID, id).Scan(&left); err != nil {
 				return err
 			}
 			refusal = &Problem{Status: 422, Code: "code_incorrect", AttemptsRemaining: &left}
-			return nil
 		case "attempts_exhausted":
 			refusal = Fail(409, "attempts_exhausted")
-			return nil
 		default:
 			return errors.New("unknown answer from submit_code")
+		}
+		if refusal != nil {
+			return claim.finish(ctx, tx, nil, refusal)
 		}
 		if v, err = load(ctx, tx, p.TenantID, id, true); err != nil {
 			return err
@@ -94,11 +127,15 @@ func (s *Service) Submit(ctx context.Context, p Principal, id, binding string, r
 		if err := s.decide(ctx, tx, v, false, true, at); err != nil {
 			return err
 		}
-		view, err = s.view(ctx, tx, p.TenantID, id)
-		return err
+		if view, err = s.view(ctx, tx, p.TenantID, id); err != nil {
+			return err
+		}
+		crashPoint("submit.before_commit")
+		return claim.finish(ctx, tx, view, nil)
 	})
 	if err != nil {
 		return nil, err
 	}
+	crashPoint("submit.committed")
 	return view, refusal
 }
