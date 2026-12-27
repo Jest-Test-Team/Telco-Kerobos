@@ -466,6 +466,7 @@
       "done": "驗證憑證已於 {time} 封鎖。TelcoGuard 未見其被使用",
       "usedAlready": "已封鎖，但已有服務於 {time} 使用過此憑證。請聯絡該服務：它已完成的動作須在該處處理",
       "neverApproved": "僅能封鎖已核准案件的憑證"
-    }
+    },
+    "pair": "{label}：{value}"
   }
 }

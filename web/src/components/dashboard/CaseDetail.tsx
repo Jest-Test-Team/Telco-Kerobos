@@ -52,7 +52,7 @@ export function CaseDetail({ id }: { id: string }) {
     void load()
   }, [serverNow, closesAt, load])
 
-  const back = <Link to={base}><span aria-hidden="true">‹ </span>{t('dash.detail.back')}</Link>
+  const back = <Link to={base}><span aria-hidden="true" className="mr-1">‹</span>{t('dash.detail.back')}</Link>
 
   if (!found) {
     return (
@@ -135,7 +135,7 @@ export function CaseDetail({ id }: { id: string }) {
                 <li key={name} className={signalClass(s.state)} data-testid={`signal-${name}`} data-state={s.state}>
                   <Icon>{SIGNAL_ICON[s.state]}</Icon>
                   <div>
-                    <p className="font-semibold">{t(`dash.signalName.${name}`)}: {t(`dash.signalState.${s.state}`)}</p>
+                    <p className="font-semibold">{t('dash.pair', { label: t(`dash.signalName.${name}`), value: t(`dash.signalState.${s.state}`) })}</p>
                     <p>{t(`dash.signalMeaning.${s.state}`)}</p>
                     <p className="text-sm">
                       {[

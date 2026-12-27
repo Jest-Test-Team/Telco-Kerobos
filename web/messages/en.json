@@ -466,6 +466,7 @@
       "done": "Evidence blocked at {time}. TelcoGuard had not seen it used",
       "usedAlready": "Blocked, but a service already used this evidence at {time}. Contact that service: anything it did must be fixed there",
       "neverApproved": "Only approved cases can be blocked"
-    }
+    },
+    "pair": "{label}: {value}"
   }
 }

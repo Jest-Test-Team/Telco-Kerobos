@@ -34,7 +34,7 @@ function BeforeDeciding({ found }: { found: Case }) {
       {detected.map(([name]) => (
         <li key={name} className={signalClass('detected')}>
           <Icon>{SIGNAL_ICON.detected}</Icon>
-          {t('dash.signalState.detected')}: {t(`dash.signalName.${name}`)}
+          {t('dash.pair', { label: t('dash.signalState.detected'), value: t(`dash.signalName.${name}`) })}
         </li>
       ))}
       {gapsOf(found).map((gap) => {
@@ -43,7 +43,7 @@ function BeforeDeciding({ found }: { found: Case }) {
         return (
           <li key={gap} className="unknown">
             <Icon>{SIGNAL_ICON[state]}</Icon>
-            {t(`dash.decision.gap.${state}`)}: {t(`dash.signalName.${gap}`)}
+            {t('dash.pair', { label: t(`dash.decision.gap.${state}`), value: t(`dash.signalName.${gap}`) })}
           </li>
         )
       })}
@@ -304,7 +304,7 @@ export function Decision({ found, load, notice, setNotice, seenWaiting, reloadin
       {content}
       {confirming && open && !stale && (
         <Dialog title={t(`dash.confirm.${confirming}Title`)} busy={saving} onClose={() => setConfirming(undefined)}>
-          <p><Masked value={c.phone_masked} /> · {t('dash.detail.purpose')}: {t(`dash.purpose.${c.purpose}`)}</p>
+          <p><Masked value={c.phone_masked} /> · {t('dash.pair', { label: t('dash.detail.purpose'), value: t(`dash.purpose.${c.purpose}`) })}</p>
           {confirming === 'approve' ? <p className="font-medium">{t('dash.confirm.unchanged')}</p> : <p>{t('dash.confirm.rejectBody')}</p>}
           <BeforeDeciding found={c} />
           {confirming === 'approve' && gaps.length > 0 && (
