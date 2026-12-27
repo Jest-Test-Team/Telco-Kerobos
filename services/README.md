@@ -103,6 +103,14 @@ These fail clearly and never look as if they worked.
 Also not built: source and address rate limits, the per-number limit on `/v1/sim-swap/check`, cooldown and spend
 cap administration, review alarms, and outbox delivery (review events are written and not consumed).
 
+Known gaps, planned for phase 2:
+
+- The 60 s wait between codes counts per verification, not per phone number as the contract says. Two verifications
+  of the same number can each send a code at once. Builds listen on loopback only until this and the other limits
+  are done.
+- If the service stops between finishing a request and saving its answer, that idempotency key stays in progress:
+  a retry with it answers 409 for up to 24 hours. Use a new key.
+
 Already active although planned later: idempotency keys, the 60 s wait and three-send limit, the number's
 cooldown after wrong codes, and the review queue cap and shares.
 
