@@ -134,6 +134,8 @@ export interface Winner {
 
 export interface OperatorProblem {
   code: string
+  /** Our own server refused the request before asking the service. */
+  unsent?: true
   retry_after_seconds?: number
   winning_decision?: Winner
 }

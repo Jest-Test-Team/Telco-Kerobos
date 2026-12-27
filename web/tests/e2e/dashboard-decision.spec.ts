@@ -117,6 +117,38 @@ for (const locale of LOCALES) {
       expect((await service.log()).filter((r) => r.operation === 'decision')).toEqual([])
     })
 
+    test('each unanswered press keeps its own key, whatever is pressed in between', async ({ page, service }) => {
+      await openCase(page, locale, service, 'waiting')
+      const other = `${GOOD_REASON} again`
+      // A, B, A with no answer, more answers that settle nothing, then a refusal: A keeps one key until then.
+      const presses = [
+        ['reject', GOOD_REASON, 500, 'internal_error'], // A, and its answer is lost on the way back
+        ['approve', GOOD_REASON, 500, 'internal_error'], // B: another decision
+        ['reject', GOOD_REASON, 429, 'rate_limited'], // A
+        ['reject', GOOD_REASON, 503, 'service_unavailable'], // A
+        ['approve', GOOD_REASON, 409, 'idempotency_in_progress'], // B
+        ['reject', other, 500, 'internal_error'], // C: another reason
+        ['reject', GOOD_REASON, 403, 'forbidden'], // A is refused for good
+        ['reject', GOOD_REASON, 500, 'internal_error'], // the same content is now a new request
+      ] as const
+      await page.route('**/api/operator/verifications/*/decision', async (route) => {
+        await route.fetch()
+        await route.abort()
+      }, { times: 1 })
+      for (const [i, [what, reason, status, code]] of presses.entries()) {
+        await service.control('fault', { operation: 'decision', reply: problemReply(status, code) })
+        await choose(page, locale, what, reason)
+        await confirm(page, locale, what)
+        await expect.poll(async () => (await keysSent(service, 'decision')).length).toBe(i + 1)
+        await expect(dialog(page)).toHaveCount(0)
+        await expect(reasonBox(page, locale)).toBeEnabled()
+      }
+      const [a, b, a2, a3, b2, c, a4, fresh] = await keysSent(service, 'decision')
+      expect([a2, a3, a4]).toEqual([a, a, a])
+      expect(b2).toBe(b)
+      expect(new Set([a, b, c, fresh]).size).toBe(4)
+    })
+
     test('a reason with a NUL character is refused by the screen and by the dashboard server', async ({ page, service }) => {
       const id = await openCase(page, locale, service, 'waiting')
       const reason = 'Checked\u0000 by desk'
@@ -554,6 +586,36 @@ for (const locale of LOCALES) {
       const [first, repeat, changed] = await keysSent(service, 'block')
       expect(repeat).toBe(first)
       expect(changed).not.toBe(first)
+    })
+
+    test('each unanswered block keeps its own key, whatever is pressed in between', async ({ page, service }) => {
+      await openCase(page, locale, service, 'approved')
+      const other = `${GOOD_REASON} again`
+      const presses = [
+        [GOOD_REASON, 500, 'internal_error'], // A, and its answer is lost on the way back
+        [other, 500, 'internal_error'], // B
+        [GOOD_REASON, 429, 'rate_limited'], // A
+        [GOOD_REASON, 503, 'service_unavailable'], // A
+        [other, 409, 'idempotency_in_progress'], // B
+        [GOOD_REASON, 403, 'forbidden'], // A is refused for good
+        [GOOD_REASON, 500, 'internal_error'], // the same content is now a new request
+      ] as const
+      await page.route('**/api/operator/verifications/*/block-evidence', async (route) => {
+        await route.fetch()
+        await route.abort()
+      }, { times: 1 })
+      for (const [i, [reason, status, code]] of presses.entries()) {
+        await service.control('fault', { operation: 'block', reply: problemReply(status, code) })
+        await ask(page, reason)
+        await press(page)
+        await expect.poll(async () => (await keysSent(service, 'block')).length).toBe(i + 1)
+        await expect(dialog(page)).toHaveCount(0)
+        await expect(block(page).getByRole('button', { name: t.block })).toBeEnabled()
+      }
+      const [a, b, a2, a3, b2, a4, fresh] = await keysSent(service, 'block')
+      expect([a2, a3, a4]).toEqual([a, a, a])
+      expect(b2).toBe(b)
+      expect(new Set([a, b, fresh]).size).toBe(3)
     })
 
     test('a reason with a NUL character is refused before anything is sent', async ({ page, service }) => {

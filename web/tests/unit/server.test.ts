@@ -2,7 +2,7 @@ import { NextRequest } from 'next/server'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { current, handle } from '../../src/server/bff'
 import { loadConfig } from '../../src/server/config'
-import { readSession } from '../../src/server/operator/bff'
+import { blockEvidence, readSession } from '../../src/server/operator/bff'
 import { ContractError, sanitiseProblem, sanitiseView } from '../../src/server/sanitise'
 
 const view = {
@@ -98,4 +98,10 @@ describe('what is logged when the service cannot be read', () => {
     expect(await response.json()).toEqual({ ok: false, problem: { code: 'service_unavailable' } })
     expect(logged.mock.calls).toEqual([[`operator route failed: ${words}`]])
   })
+})
+
+test('a change our own server refuses is marked as never sent to the service', async () => {
+  const request = new NextRequest('http://127.0.0.1/api/operator/verifications', { method: 'POST' })
+  const response = await blockEvidence(request, `vrf_${'0'.repeat(32)}`)
+  expect(await response.json()).toEqual({ ok: false, problem: { code: 'csrf_failed', unsent: true } })
 })

@@ -71,12 +71,12 @@ async function signedIn<T>(
   run: (context: Context) => Promise<OperatorReply<T>>,
 ): Promise<NextResponse> {
   try {
-    if (write && !sameOrigin(request)) return reply(fail({ code: 'csrf_failed' }))
+    if (write && !sameOrigin(request)) return reply(fail({ code: 'csrf_failed', unsent: true }))
     const config = loadConfig()
     const token = request.cookies.get(cookieName(config, 'operator'))?.value
-    if (!token || !/^[\x21-\x7e]{16,1024}$/.test(token)) return reply(fail({ code: 'unauthorized' }))
+    if (!token || !/^[\x21-\x7e]{16,1024}$/.test(token)) return reply(fail({ code: 'unauthorized', unsent: true }))
     const csrf = request.headers.get('tg-csrf-token')
-    if (write && !(csrf && /^[\x21-\x7e]{1,128}$/.test(csrf))) return reply(fail({ code: 'csrf_failed' }))
+    if (write && !(csrf && /^[\x21-\x7e]{1,128}$/.test(csrf))) return reply(fail({ code: 'csrf_failed', unsent: true }))
     const background = request.headers.get('tg-background-refresh') === 'true'
     const result = await run({
       config,
