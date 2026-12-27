@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/config"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/db"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/evidence"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/keys"
@@ -50,6 +51,7 @@ type Service struct {
 	Timeouts  Timeouts
 	Rates     Rates
 	Log       *slog.Logger
+	SignIn    *config.SignIn // nil: no operator sign-in
 }
 
 // Principal is who an API key says is calling. The tenant comes from nowhere else.
@@ -74,6 +76,7 @@ type Problem struct {
 	LimitScope        string
 	RetryAfter        int
 	AttemptsRemaining *int
+	Winner            *Winner // with review_already_decided, to operators only
 }
 
 func (p *Problem) Error() string { return fmt.Sprintf("%d %s", p.Status, p.Code) }

@@ -29,5 +29,5 @@ func Providers(cfg *config.Config, delivery mock.Delivery, operatorNow func() ti
 // Service assembles the core.
 func Service(cfg *config.Config, pools db.Pools, ring *keys.Ring, log *slog.Logger) *core.Service {
 	return &core.Service{DB: pools, Keys: ring, Signer: ring, Issuer: cfg.Issuer,
-		Providers: Providers(cfg, delivery(pools), time.Now), Timeouts: core.DefaultTimeouts(), Rates: core.DefaultRates(), Log: log}
+		Providers: Providers(cfg, delivery(pools), time.Now), Timeouts: core.DefaultTimeouts(), Rates: core.DefaultRates(), Log: log, SignIn: cfg.OperatorSignIn}
 }

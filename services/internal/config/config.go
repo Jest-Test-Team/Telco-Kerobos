@@ -21,6 +21,15 @@ type Provider struct {
 	Address string `yaml:"address"`
 }
 
+// SignIn is operator sign-in with one OpenID provider. v1 knows only the test provider, on this machine.
+type SignIn struct {
+	Issuer       string   `yaml:"issuer"`
+	ClientID     string   `yaml:"client_id"`
+	RedirectURIs []string `yaml:"redirect_uris"` // matched exactly
+	ACRValues    []string `yaml:"acr_values"`    // the sign-in strengths accepted
+	TestProvider bool     `yaml:"test_provider"`
+}
+
 type Config struct {
 	Environment string `yaml:"environment"`
 	Production  bool   `yaml:"production"`
@@ -33,6 +42,38 @@ type Config struct {
 		SMS     Provider `yaml:"sms"`
 		Voice   Provider `yaml:"voice"`
 	} `yaml:"providers"`
+	// without it there is no operator sign-in
+	OperatorSignIn *SignIn `yaml:"operator_sign_in"`
+}
+
+// Allows refuses, at startup, what a build without the demo tag must not run with.
+func (c *Config) Allows(demoBuild bool) error {
+	if !demoBuild && c.OperatorSignIn != nil && c.OperatorSignIn.TestProvider {
+		return errors.New("refusing to start: the test OpenID provider exists only in demo builds")
+	}
+	return nil
+}
+
+func (s *SignIn) check() error {
+	if !s.TestProvider {
+		return errors.New("operator_sign_in: v1 has only the test provider; test_provider must be true")
+	}
+	u, err := url.Parse(s.Issuer)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !loopbackHost(u.Hostname()) || u.RawQuery != "" ||
+		u.Fragment != "" || u.User != nil {
+		return errors.New("operator_sign_in: issuer must be a loopback address")
+	}
+	if s.ClientID == "" || len(s.RedirectURIs) == 0 || len(s.ACRValues) == 0 {
+		return errors.New("operator_sign_in: client_id, redirect_uris and acr_values are required")
+	}
+	for _, r := range s.RedirectURIs {
+		u, err := url.Parse(r)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !loopbackHost(u.Hostname()) || u.Fragment != "" ||
+			u.User != nil {
+			return errors.New("operator_sign_in: every redirect_uri must be a loopback address without a fragment")
+		}
+	}
+	return nil
 }
 
 // Load reads the file and refuses anything that is not a simulated, loopback-only deployment.
@@ -79,6 +120,11 @@ func (c *Config) check(getenv func(string) string) error {
 	u, err := url.Parse(c.Issuer)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
 		return errors.New("issuer must be an https URL")
+	}
+	if c.OperatorSignIn != nil {
+		if err := c.OperatorSignIn.check(); err != nil {
+			return err
+		}
 	}
 	if c.KeysDir == "" {
 		return errors.New("keys_dir is empty")

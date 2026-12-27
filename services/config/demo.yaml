@@ -10,3 +10,13 @@ providers:
   sim_swap: { id: mock-camara, mode: mock, address: inproc }
   sms:      { id: mock-sms,    mode: mock, address: inproc }
   voice:    { id: mock-voice,  mode: mock, address: inproc }
+# Operator sign-in: the test OpenID provider only (telcoguard test-idp), in demo builds only. The redirect
+# addresses are the dashboard's and are matched exactly.
+operator_sign_in:
+  issuer: http://127.0.0.1:8081
+  client_id: telcoguard-dashboard
+  redirect_uris:
+    - http://127.0.0.1:3000/api/operator/callback
+    - http://localhost:3000/api/operator/callback
+  acr_values: [mfa]
+  test_provider: true

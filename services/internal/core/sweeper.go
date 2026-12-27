@@ -115,6 +115,9 @@ var purges = []purge{
 	// kept a day after they end: a repeat within it is longer
 	{table: "tg.cooldowns", where: "blocked_until < tg.clock() - interval '24 hours'"},
 	{table: "tg.attack_modes", where: "until < tg.clock() - interval '25 hours'"},
+	// sign-ins never completed, and sessions a day after their end
+	{table: "tg.oidc_states", where: "expires_at <= tg.clock()"},
+	{table: "tg.operator_sessions", where: "ends_at < tg.clock() - interval '24 hours'"},
 	{table: "tg.alarms", where: "cleared_at < tg.clock() - interval '90 days'"},
 	{table: "tg.spend", where: "at < tg.clock() - interval '13 months'"},
 }
@@ -129,7 +132,22 @@ const alarmsClear = `UPDATE tg.alarms a SET cleared_at = tg.clock() WHERE cleare
 		WHERE s.state <> 'released' AND (a.tenant_id = '*' OR s.tenant_id = a.tenant_id) AND s.at > tg.clock()
 		- CASE WHEN a.kind LIKE 'spend\_1h%' THEN interval '1 hour' ELSE interval '24 hours' END)
 		< (SELECT CASE WHEN a.kind LIKE 'spend\_1h%' THEN b.daily_cap_minor / 10 ELSE b.daily_cap_minor END
-		   FROM tg.budgets b WHERE b.budget_id = a.tenant_id) * split_part(a.kind, '_', 3)::int)`
+		   FROM tg.budgets b WHERE b.budget_id = a.tenant_id) * split_part(a.kind, '_', 3)::int
+	OR a.kind = 'unreconciled_spend' AND a.last_at < tg.clock() - interval '24 hours'
+	-- a full queue: no one turned away for 5 minutes and less than half the cap waiting
+	OR a.kind IN ('review_queue_full', 'review_queue_half')
+		AND (a.kind = 'review_queue_half' OR a.last_at < tg.clock() - interval '5 minutes')
+		AND (SELECT count(*) * 2 FROM tg.review_cases r WHERE r.tenant_id = a.tenant_id AND r.state = 'pending'
+			AND r.expires_at > tg.clock()) < (SELECT t.max_pending_reviews FROM tg.tenants t WHERE t.tenant_id = a.tenant_id)
+	OR a.kind LIKE 'review\_rate:%' AND (SELECT count(*) FROM tg.audit_events e WHERE e.tenant_id = a.tenant_id
+		AND e.action = 'review.approved' AND e.actor_id = split_part(a.kind, ':', 2)
+		AND e.occurred_at > tg.clock() - interval '1 hour') <= 20)`
+
+// spendUnreconciled books a reservation whose outcome is still unknown after 24 hours as spent, and says so.
+const spendUnreconciled = `WITH booked AS (UPDATE tg.spend SET state = 'spent' WHERE state = 'reserved'
+	AND at < tg.clock() - interval '24 hours' RETURNING tenant_id)
+	INSERT INTO tg.alarms (tenant_id, kind) SELECT DISTINCT tenant_id, 'unreconciled_spend' FROM booked
+	ON CONFLICT (tenant_id, kind) WHERE cleared_at IS NULL DO UPDATE SET last_at = tg.clock()`
 
 // Retain does the retention jobs, clears and logs alarms and keeps the audit partitions ahead.
 func (s *Service) Retain(ctx context.Context) error {
@@ -150,7 +168,7 @@ func (s *Service) Retain(ctx context.Context) error {
 			}
 		}
 	}
-	for _, q := range []string{alarmsClear, "SELECT tg.ensure_audit_partitions()"} {
+	for _, q := range []string{spendUnreconciled, alarmsClear, "SELECT tg.ensure_audit_partitions()"} {
 		if _, err := w.Exec(ctx, q); err != nil {
 			return err
 		}

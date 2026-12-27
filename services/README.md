@@ -14,6 +14,7 @@ scripts/pg-start.sh                      # throwaway PostgreSQL 17 on 127.0.0.1:
 export TELCOGUARD_DATABASE_URL='postgres://postgres@127.0.0.1:55432/telcoguard?sslmode=disable'
 go run -tags demo ./cmd/telcoguard migrate
 go run -tags demo ./cmd/telcoguard demo-seed
+go run -tags demo ./cmd/telcoguard test-idp --config config/demo.yaml &   # test sign-in on 127.0.0.1:8081
 go run -tags demo ./cmd/telcoguard serve --config config/demo.yaml
 scripts/pg-stop.sh                       # when done; deletes the data (--keep keeps it)
 ```
@@ -31,11 +32,48 @@ scripts/pg-stop.sh                       # when done; deletes the data (--keep k
 - `TELCOGUARD_DATABASE_URL` is the administrator URL, used by `migrate` and `demo-seed`. `serve` derives two
   restricted logins from it (`telcoguard_app`, under row-level security, and `telcoguard_worker`) and refuses to
   run as anything more powerful. The scripts use `trust` authentication, on loopback only.
-- A build without `-tags demo` has no demo inbox (404) and no `demo-seed`.
+- A build without `-tags demo` has no demo inbox (404), no `demo-seed` and no `test-idp`, and refuses to start with
+  a configuration that names the test provider.
 
 The process refuses to start with `production: true`, `TELCOGUARD_PRODUCTION` or a non-mock `TELCOGUARD_ENV`, an
 environment or provider mode other than `mock`, a provider address other than `inproc`, or a listen or database
-address that is not loopback.
+address that is not loopback, or when the global spend cap is lower than the tenants' caps together.
+
+## Operator review
+
+Operators sign in with the OpenID code flow (state, nonce, PKCE, exact redirect address) and get a session: only a
+keyed hash of its token is stored, it ends after 15 minutes without activity or at its absolute end, and a decision
+needs a sign-in no older than 5 minutes. Tenant, role and whether the account is active are read on every request,
+so disabling an operator signs them out everywhere at once. Every change needs the session's CSRF token.
+
+The only provider is the **test provider** (`telcoguard test-idp`, demo builds): you click a name, there is no
+password. Its "multi-factor" sign-in is a claim in the token; **real multi-factor sign-in is not proven here.**
+
+`demo-seed` makes simulated operators and a few waiting cases:
+
+| Tenant | Accounts |
+| --- | --- |
+| `demo-a` | Test Reviewer A, Test Reviewer B, Test Viewer, Test Disabled Reviewer (disabled) |
+| `demo-b` | Test Reviewer (tenant B), Test Viewer (tenant B) |
+
+One `demo-a` case names Test Reviewer A as its initiator, so they cannot decide it. A case waits at most 20 minutes;
+run `demo-seed` again (it also replaces the tenant keys) or queue more with `demo_scenario: manual_review`.
+
+The contract's `GET` routes change nothing, so reading a case or a list writes no audit event.
+
+### What the architecture tests T11 to T17 check
+
+Each test has the number in its name (`internal/api/operator_test.go`, `internal/processes/operator_test.go`).
+
+| Test | What it checks |
+| --- | --- |
+| T11 | A decision needs a live multi-factor session signed in within 5 minutes. A password-only sign-in, an old sign-in, a signed-out session and a disabled account each decide nothing. |
+| T12 | A change without the session's own CSRF token is refused (missing, another session's, altered), also from a foreign origin, and the service grants no cross-origin request. The valid request commits once. The dashboard's cookie and origin checks are tested with the dashboard. |
+| T13 | An operator sees and decides only their own tenant's cases; a foreign case answers like an absent one. A viewer, or a reviewer just lowered to viewer, decides nothing. |
+| T14 | Nobody decides a case they started, also after a role change, and both decisions need a reason. **v1 has one reviewer per case:** a second reviewer is not built. |
+| T15 | Of many simultaneous decisions on two service processes exactly one wins, with one audit event and one outbox entry; the others are told who won. A retry after a restart is a replay. |
+| T16 | A decision whose audit event cannot be written does not happen. |
+| T17 | A number never proven has no case and cannot be approved; a case that expired, changed or had a SIM swap detected since cannot either. An unknown signal stays unknown after approval or rejection. |
 
 ## Test it
 
@@ -89,6 +127,7 @@ later verifications of the number are denied too. Use a fresh number, or a fresh
 | `rate_limited` | the start itself answers 429, `limit_scope: ip`, retry in 300 s |
 | `code_cooldown` | a code is sent; for 15 minutes from then, submitting or resending on this verification answers 429 `code_checks` |
 | `send_ambiguous` | the send outcome is unknown |
+| `review_queue_full` | no SIM swap answer, and the review queue is full: `unavailable` |
 
 Only four cases per `initiator_ref` or `session_binding`, and ten per end-user address, may wait for review at
 once. The next one ends `unavailable` with `review_queue_full`. Cases leave the queue when they expire, so vary
@@ -134,21 +173,21 @@ These fail clearly and never look as if they worked.
 
 | What | Answer | Phase |
 | --- | --- | --- |
-| Every `/v1/operator/...` route | 501 with problem code `service_unavailable`. **Temporary:** the contract has no 501; this goes away when the routes are built. The operator dashboard under `web/` needs these routes, so it does not work against this service | 3 |
 | `POST /v1/provider-callbacks/{adapter_id}`, every adapter | 404 | 4 |
-| `demo_scenario` `review_queue_full` | 400 naming the phase | 3 |
 | `demo_scenario` `check_outcome_unknown` | 400 naming the phase | later (provider-checked codes) |
 
 Also not built or not covered:
 
-- Administration of cooldowns, caps and prices other than by SQL; delivery of review events (written, not consumed)
-  and review queue alarms.
+- Administration of cooldowns, caps, prices and operators other than by SQL; delivery of review events (written,
+  not consumed).
+- Real identity providers and real multi-factor sign-in; a second reviewer for one case.
 - Dropping or archiving old audit partitions (they are only created ahead).
 - `resend_available_at` reflects this verification's sends only; another verification of the same number can make
   the send answer 429 with a later time.
 - A counter table that was emptied, not lost, cannot be told from a quiet day.
-- The global cap is not checked against the sum of the tenants' caps; `demo-seed` sets it high enough.
-- Builds listen on loopback only, until phase 2 is accepted.
+- Money reserved for a send whose outcome stays unknown is booked as spent after 24 hours (alarm
+  `unreconciled_spend`); no provider is asked about it.
+- Builds listen on loopback only, until a trusted proxy address is built.
 
 ## Dependencies
 
@@ -168,5 +207,6 @@ Signatures use the standard library (`crypto/ecdsa`, `crypto/mldsa`).
 
 `cmd/telcoguard` the command; `internal/core` flows; `internal/policy` the decision table; `internal/evidence`
 token format; `internal/keys` local keys; `internal/provider` the provider interfaces and `mock/` the simulated
-providers; `internal/api` HTTP; `internal/db` schema and roles; `internal/seed` demo data; `internal/testenv` test
+providers; `internal/oidc` the OpenID client; `internal/testidp` the test
+provider; `internal/api` HTTP; `internal/db` schema and roles; `internal/seed` demo data; `internal/testenv` test
 support.

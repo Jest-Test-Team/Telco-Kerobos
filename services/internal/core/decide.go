@@ -77,8 +77,8 @@ func (s *Service) decide(ctx context.Context, tx pgx.Tx, v *verification, simPen
 			wait = 20 * time.Second
 		}
 		var result string
-		if err := tx.QueryRow(ctx, "SELECT tg.queue_review($1, make_interval(secs => $2))", v.ID,
-			wait.Seconds()).Scan(&result); err != nil {
+		if err := tx.QueryRow(ctx, "SELECT tg.queue_review($1, make_interval(secs => $2), $3)", v.ID,
+			wait.Seconds(), v.script == "review_queue_full").Scan(&result); err != nil {
 			return err
 		}
 		if !slices.Contains([]string{"queued", "denied", "expired", "queue_full"}, result) {

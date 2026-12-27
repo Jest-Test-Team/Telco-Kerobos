@@ -178,6 +178,21 @@ func InTenant(ctx context.Context, pool *pgxpool.Pool, tenant string, fn func(pg
 	return err
 }
 
+// CheckCaps fails when the global spend cap is missing or lower than the tenant caps together. The database
+// refuses a change that would make it so (trigger budgets_global_covers); this catches one made around it.
+func CheckCaps(ctx context.Context, pool *pgxpool.Pool) error {
+	var global *int64
+	var tenants int64
+	if err := pool.QueryRow(ctx, `SELECT max(daily_cap_minor) FILTER (WHERE budget_id = '*'),
+		coalesce(sum(daily_cap_minor) FILTER (WHERE budget_id <> '*'), 0)::bigint FROM tg.budgets`).Scan(&global, &tenants); err != nil {
+		return err
+	}
+	if tenants > 0 && (global == nil || *global < tenants) {
+		return errors.New("the global spend cap is lower than the tenant caps together")
+	}
+	return nil
+}
+
 // Safe describes an error for the log without any value it may carry.
 func Safe(err error) string {
 	var pe *pgconn.PgError

@@ -2,6 +2,7 @@
 //
 //	telcoguard migrate
 //	telcoguard demo-seed                      (builds with -tags demo only)
+//	telcoguard test-idp                       (builds with -tags demo only)
 //	telcoguard serve --config config/demo.yaml
 package main
 
@@ -38,7 +39,7 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: telcoguard migrate | demo-seed | serve [--config file]")
+		return errors.New("usage: telcoguard migrate | demo-seed | test-idp | serve [--config file]")
 	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	path := fs.String("config", "config/demo.yaml", "deployment file")
@@ -51,6 +52,12 @@ func run(ctx context.Context, args []string) error {
 	cfg, err := config.Load(*path, os.Getenv)
 	if err != nil {
 		return err
+	}
+	if err := cfg.Allows(demoBuild); err != nil {
+		return err
+	}
+	if args[0] == "test-idp" {
+		return testIDP(ctx, cfg)
 	}
 	admin, err := db.Parse(os.Getenv("TELCOGUARD_DATABASE_URL"))
 	if err != nil {
@@ -78,6 +85,10 @@ func serve(ctx context.Context, cfg *config.Config, admin *pgxpool.Config) error
 		return err
 	}
 	defer pools.Close()
+	// a global spend cap below the tenants' caps together is a configuration error
+	if err := db.CheckCaps(ctx, pools.Worker); err != nil {
+		return fmt.Errorf("refusing to start: %w", err)
+	}
 	ring, err := keys.LoadOrCreate(cfg.KeysDir)
 	if err != nil {
 		return err

@@ -142,6 +142,8 @@ func TestT08_IdenticalIdentifiersStayApart(t *testing.T) {
 
 func TestT08_CountersAreATenantsOwn(t *testing.T) {
 	e := env(t)
+	// the global cap may not be below the tenants' caps together
+	e.Exec("UPDATE tg.budgets SET daily_cap_minor=10000000 WHERE budget_id='*'")
 	budget(e, 1_000_000, 50)
 	number := phone(81)
 	a := someone(1)

@@ -35,7 +35,7 @@ func (o *Operator) sim(number, script string, window int) (simAnswer, error) {
 	switch script {
 	case "sim_swap_detected", "denied":
 		kind = "2"
-	case "sim_swap_unavailable", "manual_review", "review_missing_signals", "review_expires_quickly":
+	case "sim_swap_unavailable", "manual_review", "review_missing_signals", "review_expires_quickly", "review_queue_full":
 		kind = "4"
 	case "sim_swap_insufficient_history":
 		kind = "6"

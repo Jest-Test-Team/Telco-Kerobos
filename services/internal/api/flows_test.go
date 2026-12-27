@@ -420,25 +420,17 @@ func TestReviewExpires(t *testing.T) {
 
 func TestLaterPhasesFailClearly(t *testing.T) {
 	e := env(t)
-	for _, s := range []string{"review_queue_full", "check_outcome_unknown"} {
-		r := e.Start(phone(60), sms, map[string]any{"demo_scenario": s})
-		want(t, r, 400, "code", "invalid_request")
-		if !strings.Contains(r.String("detail"), "not implemented") {
-			t.Error(r.String("detail"))
-		}
+	r := e.Start(phone(60), sms, map[string]any{"demo_scenario": "check_outcome_unknown"})
+	want(t, r, 400, "code", "invalid_request")
+	if !strings.Contains(r.String("detail"), "not implemented") {
+		t.Error(r.String("detail"))
 	}
 	want(t, e.Start(phone(60), sms, map[string]any{"demo_scenario": "nonsense"}), 400)
 	want(t, e.Start(phone(60), sms, map[string]any{"demo_scenario": "network_confirms"}), 400)
 	if n := testenv.One[int](e, "SELECT count(*) FROM tg.verifications"); n != 0 {
 		t.Errorf("%d verifications were created", n)
 	}
-	for _, p := range []string{"/v1/operator/verifications", "/v1/operator/sessions/current"} {
-		r := e.Do(testenv.Request{Method: "GET", Path: p, NoContract: true})
-		if r.Status != 501 || !strings.Contains(r.String("detail"), "phase 3") {
-			t.Errorf("%s: %d %s", p, r.Status, r.Raw)
-		}
-	}
-	r := e.Do(testenv.Request{Method: "POST", Path: "/v1/provider-callbacks/mock-sms", Body: "{}", NoContract: true})
+	r = e.Do(testenv.Request{Method: "POST", Path: "/v1/provider-callbacks/mock-sms", Body: "{}", NoContract: true})
 	want(t, r, 404)
 }
 

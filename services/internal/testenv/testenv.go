@@ -29,6 +29,7 @@ import (
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/keys"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider/mock"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/seed"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/testidp"
 )
 
 // Epoch is where every test clock starts.
@@ -155,6 +156,7 @@ type Env struct {
 	Tenants []seed.Tenant
 	Logs    *Buffer
 	URL     string
+	IdP     *testidp.Provider
 
 	database *pgxpool.Config
 	stop     func()
@@ -229,6 +231,10 @@ func New(t testing.TB) *Env {
 	e.Exec(`INSERT INTO tg.prices (adapter_id, channel, country, max_cost_minor)
 		SELECT a, c, k, 5 FROM unnest(ARRAY['mock-second','mock-hang']) a, unnest(ARRAY['sms','voice']) c,
 		unnest(ARRAY['GB','TW']) k ON CONFLICT DO NOTHING`)
+	e.IdP = Provider(t, e.Cfg, e.Now)
+	if err := seed.SeedOperators(ctx, cfg, e.Cfg.OperatorSignIn.Issuer, e.Tenants); err != nil {
+		t.Fatal(err)
+	}
 	e.database = cfg
 	e.serve()
 	t.Cleanup(func() { e.stop() })
@@ -244,7 +250,7 @@ func (e *Env) serve() {
 	}
 	log := slog.New(slog.NewJSONHandler(e.Logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	e.Svc = &core.Service{DB: pools, Keys: e.Ring, Signer: e.Ring, Issuer: e.Cfg.Issuer,
-		Providers: app.Providers(e.Cfg, mock.Inbox(pools.App), e.Now), Timeouts: core.DefaultTimeouts(), Rates: core.DefaultRates(), Log: log}
+		Providers: app.Providers(e.Cfg, mock.Inbox(pools.App), e.Now), Timeouts: core.DefaultTimeouts(), Rates: core.DefaultRates(), Log: log, SignIn: e.Cfg.OperatorSignIn}
 	server := httptest.NewServer((&api.API{Core: e.Svc, Log: log}).Handler()) // binds 127.0.0.1
 	e.URL = server.URL
 	e.stop = func() {
