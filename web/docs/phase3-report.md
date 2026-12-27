@@ -2,8 +2,10 @@
 
 Branch `killinger-dev/telcoguard-phase3-web`, starting from `e75b86c`. No file outside `web/` changed.
 
-**The dashboard has not run against the real service: its operator endpoints are not built and answer `501`.**
-Everything below ran against the stand-in and its simulated sign-in service. All providers are simulated.
+Everything below ran against the stand-in and its simulated sign-in service: when this was written the operator
+endpoints were not built and answered `501`. The phase 3 service answers them now, and the screens have since been
+run against it; that run's tests and report are on `killinger-dev/telcoguard-phase3-web-real`. All providers are
+simulated.
 
 ## Commits
 
@@ -162,7 +164,7 @@ All in `decision`, except where named.
 |---|---|---|
 | D1: count of waiting cases | Also returns `pending_review_limit` | "2 of 20 places in use", and a warning when full |
 | "Audit view" (manager) | No audit route | The decision history on each case; no route invented |
-| History can fail to load on its own | History is inside the case answer, and optional in the schema | If it is missing: "Couldn't load the decision history", and no decision until it loads |
+| History can fail to load on its own | History is inside the case answer, and left out only when no review was required | If it is missing anywhere else: "Couldn't load the decision history", and no decision or block until it loads |
 | "Sign-in took too long or was already used" is separate from "failed" | Both are `401 unauthorized` | "Expired" only when our own `state` cookie does not match; otherwise "failed" |
 | Signal: state, time, source | Also `reason`, `window_hours`; `audience`, `method`, `support_reference` on the case | Shown. `policy_version` and `required_approvals` are not |
 | Decision panel titled "Your decision" | | "Decision" where there is nothing to decide |
@@ -207,7 +209,7 @@ session, 10 per address); test port settings and `playwright.config.ts`.
 ## Not tested
 
 - Phase 1 against the real service (`pnpm test:real`) on this branch.
-- The dashboard against the real service (operator routes answer `501`), a real OpenID Connect provider, HTTPS, a reverse proxy,
+- In this report's run: the dashboard against the real service. Also not tested: a real OpenID Connect provider, HTTPS, a reverse proxy,
   `TELCOGUARD_PUBLIC_ORIGIN`, and the dashboard with `TELCOGUARD_SECURE_COOKIES=false`.
 - True concurrency: the stand-in handles one request at a time, so the two-operator tests show what the screens
   do with one winner, not that a database allows only one.
@@ -216,3 +218,9 @@ session, 10 per address); test port settings and `playwright.config.ts`.
 - Sign-out while the service is failing; "Stay signed in" failing; a `429` on reads; a rate limit at the sign-in
   return.
 - Wording added beyond the draft, and all Traditional Chinese, needs a native reader.
+
+## Notes for later (2026-12-28)
+
+- The verification screens (`VerifyFlow`, `EnterCode`, `ResultScreen`) still add a stored offset to the device's
+  clock, so a clock set back can show a wrong remaining time there.
+- After a new sign-in, an earlier saved answer is not replayed, because the idempotency key depends on the session.

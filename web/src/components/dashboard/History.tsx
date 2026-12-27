@@ -12,12 +12,13 @@ export function History({ found, onRetry }: { found: Case; onRetry: () => void }
   return (
     <section aria-labelledby="history-title" className="card" data-testid="history">
       <h2 id="history-title">{t('dash.history.title')}</h2>
-      {!history ? (
+      {/* The contract leaves the history out when no review was required, and only then. */}
+      {!history && state !== 'not_required' ? (
         <div className="space-y-2">
           <p className="warning"><Icon>⚠</Icon>{t('dash.history.failed')}</p>
           <button type="button" className="btn-secondary" onClick={onRetry}>{t('common.tryAgain')}</button>
         </div>
-      ) : !history.length ? (
+      ) : !history?.length ? (
         <p>{t(state === 'not_required' ? 'dash.history.none' : 'dash.history.empty')}</p>
       ) : (
         <ol className="space-y-3">
