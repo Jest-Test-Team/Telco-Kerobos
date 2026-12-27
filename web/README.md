@@ -18,7 +18,7 @@ TELCOGUARD_BACKEND=standin pnpm dev     # http://127.0.0.1:3000
 |---|---|
 | `TELCOGUARD_BACKEND` | `api` or `standin`. Required: with neither, every request shows an error. |
 | `TELCOGUARD_API_URL` | The verification API. Default `http://127.0.0.1:8080`. |
-| `TELCOGUARD_API_KEY` | A tenant key with `verifications:write`, `verifications:read` and `demo:inbox`. In the demo, the key `full` of tenant `demo-a` in `services/.local/demo-keys.json`. |
+| `TELCOGUARD_API_KEY` | A tenant key with `verifications:write`, `verifications:read` and `demo:inbox`. In the demo, the key `web` of tenant `demo-a` in `services/.local/demo-keys.json`. |
 | `TELCOGUARD_AUDIENCE` | Default `routekit`. |
 | `TELCOGUARD_CLIENT_IP_HEADER` | Set **only** behind a reverse proxy that writes this header; its last entry is used as the person's address. Unset, everyone is `127.0.0.1` and shares the API's per-address limits (10 starts in 10 minutes). |
 | `TELCOGUARD_SECURE_COOKIES` | `false` only to try the app over plain HTTP in a browser that refuses `Secure` cookies on loopback. |
@@ -64,7 +64,7 @@ The browser tests run the verification screens in one worker and the dashboard i
 worker with its own servers. Ports start at 3610; set `TG_TEST_PORTS` if they are taken, and `TG_WORKERS`
 (default 3) to use fewer on a busy computer.
 
-Against a running phase 1 service (build first). Start it from a fresh database: a run uses up about 90 of the
+Against a running phase 2 service (build first). The tests use the key `web` of tenant `demo-a`. Start it from a fresh database: a run uses up about 90 of the
 500 usable test numbers, and no number is used twice against one database. The count is kept by key id in
 `.telcoguard-test-numbers/` beside the key file. Running `demo-seed` again on a used database restarts the
 count, so that too needs a fresh database.
