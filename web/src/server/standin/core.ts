@@ -37,8 +37,9 @@ export interface Record_ {
 }
 
 const FINAL = new Set(['verified', 'approved', 'denied', 'failed', 'expired', 'unavailable'])
+// `network_not_confirmed` reports another number, and after that a right code leads at best to review.
 const REVIEW_SCENARIOS = new Set([
-  'manual_review', 'review_missing_signals', 'sim_swap_unavailable',
+  'network_not_confirmed', 'manual_review', 'review_missing_signals', 'sim_swap_unavailable',
   'sim_swap_insufficient_history', 'review_expires_quickly',
 ])
 const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')

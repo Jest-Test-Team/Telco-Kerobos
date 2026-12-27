@@ -42,7 +42,7 @@ for (const locale of LOCALES) {
       await expect(heading(page, t.verified)).toBeVisible()
     })
 
-    for (const scenario of ['manual_review', 'review_missing_signals', 'sim_swap_unavailable', 'sim_swap_insufficient_history']) {
+    for (const scenario of ['network_not_confirmed', 'manual_review', 'review_missing_signals', 'sim_swap_unavailable', 'sim_swap_insufficient_history']) {
       test(`waiting for review (${scenario}) shows no signal`, async ({ page }) => {
         await toReview(page, locale, scenario)
         await expect(heading(page, t.reviewTitle)).toBeFocused()
