@@ -1,0 +1,2064 @@
+openapi: 3.1.0
+info:
+  title: TelcoGuard Verification API
+  version: 1.0.0-draft.2
+  summary: Phone-number possession verification with signed, transaction-bound evidence.
+  license:
+    name: Not yet chosen
+    identifier: LicenseRef-undecided
+  description: |
+    **Status: design draft; no code exists.** The owner-confirmed v1 scope is a verification API, signed
+    evidence, simulated providers behind many adapters (SMS, voice, network, SIM swap, number lookup) and an
+    operator review queue. It is a demonstration and claims no NIST assurance level:
+    SP 800-63B-4 restricts SMS over the telephone network and requires an alternative authenticator, which v1
+    does not offer. Possession of a number is not identity. **It also departs from SP 800-63B-4 §3.2.2:** that
+    section requires disabling an authenticator after at most 100 consecutive failures; v1 instead uses timed
+    cooldowns and ceilings that end by themselves (see *Wrong codes*).
+
+    Server-to-server API. Browsers and mobile apps never call it directly and never hold a tenant API key.
+
+    Companion documents: `docs/evidence-token.md` (normative token format), `docs/architecture.md`,
+    `docs/postgres.md`, `docs/open-questions.md`.
+
+    ## Who sees what
+    | Representation | Returned by | Credential | Contains | May reach the person verifying |
+    |---|---|---|---|---|
+    | `VerificationView` | start, send code, submit code, get | tenant key | status, next actions, masked number, timers (possession is read from `status`) | yes |
+    | `VerificationResult` | get result | tenant key, `results:read` | decision, reasons, risk signals, evidence metadata | **no** |
+    | evidence token | issue evidence | tenant key, `evidence:issue` | the signed token, to the relying service only | **no** |
+    | `OperatorVerification` | `/v1/operator/*` | operator session | risk signals, review, history; never a token | **no** |
+
+    Flow: start (network check) → `code_available` → send code (SMS or voice) → `code_sent` → submit code →
+    a final status or `manual_review`; if allowed, the relying service requests evidence.
+
+    ## Enums
+    | Name | Values |
+    |---|---|
+    | `status` | `checking_network` (reserved for a future redirect flow), `code_available`, `code_sent`, `verified`, `approved`, `manual_review`, `denied`, `failed`, `expired`, `unavailable` |
+    | `next_actions` | `send_sms`, `send_voice`, `submit_code`, `resend_code`, `restart` |
+    | `method` | `number_verification`, `sms_otp`, `voice_otp` |
+    | risk signals | `sim_swap`, `network_number_mismatch` |
+    | signal `state` | `detected`, `not_detected`, `not_checked`, `unavailable` |
+    | `decision` | `allow`, `step_up` (reserved, never returned in v1), `manual_review`, `deny` |
+    | `purpose` | `signup`, `login`, `transaction`, `account_recovery`, `number_change` |
+    | `crypto_profile` | `tg-hybrid-1` |
+    | `decision_source` | `policy`, `manual_review`, `review_timeout` |
+    | review `state` | `not_required`, `pending`, `approved`, `rejected`, `expired`, `closed` |
+    | evidence `state` | `not_issued`, `valid`, `expired`, `blocked` |
+    | `limit_scope` | `tenant`, `global`, `number`, `source`, `ip`, `destination`, `code_checks` |
+    | possession | `pending`, `verified`, `not_verified` |
+    | decision reasons | `sim_swap_detected`, `sim_swap_unavailable`, `sim_swap_not_checked`, `network_number_mismatch_detected`, `network_number_mismatch_unavailable`, `network_number_mismatch_not_checked`, `tenant_policy`, `review_approved`, `review_rejected`, `review_expired`, `review_queue_full` |
+    | signal `reason` | `not_requested`, `no_network_authorization`, `unsupported_connection`, `not_applicable`, `timeout`, `provider_error`, `circuit_open`, `insufficient_history`, `window_not_supported`, `stale_response`, `mismatched_response` |
+    | network check `result` | `confirmed`, `not_confirmed`, `not_checked`, `unavailable` |
+    | code channel | `sms`, `voice` |
+    | `locale` | `en`, `zh-Hant-TW` |
+    | code `delivery` | `accepted`, `unknown` |
+    | `expired_reason` | `verification_timeout`, `review_timeout` |
+    | `not_issued_reason` | `in_progress`, `awaiting_review`, `rejected_by_review`, `decision_not_allow`, `not_requested` |
+    | gaps | `sim_swap`, `network_number_mismatch`, `no_risk_checks` |
+    | review decision (request) | `approve`, `reject` |
+    | queue `sort` | `newest`, `longest_waiting` |
+    | operator permissions | `view_verifications`, `review_verifications` |
+    | `allowed_actions` | `approve`, `reject`, `block_evidence` |
+    | `unavailable_reason` | `view_only`, `own_case`, `not_pending` |
+    | history actor `type` | `system`, `operator` |
+    | history `decision` | `sent_to_review`, `approved`, `rejected`, `expired`, `closed_sim_swap`, `evidence_blocked` |
+    | `code_checked_by` | `telcoguard`, `provider` |
+    | `signature_status` | `valid`, `invalid`, `not_checked` |
+    | `expiry_status` | `current`, `expired`, `not_checked` |
+    | verify `reasons` | `malformed`, `unknown_crypto_profile`, `signature_set_invalid`, `unknown_key`, `key_revoked`, `signature_invalid`, `issuer_mismatch`, `tenant_mismatch`, `audience_mismatch`, `purpose_mismatch`, `transaction_mismatch`, `nonce_mismatch`, `environment_not_accepted`, `issued_in_future`, `expired`, `superseded`, `evidence_blocked`, `replayed` |
+    | signing key `status` | `next`, `active`, `retired`, `revoked` |
+    | `demo_scenario` (mock only) | `network_confirms`, `network_not_confirmed`, `network_unavailable`, `unsupported_connection`, `code_expires_quickly`, `verification_expires_quickly`, `sms_unavailable`, `voice_unavailable`, `send_ambiguous`, `sim_swap_detected`, `sim_swap_insufficient_history`, `sim_swap_unavailable`, `manual_review`, `review_missing_signals`, `denied`, `rate_limited`, `review_expires_quickly`, `code_cooldown`, `check_outcome_unknown`, `review_queue_full` |
+
+    ## Policy rules that no tenant setting can override
+    - A **required** signal that is `unavailable` or `not_checked` never yields an automatic `allow`.
+      `sim_swap` is required by default; `network_number_mismatch` is not. A signal that is not required does
+      not block in either state, but its state and reason are always signed into the evidence and listed in
+      `decision_reasons`, so it is never silent. Insufficient SIM history is `unavailable` with reason
+      `insufficient_history`, never `not_detected`.
+    - `detected` never yields an automatic `allow`.
+    - **`sim_swap: detected` is always `deny`** (`status: denied`), with no review and no tenant setting: at
+      start, at the re-check before a code is sent, after the network confirmed the number, and when a later
+      check finds it. No code is sent by SMS or voice. The person sees only `denied`; the reason is in the
+      server-side result.
+    - A required `sim_swap` check that is `unavailable` does not stop the person proving possession. Only after
+      possession is proven does the case go to `manual_review` (or `deny`, by tenant choice).
+    - After `network_number_mismatch: detected` a code may still be sent (default); a correct code then leads at
+      best to `manual_review`. A tenant may choose `deny`, which sends nothing.
+    - **`manual_review` is reached only with possession already proven.** Wherever policy stops the flow before
+      that, the outcome is `denied`, `failed`, `expired` or `unavailable`.
+    - The strictest rule wins: `deny` > `manual_review` > `allow`.
+    - Evidence is issued only for decision `allow`.
+
+    ## Remembered SIM swap detection
+    A detection found by any check (a verification or `POST /v1/sim-swap/check`) is remembered for that number in
+    that tenant. It decides a verification when that verification's own SIM swap check **gave no answer**, and
+    then everywhere: before a code is sent, before a case is queued, and before an automatic `allow`, whether or
+    not `sim_swap` is required. The outcome is `denied` with reason `sim_swap_detected`; the stored signal keeps
+    what this verification observed.
+
+    **Own answer.** A `not_detected` of the verification's own check outranks the memory only if it is fresh,
+    covers the tenant's full window (240 hours by default) and was observed after the detection. A narrower
+    `not_detected` counts as no answer here and does not clear the memory.
+
+    **How long it lasts.** While database time is not later than the window added to:
+    - the **newest swap date** any detection obtained from `retrieve-date`; or, while none is known,
+    - the **first detection**, by observation time.
+
+    | Arrives | Effect |
+    |---|---|
+    | an older swap date than the one held | nothing: the end never moves earlier because of it |
+    | a repeat without a date | does not extend the window, dated or not |
+    | a newer swap date | replaces the older one and extends |
+    | the first swap date, after undated detections | replaces the undated start, whether that moves the end later or earlier |
+    | a swap date already outside the window | not remembered, closes no case, clears nothing |
+    | a detection after the window has ended | starts a new window |
+    | a `not_detected` covering the window, observed later | clears the memory |
+
+    **Order.** Results are ordered by the time the provider observed them (`observed_at`), not by arrival. A
+    detection observed before a covering clean result is ignored and closes no case; a clean result observed before the latest
+    detection does not remove it; at equal times the detection wins.
+
+    **Stored and purged.** Against the keyed hash of the number: the newest swap date, the first and latest
+    detection times, the latest clean result time and the end of the window; never the number. The detection data
+    is erased when the window ends, the clean result time after one hour.
+
+    **What remains.** A second swap inside the window that comes without a date does not extend it, and a later
+    swap date older than an undated detection shortens it. Both matter only while a verification's own check gives
+    no answer. With several results arriving out of order within the 30 s freshness limit, an undated window can
+    start up to that much later than the first detection.
+
+    ## Evidence is requested, not pushed
+    Reaching `allow`, by policy or by an operator, only records the decision. The relying service then calls
+    `POST /v1/verifications/{verification_id}/evidence` with a **fresh nonce** and the transaction. **The
+    lifetime of at most 120 seconds starts when that call signs the token (`iat`)**, not at verification or
+    approval. `collect_by` is the deadline for asking: for a policy decision, 5 minutes after completion; for an
+    approval, 30 minutes after the oldest observation used. It is never later than `transaction.expires_at`.
+    Observation times are signed unchanged; an observation more than 30 minutes old is not signed
+    (`409 observations_stale`: start again).
+
+    ## Manual review
+    The queue holds only cases with proven possession that still need a decision. This is fixed: a case cannot be
+    created without proven possession or with `sim_swap: detected`, approval re-checks both in the same
+    transaction, and database constraints back it. `409 possession_not_proven` is the server's last guard.
+
+    Exactly one decision wins. An approval changes only the effective `decision`: `system_decision`, risk
+    signals and possession are never rewritten. A decision is accepted only while database time is **before**
+    `review.expires_at`; at that exact instant and later it is refused with `review_not_pending`.
+
+    **Queue cap and shares.** A new case is admitted only if all of these hold, checked together with the insert
+    under one lock per tenant, so replicas cannot over-admit. All values are starting values, **untested**.
+
+    | Waiting cases | At most |
+    |---|---|
+    | in the tenant | 20 |
+    | with the same `initiator_ref` (not applied to `svc:` initiators) | 4 |
+    | with the same `session_binding` | 4 |
+    | with the same `end_user_ip`, as given at start | 10 (mobile users share addresses) |
+
+    A case is **waiting** while its review is `pending` and database time is before `review.expires_at`. It frees
+    its place when it is decided or closed, or at `expires_at` itself, whether or not anything has yet marked it
+    `expired`. A repeated or replayed decision frees nothing.
+
+    Reaching any of these limits has one outcome, so nobody learns which applied: the verification ends
+    `unavailable` with `next_actions: [restart]`, `decision: null` and reason `review_queue_full`. It is never
+    approved automatically. No retry time is given: the person may start again at once, subject to the ordinary
+    limits (a new verification may send another code), and is queued only if every limit then has room. A case
+    keeps its place for at most 20 minutes.
+
+    One alarm per tenant opens at the first such refusal; further refusals and idempotent replays add none. It
+    clears when fewer than half the tenant cap are waiting and nothing has been refused for 5 minutes. The
+    operator list returns the tenant cap as `pending_review_limit`. **What remains:** many sources together can
+    still fill the queue, and an attacker with many IPv6 addresses passes the address share.
+
+    If any later check for the same number in the same tenant (another verification or `POST /v1/sim-swap/check`)
+    finds `sim_swap: detected`, every waiting case for it is closed (`review.state: closed`, `status: denied`,
+    `decision_source: policy`) and unconsumed evidence is blocked. TelcoGuard does not keep the number to re-check
+    waiting cases on its own. **Known limit:** a swap that happens while a case waits is noticed only if another
+    check finds it; the 30-minute age limit on observations bounds the exposure.
+
+    | Outcome | View `status` | `decision`, `decision_source` |
+    |---|---|---|
+    | waiting | `manual_review` | `manual_review`, `policy` |
+    | approved | `approved` | `allow`, `manual_review` |
+    | rejected | `denied` | `deny`, `manual_review` |
+    | not decided in time | `expired` | `deny`, `review_timeout` |
+    | closed by a later SIM swap detection | `denied` | `deny`, `policy` |
+    | not queued: cap reached | `unavailable` | `null`, `null` |
+
+    After `expired`, `next_actions` is `[restart]` and the view's `expired_reason` says `review_timeout`
+    (otherwise `verification_timeout`).
+
+    **How long a case waits.** The 15-minute verification lifetime stops applying once a case is queued.
+    `review.expires_at` is the earliest of: 20 minutes after queueing; 25 minutes after the oldest observation;
+    5 minutes before `transaction.expires_at`. The earliest clock wins, and it always leaves at least 5 minutes to
+    collect evidence before signals go stale. If that time is already past, the case is not queued: it ends
+    `expired` (`decision: deny`, `decision_source: review_timeout`), because nobody and no policy refused the
+    person. **So 20 minutes is the longest any case waits.** The reason: the observations behind it may be signed
+    only for 30 minutes, and time is needed to collect evidence after approval. Someone has to be on duty, or
+    reviews are not decided at all.
+
+    **Wrong decisions.** There is no undo. The person starts a new verification and the audit trail keeps both.
+    `block-evidence` is a separate, later action: it stops further issuance and makes online verification reject
+    a token already issued. It cannot recall a token checked offline (it expires within 120 seconds) or reverse a
+    business action already done.
+
+    **Who may decide.** Roles `viewer` and `reviewer`, one reviewer per case in v1 (`required_approvals` leaves room
+    for two). A reviewer cannot decide a case whose `initiator_ref` or `end_user_ref` equals the operator's
+    configured `tenant_user_ref`. This proves only that the identifiers differ; it relies on the tenant sending
+    true references and the administrator mapping operators correctly.
+
+    ## Operator sign-in
+    OpenID Connect authorization code flow with PKCE; TelcoGuard is the relying party and stores no passwords.
+    `/v1/operator/*` accepts only operator sessions and every other path only tenant keys. The dashboard server
+    keeps the session token in a `__Host-` cookie (`Secure`, `HttpOnly`, `SameSite=Strict`), checks `Origin`, binds
+    the OIDC `state` to the browser, and forwards the `TG-CSRF-Token` that page script sends; it must not fill that
+    header from its own storage. The API itself accepts only the bearer form; the cookie exists between browser and
+    dashboard server, so page script never reads the token. Decisions need authentication no older than 5 minutes (`401 reauth_required`)
+    at a configured assurance level (`acr`), which production sets to a phishing-resistant one. Accounts, roles
+    and `tenant_user_ref` are set by the deployment administrator's CLI, never through this API. A local test
+    provider exists only in non-production builds and configurations; it offers a view-only and two reviewer test
+    operators so competing decisions can be demonstrated.
+
+    **Fresh sign-in.** A dashboard that needs decision rights starts sign-in with `fresh_login: true`, which sends
+    `prompt=login` and `max_age=0`. TelcoGuard does not trust the provider to honour it: the ID token's
+    `auth_time` must not be earlier than that sign-in request (60 s clock skew), else `401 reauth_required`.
+    Every session response gives `decision_auth_expires_at` (`auth_time` plus 5 minutes).
+
+    | Sign-in outcome | Answer |
+    |---|---|
+    | unknown, used or expired `state`; code or ID token fails any check | `401 unauthorized` |
+    | fresh login asked for, `auth_time` too old | `401 reauth_required` |
+    | genuine sign-in, but not a provisioned and active operator, or assurance level too low | `403 forbidden` (one body for all) |
+
+    **Activity.** A session ends after 15 minutes without activity or 8 hours in all. Operator reads count as
+    activity except those sent with `TG-Background-Refresh: true`, so an unattended page that polls signs out.
+    Signing out twice answers `401` the second time and records nothing.
+
+    ## Caching, reads and tenancy
+    Every authenticated response carries `Cache-Control: no-store`. `GET` requests change nothing, apart from the
+    operator idle timer above. The tenant is taken only from the credential; another tenant's identifier is always
+    `404`. A key with `results:read`, `evidence:issue` or `evidence:verify` is also bound to audiences. Using one
+    for another audience of its own tenant is always `403 forbidden`, with nothing returned, signed or consumed.
+    A provider observation older than 30 s when received is `unavailable` with reason `stale_response`.
+
+    ## Exposure
+    Only this API is public. Internal services accept calls only from authenticated workloads carrying tenant and
+    action context, and identity headers sent by callers are ignored.
+
+    ## Who checks the code
+    Default: TelcoGuard generates and checks every code and a provider only delivers it, including managed
+    products that accept a caller's code (Twilio Verify with custom codes enabled; Vonage Verify v2 `code`, which
+    also wants its own check called, done best-effort). A provider outage then cannot block code submission.
+    An adapter may instead declare `provider_checked_code`, where only the provider that created a code can
+    check it. Then: our 6-digit length, 5-minute expiry, attempt limits and send limits still apply and are
+    enforced by us; an attempt is reserved before the provider is called; there is no failover for checking; a
+    new send supersedes the old one even if the provider repeats a code. `possession_check.code_checked_by` in
+    the evidence says which happened.
+
+    | Provider-checked submit outcome | Answer | Attempt counted | Retry |
+    |---|---|---|---|
+    | approved | `200` | - | - |
+    | wrong code | `422 code_incorrect` | yes | yes |
+    | provider says the check no longer exists | `409 code_expired` | yes | resend |
+    | definitely not checked (not connected, or refused before processing) | `503 provider_unavailable`, not stored | no | same key and code |
+    | ambiguous (request sent, no usable answer) | `409 check_outcome_unknown`, stored | yes | new key; may then answer `code_expired`, so resend |
+
+    An ambiguous answer is never treated as success.
+
+    ## Upstream contracts
+    The mock provider follows CAMARA Number Verification 2.1.1 (release r4.2) and SIM Swap 2.2.0 (r4.3).
+
+    ## Evidence format (summary)
+    A JWS in **General JSON Serialization** (RFC 7515 §7.2.1) with exactly two signatures over the same
+    payload: `ES256` and `ML-DSA-65` (RFC 9964). **Both must verify.** Each protected header is
+    `{"alg","kid","typ":"tg-evidence+jws","tg_profile":"tg-hybrid-1","tg_ks","crit":["tg_profile","tg_ks"]}`.
+    The bytes signed by each are `ASCII(BASE64URL(protected) || "." || BASE64URL(payload))`.
+    Claims are the `EvidenceClaims` schema, including the relying party's `nonce`, the environment (`env`), each
+    check's source and observation time, and `decision_source` (never the operator's identity). Lifetime is at most 120 seconds. Expect about 6 kB: carry it
+    in request bodies, never in cookies, URLs or headers. The relying party must consume its own nonce in the
+    same database transaction as the business action.
+
+    ## Phone numbers
+    Input is normalised to E.164 on arrival. Responses carry only a server-masked form. The full number never
+    appears in evidence, URLs or logs; it goes only to the SMS, voice, number-verification, SIM-swap and
+    number-lookup adapters, which cannot work without it.
+
+    ## Idempotency
+    `Idempotency-Key` is required on start, send code, submit code, issue evidence, review decision, block evidence
+    and SIM swap check. Keys are scoped to tenant
+    and operation and kept for 24 hours. Same key and body replays the stored status and body
+    (`Idempotent-Replayed: true`) without sending anything, counting an attempt or calling a provider again.
+    Same key, different body: `422 idempotency_mismatch`. First request still running: `409
+    idempotency_in_progress`. 5xx and 429 responses are not stored. Follows
+    draft-ietf-httpapi-idempotency-key-header-09, not yet an RFC. `POST /v1/evidence/verify` has no replay,
+    because replaying a stored `valid: true` would defeat single use.
+
+    ## Rate limits (starting values)
+    "number" always means per tenant. A **source** is who the tenant says is acting, and there are three source
+    keys: `initiator_ref`, `session_binding` and `end_user_ip`. An `initiator_ref` starting `svc:` is shared by
+    everyone using that service and is **not** counted as a source.
+
+    | `limit_scope` | Applies to | Default |
+    |---|---|---|
+    | `tenant` | all authenticated calls | 50/s, burst 100 |
+    | `tenant` | SMS and voice spend | money, reserved before dispatch: rolling 24 h cap, and a rolling 1 h cap of 10% of it |
+    | `global` | SMS and voice spend, all tenants | 24 h cap, at least the sum of all tenant caps, and a kill switch |
+    | `number` | code sends, SMS and voice combined | 1 per 60 s; 5 per hour, falling to 2 per hour once 10 were sent in 24 h; 3 per verification |
+    | `source` | share of a number's sends, per `initiator_ref` and per `session_binding` | 2 per hour (1 while the number is at 2 per hour) and 4 per 24 h |
+    | `source` | share of a number's sends, per `end_user_ip` | 3 per hour (no daily share) |
+    | `code_checks` | wrong codes per number, across reissues and audiences | 5 per 15 min starts a cooldown |
+    | `source` | sends from one source, all numbers | 10 per 24 h (`initiator_ref`, `session_binding`); 20 per hour (`end_user_ip`) |
+    | `code_checks` | wrong codes from one source, all numbers | 5 per 15 min (`initiator_ref`, `session_binding`); 20 per 15 min (`end_user_ip`) |
+    | `number` | SIM swap check | 10 per hour |
+    | `ip` | `end_user_ip` (asserted by the tenant) | 10 starts per 10 min, 30 code submissions per 10 min |
+    | `ip` | caller address as seen by TelcoGuard ingress, incl. key publication | 100/s |
+    | `destination` | sends per country or prefix | tenant allow-list plus automatic velocity block |
+
+    Over limit: `429 rate_limited` with `Retry-After`, `retry_after_seconds` and `limit_scope`. When several
+    limits apply, the answer carries the one with the longest wait, and nothing is counted or reserved. A refused
+    request never extends a block. Equal waits report the first matching scope in the order of the `limit_scope`
+    list. Every wrong-code cooldown, whatever key or mode caused it, is reported as `code_checks`, so the answer
+    does not reveal other people's activity or elevated mode. If counters are unavailable the request is refused with `503`; limits never
+    fail open. The caller address is the TCP peer, or the address given by a configured trusted proxy;
+    forwarding headers from anyone else are ignored.
+
+    ## Wrong codes
+    A cooldown stops both sending and checking codes, ends by itself, and needs no operator or recovery step.
+    It covers codes only: start and network verification keep working. A blocked call answers `429` with
+    `limit_scope: code_checks` and the retry time; it consumes no guess and changes nothing. **Only the
+    verification whose own wrong guess used up a limit becomes `failed`**, and its `restart_available_at` says when
+    codes can be used again. Other running verifications keep their status and views.
+
+    `attempts_remaining` counts only the current code and means **at most** this many. It never reflects limits
+    shared with other verifications, nor elevated mode, so a submission may be refused while it is above zero.
+
+    | Key | First cooldown | Repeat within 24 h | Longest |
+    |---|---|---|---|
+    | tenant + number | 15 min | 1 h | **1 h** |
+    | `initiator_ref` (not `svc:`), `session_binding` | 1 h | 6 h, then 24 h | **24 h** |
+    | `end_user_ip` (often shared by many people) | 15 min | 1 h | **1 h** |
+
+    **Tenant under attack (elevated mode).** A tenant-wide threshold never refuses anyone by itself. It is
+    crossed when, in the last hour, wrong codes are at least 100 **and** at least 15% of submitted codes, or are
+    at least 1 000 whatever the share. Then an alarm is raised and the per-number rule tightens to **2 wrong codes,
+    then a 1 h cooldown**. It returns to normal by itself after an hour below the threshold. A number with no
+    recent wrong codes can always submit a code. These starting values are **untested**.
+
+    **What remains.** Someone who knows a number, using many sources, can keep it cooling down or keep its hourly
+    sends used, and so delay that person's code checks again and again, never permanently. While a tenant is in
+    elevated mode, its users get fewer typing mistakes before a cooldown.
+
+    **Odds of a lucky guess** (6 digits, one chance in a million per guess).
+
+    | Case | Guesses a day | Chance of at least one success: per day | per year |
+    |---|---|---|---|
+    | One number, normal rule | 120 | 0.012% | 4.3% |
+    | One number, elevated | 48 | 0.0048% | 1.7% |
+    | 1 000 numbers, normal rule (before the threshold trips) | 120 000 | 11% | near certain |
+    | 1 000 numbers, elevated | 48 000 | **4.7%** (about 17 successes a year) | near certain |
+
+    A wide attack is therefore slowed, not stopped. The send limits do not lower these figures for one number,
+    because one code an hour is enough for the guesses allowed. What does lower them is money: every guess needs a
+    live code and elevated mode allows 2 wrong guesses a number an hour, so a daily cap of `C` messages bounds
+    guesses at about `5 × C`, and at `2 × C` when the attacker uses fresh numbers in elevated mode. With `C` =
+    1 000 that is at most 0.5% a day. A tenant that needs better odds for a purpose (`transaction`,
+    `account_recovery`) should require `network_number_mismatch`, so that a code alone never gives `allow`, or
+    accept only `number_verification` for it, and should treat SMS possession as one signal, not proof of identity.
+
+    **Spend caps and the same weakness.** A hard money cap stays, so someone who can trigger enough sends can use
+    it up and stop code sending for the tenant. To make that expensive: a source has its own send limits; only
+    allow-listed destinations are sent to; a prefix with poor completion or a sudden rise is blocked; each country
+    gets its own share of the cap; alarms fire at 50% and 80% of both caps; and the 1 h cap means draining a day
+    takes at least 10 hours, in full view. Tenant caps are no larger in total than the global cap, so one tenant's
+    attack does not stop another. **What remains:** an attacker with many sources and many numbers in allowed
+    destinations can still exhaust a tenant's cap and stop its code sends until the window frees; network
+    verification keeps working.
+
+    ## Anti-enumeration and SMS pumping
+    - Responses are the same for numbers TelcoGuard has and has not seen. A number-specific rejection by the SMS
+      provider looks like a normal send. Only provider-wide failures are reported.
+    - Destinations are deny-by-default per tenant; premium and non-mobile ranges are rejected where numbering
+      metadata identifies them; destinations without a known price are rejected.
+    - A send whose outcome is unknown is never retried automatically and keeps its spend reservation.
+    - Low code completion on a prefix blocks that prefix (`429`, `limit_scope: destination`).
+servers:
+  - url: https://telcoguard.example
+    description: Placeholder. The host is also the evidence `iss`.
+security:
+  - tenantApiKey: []
+tags:
+  - name: verification
+  - name: risk
+  - name: evidence
+  - name: keys
+  - name: operator
+  - name: provider
+  - name: demo
+paths:
+  /v1/verifications:
+    post:
+      tags: [verification]
+      operationId: startVerification
+      summary: Start a verification
+      description: |
+        Scope `verifications:write`. Normalises the number, applies limits, then, if `number_verification` is
+        requested with `network_authorization`, asks the provider (timeout 3 s). The SIM swap check has a 2 s
+        timeout and the whole request answers within 8 s; clients should wait 10 s. A confirmed number then has its
+        SIM swap signal checked and is decided at once (or queued for review). Otherwise the result is `code_available` (when `sms_otp`
+        or `voice_otp`) is allowed and policy does not already block it) or a final status. Nothing is sent here.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StartVerificationRequest' }
+            examples:
+              transaction:
+                value:
+                  phone_number: "+447700900123"
+                  methods: [number_verification, sms_otp]
+                  purpose: transaction
+                  audience: routekit
+                  transaction: { id: txn_8c1f, digest: "gmUF0NjzyD5CUk9gbgSg99drTtxuo9l54TpSBUVyBm0" }
+                  session_binding: "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWG3hSuFU0"
+                  initiator_ref: usr_4821
+                  end_user_ip: "203.0.113.7"
+                  locale: en
+      responses:
+        '201':
+          description: Verification created. Inspect `status`.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VerificationView' }
+              examples:
+                confirmed:
+                  summary: Success, network confirms
+                  value: { verification_id: vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f, phone_masked: "+44 ••••••• 123", expires_at: "2026-12-27T10:15:00Z", server_time: "2026-12-27T10:00:01Z", support_reference: TG-7F3K2Q, provider_mode: mock, status: verified, next_actions: [], method: number_verification, network_check: { result: confirmed }, completed_at: "2026-12-27T10:00:01Z" }
+                mismatch:
+                  summary: Failure, network does not confirm; SMS still offered
+                  value: { verification_id: vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f, phone_masked: "+44 ••••••• 123", expires_at: "2026-12-27T10:15:00Z", server_time: "2026-12-27T10:00:01Z", support_reference: TG-7F3K2Q, provider_mode: mock, status: code_available, next_actions: [send_sms, restart], method: null, network_check: { result: not_confirmed } }
+                unavailable:
+                  summary: Provider unavailable, SMS fallback
+                  value: { verification_id: vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f, phone_masked: "+44 ••••••• 123", expires_at: "2026-12-27T10:15:00Z", server_time: "2026-12-27T10:00:01Z", support_reference: TG-7F3K2Q, provider_mode: mock, status: code_available, next_actions: [send_sms, restart], method: null, network_check: { result: unavailable, reason: timeout } }
+                noFallback:
+                  summary: Provider unavailable, no fallback
+                  value: { verification_id: vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f, phone_masked: "+44 ••••••• 123", expires_at: "2026-12-27T10:15:00Z", server_time: "2026-12-27T10:00:01Z", support_reference: TG-7F3K2Q, provider_mode: mock, status: unavailable, next_actions: [restart], method: number_verification, network_check: { result: unavailable, reason: timeout } }
+        '400':
+          description: "`invalid_request`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                invalid_request:
+                  value: {"type": "https://telcoguard.example/problems/invalid_request", "title": "Invalid request", "status": 400, "code": "invalid_request", "request_id": "req_0197f3a2"}
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: "`idempotency_in_progress`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                idempotency_in_progress:
+                  value: {"type": "https://telcoguard.example/problems/idempotency_in_progress", "title": "Idempotency in progress", "status": 409, "code": "idempotency_in_progress", "request_id": "req_0197f3a2"}
+        '422':
+          description: "`invalid_number`, `unsupported_number`, `unknown_audience` or `idempotency_mismatch`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                invalid_number:
+                  value: {"type": "https://telcoguard.example/problems/invalid_number", "title": "Invalid number", "status": 422, "code": "invalid_number", "request_id": "req_0197f3a2"}
+                unsupported_number:
+                  value: {"type": "https://telcoguard.example/problems/unsupported_number", "title": "Unsupported number", "status": 422, "code": "unsupported_number", "request_id": "req_0197f3a2"}
+                unknown_audience:
+                  value: {"type": "https://telcoguard.example/problems/unknown_audience", "title": "Unknown audience", "status": 422, "code": "unknown_audience", "request_id": "req_0197f3a2"}
+                idempotency_mismatch:
+                  value: {"type": "https://telcoguard.example/problems/idempotency_mismatch", "title": "Idempotency mismatch", "status": 422, "code": "idempotency_mismatch", "request_id": "req_0197f3a2"}
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500':
+          description: "`internal_error`. Treat as not verified."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                internal_error:
+                  value: {"type": "https://telcoguard.example/problems/internal_error", "title": "Internal error", "status": 500, "code": "internal_error", "request_id": "req_0197f3a2"}
+        '503':
+          description: "`service_unavailable` or `provider_unavailable`. Fail closed."
+          headers:
+            Retry-After: { $ref: '#/components/headers/RetryAfter' }
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                service_unavailable:
+                  value: {"type": "https://telcoguard.example/problems/service_unavailable", "title": "Service unavailable", "status": 503, "code": "service_unavailable", "request_id": "req_0197f3a2"}
+
+  /v1/verifications/{verification_id}/code:
+    post:
+      tags: [verification]
+      operationId: sendCode
+      summary: Send or resend a one-time code by SMS or voice
+      description: |
+        Scope `verifications:write`. During a cooldown the answer is `429` and nothing is sent or reserved. Re-checks
+        the SIM swap signal if the last observation is older than 60 s; if
+        policy then blocks sending, nothing is sent and the status becomes `denied`. A new code
+        replaces the previous one once the send is accepted or its outcome is unknown.
+
+        TelcoGuard chooses the provider. It fails over to another provider only when the first one definitely did
+        not accept the message. After an ambiguous result it never retries or fails over on its own: the response
+        is `200`, `code.delivery` is `unknown`, the spend stays reserved, and a later resend by the person is a new,
+        separately counted send with a new code. If no provider can definitely take the message the answer is
+        `503`, the status is unchanged and any earlier code stays usable.
+
+        In `next_actions`, `resend_code` means the same channel as `code.channel`; `send_sms` or `send_voice` also
+        appears when switching channel is allowed. After 3 sends all three disappear and a late request gets
+        `409 send_limit_reached` (no retry time, because waiting does not help). This holds for provider-checked
+        codes too.
+      parameters:
+        - $ref: '#/components/parameters/VerificationId'
+        - $ref: '#/components/parameters/SessionBinding'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [channel]
+              properties:
+                channel: { type: string, enum: [sms, voice] }
+                locale: { type: string, enum: [en, zh-Hant-TW], description: Overrides the locale given at start. }
+      responses:
+        '200':
+          description: Code sent, or sending blocked by policy (`denied`).
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VerificationView' }
+              examples:
+                sent:
+                  summary: Success
+                  value: { verification_id: vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f, phone_masked: "+44 ••••••• 123", expires_at: "2026-12-27T10:15:00Z", server_time: "2026-12-27T10:00:01Z", support_reference: TG-7F3K2Q, provider_mode: mock, status: code_sent, next_actions: [submit_code, resend_code, restart], method: sms_otp, network_check: { result: not_checked, reason: unsupported_connection }, code: { channel: sms, delivery: accepted, length: 6, expires_at: "2026-12-27T10:05:01Z", resend_available_at: "2026-12-27T10:01:01Z", attempts_remaining: 5 } }
+                blocked:
+                  summary: Policy blocks sending (nothing sent)
+                  value: { verification_id: vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f, phone_masked: "+44 ••••••• 123", expires_at: "2026-12-27T10:15:00Z", server_time: "2026-12-27T10:00:01Z", support_reference: TG-7F3K2Q, provider_mode: mock, status: denied, next_actions: [restart], method: null, network_check: { result: not_checked, reason: not_requested } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: "`invalid_state`, `attempts_exhausted`, `send_limit_reached` or `idempotency_in_progress`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                send_limit_reached:
+                  value: {"type": "https://telcoguard.example/problems/send_limit_reached", "title": "Send limit reached", "status": 409, "code": "send_limit_reached", "request_id": "req_0197f3a2"}
+                invalid_state:
+                  value: {"type": "https://telcoguard.example/problems/invalid_state", "title": "Invalid state", "status": 409, "code": "invalid_state", "request_id": "req_0197f3a2"}
+        '410':
+          description: "`verification_expired`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                verification_expired:
+                  value: {"type": "https://telcoguard.example/problems/verification_expired", "title": "Verification expired", "status": 410, "code": "verification_expired", "request_id": "req_0197f3a2"}
+        '422':
+          description: "`idempotency_mismatch` or `unsupported_number`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '429':
+          description: "`rate_limited` (RFC 6585 §4)."
+          headers:
+            Retry-After: { $ref: '#/components/headers/RetryAfter' }
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                rate_limited:
+                  value: {"type": "https://telcoguard.example/problems/rate_limited", "title": "Rate limited", "status": 429, "code": "rate_limited", "request_id": "req_0197f3a2", "limit_scope": "code_checks", "retry_after_seconds": 840}
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503':
+          description: "`service_unavailable` or `provider_unavailable`. Fail closed."
+          headers:
+            Retry-After: { $ref: '#/components/headers/RetryAfter' }
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                provider_unavailable:
+                  value: {"type": "https://telcoguard.example/problems/provider_unavailable", "title": "Provider unavailable", "status": 503, "code": "provider_unavailable", "request_id": "req_0197f3a2"}
+
+  /v1/verifications/{verification_id}/otp:
+    post:
+      tags: [verification]
+      operationId: submitOtp
+      summary: Submit the one-time code
+      description: |
+        Scope `verifications:write`. Normally checked inside TelcoGuard, so a provider outage cannot block it;
+        provider-checked codes are the exception described in the introduction. The code may have arrived by SMS or
+        voice. A wrong code, an expired code (5 minutes) and an expired verification are three different errors. A wrong
+        code that leaves attempts answers `code_incorrect`; the one that uses the last attempt answers
+        `attempts_exhausted` and sets `status: failed` with `next_actions: [restart]` and, when a cooldown started,
+        `restart_available_at`. An expired code leaves
+        `status: code_sent` with `resend_code`. All of this also holds for provider-checked codes, whose extra
+        outcomes are in the introduction.
+      parameters:
+        - $ref: '#/components/parameters/VerificationId'
+        - $ref: '#/components/parameters/SessionBinding'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubmitOtpRequest' }
+      responses:
+        '200':
+          description: Code accepted. The decision is in `status`.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VerificationView' }
+              examples:
+                verified:
+                  summary: Success
+                  value: { verification_id: vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f, phone_masked: "+44 ••••••• 123", expires_at: "2026-12-27T10:15:00Z", server_time: "2026-12-27T10:00:41Z", support_reference: TG-7F3K2Q, provider_mode: mock, status: verified, next_actions: [], method: sms_otp, network_check: { result: not_checked, reason: unsupported_connection }, completed_at: "2026-12-27T10:00:40Z" }
+                review:
+                  summary: Code right, a risk signal was unavailable
+                  value: { verification_id: vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f, phone_masked: "+44 ••••••• 123", expires_at: "2026-12-27T10:20:40Z", server_time: "2026-12-27T10:00:41Z", support_reference: TG-7F3K2Q, provider_mode: mock, status: manual_review, next_actions: [], method: sms_otp, network_check: { result: unavailable, reason: timeout } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: "`code_expired`, `attempts_exhausted`, `check_outcome_unknown`, `invalid_state` or `idempotency_in_progress`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                code_expired:
+                  value: {"type": "https://telcoguard.example/problems/code_expired", "title": "Code expired", "status": 409, "code": "code_expired", "request_id": "req_0197f3a2"}
+                attempts_exhausted:
+                  value: {"type": "https://telcoguard.example/problems/attempts_exhausted", "title": "Attempts exhausted", "status": 409, "code": "attempts_exhausted", "request_id": "req_0197f3a2"}
+                check_outcome_unknown:
+                  value: {"type": "https://telcoguard.example/problems/check_outcome_unknown", "title": "Check outcome unknown", "status": 409, "code": "check_outcome_unknown", "request_id": "req_0197f3a2"}
+        '410':
+          description: "`verification_expired`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                verification_expired:
+                  value: {"type": "https://telcoguard.example/problems/verification_expired", "title": "Verification expired", "status": 410, "code": "verification_expired", "request_id": "req_0197f3a2"}
+        '422':
+          description: "`code_incorrect` (with `attempts_remaining`) or `idempotency_mismatch`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              example:
+                type: "https://telcoguard.example/problems/code_incorrect"
+                title: Incorrect code
+                status: 422
+                code: code_incorrect
+                request_id: req_0197f3a2
+                attempts_remaining: 3
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503':
+          description: "`provider_unavailable` (provider-checked codes only; nothing counted) or `service_unavailable`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '429':
+          description: "`rate_limited` (RFC 6585 §4)."
+          headers:
+            Retry-After: { $ref: '#/components/headers/RetryAfter' }
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                rate_limited:
+                  value: {"type": "https://telcoguard.example/problems/rate_limited", "title": "Rate limited", "status": 429, "code": "rate_limited", "request_id": "req_0197f3a2", "limit_scope": "code_checks", "retry_after_seconds": 840}
+
+  /v1/verifications/{verification_id}:
+    get:
+      tags: [verification]
+      operationId: getVerification
+      summary: Get the browser-safe view (for page reloads)
+      description: "Scope `verifications:read`. Contains no risk information and no evidence."
+      parameters:
+        - $ref: '#/components/parameters/VerificationId'
+        - $ref: '#/components/parameters/SessionBinding'
+      responses:
+        '200':
+          description: "Current state. Provider unavailability appears as `status: unavailable` or `network_check.result: unavailable`."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VerificationView' }
+              examples:
+                approved:
+                  value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "phone_masked": "+44 ••••••• 123", "expires_at": "2026-12-27T10:15:00Z", "server_time": "2026-12-27T10:05:00Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "method": "sms_otp", "network_check": {"result": "unavailable", "reason": "timeout"}, "next_actions": [], "status": "approved", "completed_at": "2026-12-27T10:04:00Z"}
+                rejectedOrClosed:
+                  value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "phone_masked": "+44 ••••••• 123", "expires_at": "2026-12-27T10:15:00Z", "server_time": "2026-12-27T10:05:00Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "method": "sms_otp", "network_check": {"result": "unavailable", "reason": "timeout"}, "next_actions": ["restart"], "status": "denied", "completed_at": "2026-12-27T10:04:00Z"}
+                reviewRanOut:
+                  value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "phone_masked": "+44 ••••••• 123", "expires_at": "2026-12-27T10:20:40Z", "server_time": "2026-12-27T10:21:00Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "method": "sms_otp", "network_check": {"result": "unavailable", "reason": "timeout"}, "next_actions": ["restart"], "status": "expired", "expired_reason": "review_timeout", "completed_at": "2026-12-27T10:20:40Z"}
+                queueFull:
+                  value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "phone_masked": "+44 ••••••• 123", "expires_at": "2026-12-27T10:15:00Z", "server_time": "2026-12-27T10:05:00Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "method": "sms_otp", "network_check": {"result": "unavailable", "reason": "timeout"}, "next_actions": ["restart"], "status": "unavailable", "completed_at": "2026-12-27T10:00:40Z"}
+                failedWithPause:
+                  value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "phone_masked": "+44 ••••••• 123", "expires_at": "2026-12-27T10:15:00Z", "server_time": "2026-12-27T10:05:00Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "method": "sms_otp", "network_check": {"result": "unavailable", "reason": "timeout"}, "next_actions": ["restart"], "status": "failed", "restart_available_at": "2026-12-27T10:20:00Z", "completed_at": "2026-12-27T10:05:00Z"}
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: "`not_found`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                not_found:
+                  value: {"type": "https://telcoguard.example/problems/not_found", "title": "Not found", "status": 404, "code": "not_found", "request_id": "req_0197f3a2"}
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /v1/verifications/{verification_id}/result:
+    get:
+      tags: [verification]
+      operationId: getResult
+      summary: Get decision, risk signals and evidence status (server side only)
+      description: |
+        Scope `results:read`. For the relying service. Returns evidence metadata, never the token. Never forward
+        to the person verifying. Provider outages appear as signals in state `unavailable`.
+      parameters:
+        - $ref: '#/components/parameters/VerificationId'
+      responses:
+        '200':
+          description: Current result.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VerificationResult' }
+              examples:
+                review:
+                  summary: SIM swap check unavailable
+                  value:
+                    verification_id: vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f
+                    status: manual_review
+                    purpose: transaction
+                    audience: routekit
+                    phone_masked: "+44 ••••••• 123"
+                    method: sms_otp
+                    possession: verified
+                    system_decision: manual_review
+                    decision: manual_review
+                    decision_source: policy
+                    decision_reasons: [sim_swap_unavailable, network_number_mismatch_not_checked]
+                    signals:
+                      sim_swap: { state: unavailable, reason: insufficient_history, source: mock-camara, environment: mock, observed_at: "2026-12-27T10:00:05Z", window_hours: 240 }
+                      network_number_mismatch: { state: not_checked, reason: not_requested }
+                    policy_version: 1
+                    created_at: "2026-12-27T10:00:00Z"
+                    support_reference: TG-7F3K2Q
+                    provider_mode: mock
+                    review: { state: pending, expires_at: "2026-12-27T10:20:40Z" }
+                    evidence: { state: not_issued, not_issued_reason: awaiting_review }
+                approved:
+                  value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "status": "approved", "purpose": "transaction", "audience": "routekit", "phone_masked": "+44 ••••••• 123", "method": "sms_otp", "possession": "verified", "system_decision": "manual_review", "decision": "allow", "decision_source": "manual_review", "decision_reasons": ["sim_swap_unavailable", "network_number_mismatch_not_checked", "review_approved"], "signals": {"sim_swap": {"state": "unavailable", "reason": "timeout", "source": "mock-camara", "environment": "mock", "observed_at": "2026-12-27T10:00:05Z", "window_hours": 240}, "network_number_mismatch": {"state": "not_checked", "reason": "not_requested"}}, "policy_version": 1, "created_at": "2026-12-27T10:00:00Z", "completed_at": "2026-12-27T10:04:00Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "review": {"state": "approved", "expires_at": "2026-12-27T10:20:40Z", "decided_at": "2026-12-27T10:04:00Z"}, "evidence": {"state": "not_issued", "not_issued_reason": "not_requested", "collect_by": "2026-12-27T10:30:00Z"}}
+                issuedAfterApproval:
+                  value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "status": "approved", "purpose": "transaction", "audience": "routekit", "phone_masked": "+44 ••••••• 123", "method": "sms_otp", "possession": "verified", "system_decision": "manual_review", "decision": "allow", "decision_source": "manual_review", "decision_reasons": ["sim_swap_unavailable", "network_number_mismatch_not_checked", "review_approved"], "signals": {"sim_swap": {"state": "unavailable", "reason": "timeout", "source": "mock-camara", "environment": "mock", "observed_at": "2026-12-27T10:00:05Z", "window_hours": 240}, "network_number_mismatch": {"state": "not_checked", "reason": "not_requested"}}, "policy_version": 1, "created_at": "2026-12-27T10:00:00Z", "completed_at": "2026-12-27T10:04:00Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "review": {"state": "approved", "expires_at": "2026-12-27T10:20:40Z", "decided_at": "2026-12-27T10:04:00Z"}, "evidence": {"state": "valid", "issued_at": "2026-12-27T10:04:10Z", "expires_at": "2026-12-27T10:06:10Z", "audience": "routekit", "purpose": "transaction", "crypto_profile": "tg-hybrid-1", "possession": "verified", "decision_source": "manual_review", "collect_by": "2026-12-27T10:30:00Z"}}
+                blocked:
+                  value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "status": "approved", "purpose": "transaction", "audience": "routekit", "phone_masked": "+44 ••••••• 123", "method": "sms_otp", "possession": "verified", "system_decision": "manual_review", "decision": "allow", "decision_source": "manual_review", "decision_reasons": ["sim_swap_unavailable", "network_number_mismatch_not_checked", "review_approved"], "signals": {"sim_swap": {"state": "unavailable", "reason": "timeout", "source": "mock-camara", "environment": "mock", "observed_at": "2026-12-27T10:00:05Z", "window_hours": 240}, "network_number_mismatch": {"state": "not_checked", "reason": "not_requested"}}, "policy_version": 1, "created_at": "2026-12-27T10:00:00Z", "completed_at": "2026-12-27T10:04:00Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "review": {"state": "approved", "expires_at": "2026-12-27T10:20:40Z", "decided_at": "2026-12-27T10:04:00Z"}, "evidence": {"state": "blocked", "issued_at": "2026-12-27T10:04:10Z", "expires_at": "2026-12-27T10:06:10Z", "audience": "routekit", "purpose": "transaction", "crypto_profile": "tg-hybrid-1", "possession": "verified", "decision_source": "manual_review", "blocked_at": "2026-12-27T10:05:00Z"}}
+                rejected:
+                  value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "status": "denied", "purpose": "transaction", "audience": "routekit", "phone_masked": "+44 ••••••• 123", "method": "sms_otp", "possession": "verified", "system_decision": "manual_review", "decision": "deny", "decision_source": "manual_review", "decision_reasons": ["sim_swap_unavailable", "network_number_mismatch_not_checked", "review_rejected"], "signals": {"sim_swap": {"state": "unavailable", "reason": "timeout", "source": "mock-camara", "environment": "mock", "observed_at": "2026-12-27T10:00:05Z", "window_hours": 240}, "network_number_mismatch": {"state": "not_checked", "reason": "not_requested"}}, "policy_version": 1, "created_at": "2026-12-27T10:00:00Z", "completed_at": "2026-12-27T10:04:00Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "review": {"state": "rejected", "expires_at": "2026-12-27T10:20:40Z", "decided_at": "2026-12-27T10:04:00Z"}, "evidence": {"state": "not_issued", "not_issued_reason": "rejected_by_review"}}
+                expired:
+                  value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "status": "expired", "purpose": "transaction", "audience": "routekit", "phone_masked": "+44 ••••••• 123", "method": "sms_otp", "possession": "verified", "system_decision": "manual_review", "decision": "deny", "decision_source": "review_timeout", "decision_reasons": ["sim_swap_unavailable", "network_number_mismatch_not_checked", "review_expired"], "signals": {"sim_swap": {"state": "unavailable", "reason": "timeout", "source": "mock-camara", "environment": "mock", "observed_at": "2026-12-27T10:00:05Z", "window_hours": 240}, "network_number_mismatch": {"state": "not_checked", "reason": "not_requested"}}, "policy_version": 1, "created_at": "2026-12-27T10:00:00Z", "completed_at": "2026-12-27T10:20:40Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "review": {"state": "expired", "expires_at": "2026-12-27T10:20:40Z"}, "evidence": {"state": "not_issued", "not_issued_reason": "decision_not_allow"}}
+                closed:
+                  value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "status": "denied", "purpose": "transaction", "audience": "routekit", "phone_masked": "+44 ••••••• 123", "method": "sms_otp", "possession": "verified", "system_decision": "manual_review", "decision": "deny", "decision_source": "policy", "decision_reasons": ["sim_swap_unavailable", "network_number_mismatch_not_checked", "sim_swap_detected"], "signals": {"sim_swap": {"state": "unavailable", "reason": "timeout", "source": "mock-camara", "environment": "mock", "observed_at": "2026-12-27T10:00:05Z", "window_hours": 240}, "network_number_mismatch": {"state": "not_checked", "reason": "not_requested"}}, "policy_version": 1, "created_at": "2026-12-27T10:00:00Z", "completed_at": "2026-12-27T10:03:00Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "review": {"state": "closed", "expires_at": "2026-12-27T10:20:40Z", "decided_at": "2026-12-27T10:03:00Z"}, "evidence": {"state": "not_issued", "not_issued_reason": "decision_not_allow"}}
+                rememberedDetection:
+                  summary: Own check unavailable, earlier detection still within the window; nothing is sent
+                  value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "status": "denied", "purpose": "transaction", "audience": "routekit", "phone_masked": "+44 ••••••• 123", "method": null, "possession": "pending", "system_decision": "deny", "decision": "deny", "decision_source": "policy", "decision_reasons": ["sim_swap_detected", "sim_swap_unavailable", "network_number_mismatch_not_checked"], "signals": {"sim_swap": {"state": "unavailable", "reason": "timeout", "source": "mock-camara", "environment": "mock", "observed_at": "2026-12-27T10:00:05Z", "window_hours": 240}, "network_number_mismatch": {"state": "not_checked", "reason": "not_requested"}}, "policy_version": 1, "created_at": "2026-12-27T10:00:00Z", "completed_at": "2026-12-27T10:00:06Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "evidence": {"state": "not_issued", "not_issued_reason": "decision_not_allow"}}
+                queueFull:
+                  value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "status": "unavailable", "purpose": "transaction", "audience": "routekit", "phone_masked": "+44 ••••••• 123", "method": "sms_otp", "possession": "verified", "system_decision": null, "decision": null, "decision_source": null, "decision_reasons": ["sim_swap_unavailable", "network_number_mismatch_not_checked", "review_queue_full"], "signals": {"sim_swap": {"state": "unavailable", "reason": "timeout", "source": "mock-camara", "environment": "mock", "observed_at": "2026-12-27T10:00:05Z", "window_hours": 240}, "network_number_mismatch": {"state": "not_checked", "reason": "not_requested"}}, "policy_version": 1, "created_at": "2026-12-27T10:00:00Z", "completed_at": "2026-12-27T10:00:40Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "evidence": {"state": "not_issued", "not_issued_reason": "decision_not_allow"}}
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /v1/verifications/{verification_id}/evidence:
+    post:
+      tags: [evidence]
+      operationId: issueEvidence
+      summary: Sign evidence for an allowed verification
+      description: |
+        Scope `evidence:issue`, key bound to the verification's audience. This is the only operation that returns a
+        token. `iat` is the moment of this call and `exp` is at most 120 seconds later. Checks, atomically:
+        decision is `allow`; `transaction` equals the one given at start and has not expired; now is before
+        `collect_by`; observations are at most 30 minutes old; not blocked; no earlier evidence consumed. Each
+        issue supersedes the previous one (online verification rejects a superseded `jti`); at most 3 per
+        verification. The relying service must pass a new nonce each time and forget the previous one. No
+        provider is contacted; a signer outage answers `503`.
+      parameters:
+        - $ref: '#/components/parameters/VerificationId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [nonce, transaction]
+              properties:
+                nonce: { $ref: '#/components/schemas/Nonce' }
+                transaction: { $ref: '#/components/schemas/Transaction' }
+      responses:
+        '201':
+          description: Signed evidence.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [evidence, issued_at, expires_at]
+                properties:
+                  evidence: { $ref: '#/components/schemas/Evidence' }
+                  issued_at: { type: string, format: date-time }
+                  expires_at: { type: string, format: date-time }
+              examples:
+                afterApproval:
+                  summary: Issued after an operator approval (headers and signatures shortened; does not verify)
+                  value: {"evidence": {"payload": "eyJpc3MiOiJodHRwczovL21vY2sudGVsY29ndWFyZC5leGFtcGxlIiwiYXVkIjoicm91dGVraXQiLCJzdWIiOiJwc3ViX3E3WGsybVA5c0w0dk44clQxd1k2ekEiLCJ0aWQiOiJ0ZW5fMDE5N2YzYTJiNGM3N2QwZTlhMTE1ZjJiM2M0ZDVlNmYiLCJqdGkiOiJKdDNuVjhwUTJ4TG01cks5c1cxeUJnIiwiaWF0IjoxNzk4MzY1NjYwLCJleHAiOjE3OTgzNjU3ODAsImVudiI6Im1vY2siLCJwdXJwb3NlIjoidHJhbnNhY3Rpb24iLCJ2ZXJpZmljYXRpb25faWQiOiJ2cmZfMDE5N2YzYTJiNGM3N2QwZTlhMTE1ZjJiM2M0ZDVlNmYiLCJ0eG5faWQiOiJ0eG5fOGMxZiIsInR4bl9kaWdlc3QiOiI4UFNVTWRiUWVDa1c4c045OWJsaW84M2U2YjRIMHlBUF9QcUQ3UUZQOWI4Iiwibm9uY2UiOiJxMVpyOG0wbjNiWGs1VHEyTHdFN2NBIiwibWV0aG9kIjoic21zX290cCIsInBvc3Nlc3Npb24iOiJ2ZXJpZmllZCIsInBvc3Nlc3Npb25fY2hlY2siOnsic291cmNlIjoibW9jay1zbXMiLCJlbnZpcm9ubWVudCI6Im1vY2siLCJvYnNlcnZlZF9hdCI6IjIwMjYtMTItMjdUMTA6MDA6NTVaIiwiY29kZV9jaGVja2VkX2J5IjoidGVsY29ndWFyZCJ9LCJzaWduYWxzIjp7InNpbV9zd2FwIjp7InN0YXRlIjoidW5hdmFpbGFibGUiLCJyZWFzb24iOiJ0aW1lb3V0Iiwic291cmNlIjoibW9jay1jYW1hcmEiLCJlbnZpcm9ubWVudCI6Im1vY2siLCJvYnNlcnZlZF9hdCI6IjIwMjYtMTItMjdUMTA6MDA6MDVaIiwid2luZG93X2hvdXJzIjoyNDB9LCJuZXR3b3JrX251bWJlcl9taXNtYXRjaCI6eyJzdGF0ZSI6Im5vdF9jaGVja2VkIiwicmVhc29uIjoibm90X3JlcXVlc3RlZCJ9fSwiZGVjaXNpb24iOiJhbGxvdyIsImRlY2lzaW9uX3NvdXJjZSI6Im1hbnVhbF9yZXZpZXciLCJkZWNpc2lvbl9yZWFzb25zIjpbInNpbV9zd2FwX3VuYXZhaWxhYmxlIiwibmV0d29ya19udW1iZXJfbWlzbWF0Y2hfbm90X2NoZWNrZWQiLCJyZXZpZXdfYXBwcm92ZWQiXSwicG9saWN5X3ZlcnNpb24iOjEsImNyeXB0b19wcm9maWxlIjoidGctaHlicmlkLTEifQ", "signatures": [{"protected": "eyJhbGciOiJFUzI1NiJ9", "signature": "c2lnbmF0dXJlLW9taXR0ZWQ"}, {"protected": "eyJhbGciOiJNTC1EU0EtNjUifQ", "signature": "c2lnbmF0dXJlLW9taXR0ZWQ"}]}, "issued_at": "2026-12-27T10:04:10Z", "expires_at": "2026-12-27T10:06:10Z"}
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: "`evidence_not_available`, `evidence_blocked`, `observations_stale`, `transaction_expired` or `idempotency_in_progress`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                evidence_blocked:
+                  value: {"type": "https://telcoguard.example/problems/evidence_blocked", "title": "Evidence blocked", "status": 409, "code": "evidence_blocked", "request_id": "req_0197f3a2"}
+                evidence_not_available:
+                  value: {"type": "https://telcoguard.example/problems/evidence_not_available", "title": "Evidence not available", "status": 409, "code": "evidence_not_available", "request_id": "req_0197f3a2"}
+                observations_stale:
+                  value: {"type": "https://telcoguard.example/problems/observations_stale", "title": "Observations stale", "status": 409, "code": "observations_stale", "request_id": "req_0197f3a2"}
+                transaction_expired:
+                  value: {"type": "https://telcoguard.example/problems/transaction_expired", "title": "Transaction expired", "status": 409, "code": "transaction_expired", "request_id": "req_0197f3a2"}
+        '422':
+          description: "`transaction_mismatch` or `idempotency_mismatch`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                transaction_mismatch:
+                  value: {"type": "https://telcoguard.example/problems/transaction_mismatch", "title": "Transaction mismatch", "status": 422, "code": "transaction_mismatch", "request_id": "req_0197f3a2"}
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /v1/operator/sessions/authorize:
+    post:
+      tags: [operator]
+      operationId: beginOperatorSignIn
+      summary: Start an OpenID Connect sign-in
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [redirect_uri]
+              properties:
+                redirect_uri: { type: string, format: uri, description: Must be registered exactly. }
+                fresh_login: { type: boolean, default: false, description: "Demand a new authentication (needed before decisions)." }
+      responses:
+        '200':
+          description: "Redirect the browser to `authorization_url`. `state` is valid once, for 10 minutes."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [authorization_url, state]
+                properties:
+                  authorization_url: { type: string, format: uri }
+                  state: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /v1/operator/sessions:
+    post:
+      tags: [operator]
+      operationId: createOperatorSession
+      summary: Complete sign-in
+      description: |
+        Exchanges the code at the provider and validates the ID token (issuer, audience, signature, nonce, expiry,
+        `auth_time`, `acr`). The `(issuer, subject)` must match a provisioned, active operator. Sessions are opaque,
+        stored only as a hash, 15 minutes idle and 8 hours absolute. Answers follow the sign-in table in the
+        introduction.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [state, code]
+              properties:
+                state: { type: string, maxLength: 128 }
+                code: { type: string, maxLength: 2048, writeOnly: true }
+      responses:
+        '201':
+          description: Signed in.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperatorSession' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401':
+          description: "`unauthorized`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                unauthorized:
+                  value: {"type": "https://telcoguard.example/problems/unauthorized", "title": "Unauthorized", "status": 401, "code": "unauthorized", "request_id": "req_0197f3a2"}
+                reauth_required:
+                  value: {"type": "https://telcoguard.example/problems/reauth_required", "title": "Reauth required", "status": 401, "code": "reauth_required", "request_id": "req_0197f3a2"}
+        '403':
+          description: "`forbidden`: missing scope, audience binding or role."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                forbidden:
+                  value: {"type": "https://telcoguard.example/problems/forbidden", "title": "Forbidden", "status": 403, "code": "forbidden", "request_id": "req_0197f3a2"}
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /v1/operator/sessions/current:
+    get:
+      tags: [operator]
+      operationId: getOperatorSession
+      summary: Who am I; also counts as activity
+      description: Returns `csrf_token` (so a reloaded page can decide) but never `session_token`.
+      security: [{ operatorSession: [] }]
+      parameters:
+        - $ref: '#/components/parameters/BackgroundRefresh'
+      responses:
+        '200':
+          description: Current session.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperatorSession' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    delete:
+      tags: [operator]
+      operationId: deleteOperatorSession
+      summary: Sign out
+      security: [{ operatorSession: [] }]
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+      responses:
+        '204': { description: Session revoked. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /v1/operator/verifications:
+    get:
+      tags: [operator]
+      operationId: listVerifications
+      summary: List and review queue for the operator's tenant
+      security: [{ operatorSession: [] }]
+      parameters:
+        - $ref: '#/components/parameters/BackgroundRefresh'
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/Status' } }
+        - { name: review_state, in: query, schema: { type: string, enum: [pending] } }
+        - { name: sort, in: query, schema: { type: string, enum: [newest, longest_waiting], default: newest } }
+        - { name: cursor, in: query, schema: { type: string, maxLength: 256 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 25 } }
+      responses:
+        '200':
+          description: One page. An empty list is normal.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor, previous_cursor, pending_review_count, pending_review_limit, server_time, provider_mode]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/OperatorVerification' }
+                  next_cursor: { type: [string, "null"] }
+                  previous_cursor: { type: [string, "null"] }
+                  pending_review_count: { type: integer, minimum: 0, description: Cases waiting now (pending and not yet expired). }
+                  pending_review_limit: { type: integer, minimum: 0, description: "The tenant's queue cap." }
+                  server_time: { type: string, format: date-time }
+                  provider_mode: { $ref: '#/components/schemas/Environment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /v1/operator/verifications/{verification_id}:
+    get:
+      tags: [operator]
+      operationId: getOperatorVerification
+      summary: One verification with its review and history
+      description: "Never includes a full phone number, a code or a token. Another tenant's case is `404`."
+      security: [{ operatorSession: [] }]
+      parameters:
+        - $ref: '#/components/parameters/VerificationId'
+        - $ref: '#/components/parameters/BackgroundRefresh'
+      responses:
+        '200':
+          description: Provider outages appear as signals in state `unavailable`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperatorVerification' }
+              examples:
+                approved:
+                  value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "status": "approved", "purpose": "transaction", "audience": "routekit", "phone_masked": "+44 ••••••• 123", "method": "sms_otp", "possession": "verified", "system_decision": "manual_review", "decision": "allow", "decision_reasons": ["sim_swap_unavailable", "network_number_mismatch_not_checked", "review_approved"], "policy_version": 1, "created_at": "2026-12-27T10:00:00Z", "completed_at": "2026-12-27T10:04:00Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "evidence": {"state": "not_issued", "not_issued_reason": "not_requested", "collect_by": "2026-12-27T10:30:00Z"}, "signals": {"sim_swap": {"state": "unavailable", "reason": "timeout", "source": "mock-camara", "environment": "mock", "observed_at": "2026-12-27T10:00:05Z", "window_hours": 240}, "network_number_mismatch": {"state": "not_checked", "reason": "not_requested"}}, "server_time": "2026-12-27T10:21:00Z", "review": {"state": "approved", "version": 2, "expires_at": "2026-12-27T10:20:40Z", "required_approvals": 1, "allowed_actions": ["block_evidence"], "history": [{"id": "h2", "actor": {"type": "operator", "id": "opr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "display_name": "Test Reviewer A"}, "decision": "approved", "decided_at": "2026-12-27T10:04:00Z", "reason": "Customer confirmed by the support desk", "acknowledged_gaps": ["sim_swap", "network_number_mismatch"]}]}}
+                rejected:
+                  value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "status": "denied", "purpose": "transaction", "audience": "routekit", "phone_masked": "+44 ••••••• 123", "method": "sms_otp", "possession": "verified", "system_decision": "manual_review", "decision": "deny", "decision_reasons": ["sim_swap_unavailable", "network_number_mismatch_not_checked", "review_rejected"], "policy_version": 1, "created_at": "2026-12-27T10:00:00Z", "completed_at": "2026-12-27T10:04:00Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "evidence": {"state": "not_issued", "not_issued_reason": "rejected_by_review"}, "signals": {"sim_swap": {"state": "unavailable", "reason": "timeout", "source": "mock-camara", "environment": "mock", "observed_at": "2026-12-27T10:00:05Z", "window_hours": 240}, "network_number_mismatch": {"state": "not_checked", "reason": "not_requested"}}, "server_time": "2026-12-27T10:21:00Z", "review": {"state": "rejected", "version": 2, "expires_at": "2026-12-27T10:20:40Z", "required_approvals": 1, "allowed_actions": [], "history": [{"id": "h2", "actor": {"type": "operator", "id": "opr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "display_name": "Test Reviewer A"}, "decision": "rejected", "decided_at": "2026-12-27T10:04:00Z", "reason": "客戶已由客服確認不符"}]}}
+                expired:
+                  value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "status": "expired", "purpose": "transaction", "audience": "routekit", "phone_masked": "+44 ••••••• 123", "method": "sms_otp", "possession": "verified", "system_decision": "manual_review", "decision": "deny", "decision_reasons": ["sim_swap_unavailable", "network_number_mismatch_not_checked", "review_expired"], "policy_version": 1, "created_at": "2026-12-27T10:00:00Z", "completed_at": "2026-12-27T10:20:40Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "evidence": {"state": "not_issued", "not_issued_reason": "decision_not_allow"}, "signals": {"sim_swap": {"state": "unavailable", "reason": "timeout", "source": "mock-camara", "environment": "mock", "observed_at": "2026-12-27T10:00:05Z", "window_hours": 240}, "network_number_mismatch": {"state": "not_checked", "reason": "not_requested"}}, "server_time": "2026-12-27T10:21:00Z", "review": {"state": "expired", "version": 2, "expires_at": "2026-12-27T10:20:40Z", "required_approvals": 1, "allowed_actions": [], "history": [{"id": "h2", "actor": {"type": "system"}, "decision": "expired", "decided_at": "2026-12-27T10:20:40Z"}]}}
+                closed:
+                  value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "status": "denied", "purpose": "transaction", "audience": "routekit", "phone_masked": "+44 ••••••• 123", "method": "sms_otp", "possession": "verified", "system_decision": "manual_review", "decision": "deny", "decision_reasons": ["sim_swap_unavailable", "network_number_mismatch_not_checked", "sim_swap_detected"], "policy_version": 1, "created_at": "2026-12-27T10:00:00Z", "completed_at": "2026-12-27T10:03:00Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "evidence": {"state": "not_issued", "not_issued_reason": "decision_not_allow"}, "signals": {"sim_swap": {"state": "unavailable", "reason": "timeout", "source": "mock-camara", "environment": "mock", "observed_at": "2026-12-27T10:00:05Z", "window_hours": 240}, "network_number_mismatch": {"state": "not_checked", "reason": "not_requested"}}, "server_time": "2026-12-27T10:21:00Z", "review": {"state": "closed", "version": 2, "expires_at": "2026-12-27T10:20:40Z", "required_approvals": 1, "allowed_actions": [], "history": [{"id": "h2", "actor": {"type": "system"}, "decision": "closed_sim_swap", "decided_at": "2026-12-27T10:03:00Z"}]}}
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /v1/operator/verifications/{verification_id}/decision:
+    post:
+      tags: [operator]
+      operationId: decideReview
+      summary: Approve or reject
+      description: |
+        Role `reviewer`. The state change, audit record, outbox event and idempotency record are written in one
+        database transaction, conditional on the case still being pending, unexpired and at `review_version`. Of
+        two concurrent decisions one succeeds. After an unknown outcome, repeat with the same key to get the
+        original answer. An approval must list exactly the current gaps in `acknowledged_gaps`.
+      security: [{ operatorSession: [] }]
+      parameters:
+        - $ref: '#/components/parameters/VerificationId'
+        - $ref: '#/components/parameters/CsrfToken'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [decision, reason, review_version]
+              properties:
+                decision: { type: string, enum: [approve, reject] }
+                reason: { $ref: '#/components/schemas/ReviewReason' }
+                review_version: { type: integer, minimum: 1 }
+                acknowledged_gaps:
+                  type: array
+                  uniqueItems: true
+                  items: { $ref: '#/components/schemas/Gap' }
+            example: { decision: approve, reason: "Customer confirmed by the support desk", review_version: 1, acknowledged_gaps: [sim_swap] }
+      responses:
+        '200':
+          description: Decision recorded.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperatorVerification' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401':
+          description: "`unauthorized` or `reauth_required`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                reauth_required:
+                  value: {"type": "https://telcoguard.example/problems/reauth_required", "title": "Reauth required", "status": 401, "code": "reauth_required", "request_id": "req_0197f3a2"}
+        '403':
+          description: "`forbidden` (role), `csrf_failed` or `self_review_forbidden`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                self_review_forbidden:
+                  value: {"type": "https://telcoguard.example/problems/self_review_forbidden", "title": "Self review forbidden", "status": 403, "code": "self_review_forbidden", "request_id": "req_0197f3a2"}
+                csrf_failed:
+                  value: {"type": "https://telcoguard.example/problems/csrf_failed", "title": "Csrf failed", "status": 403, "code": "csrf_failed", "request_id": "req_0197f3a2"}
+                forbidden:
+                  value: {"type": "https://telcoguard.example/problems/forbidden", "title": "Forbidden", "status": 403, "code": "forbidden", "request_id": "req_0197f3a2"}
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: |
+            `review_already_decided` (with `winning_decision`), `review_version_conflict`, `review_not_pending`
+            (includes expired), `possession_not_proven` or `idempotency_in_progress`.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                review_already_decided:
+                  value: {"type": "https://telcoguard.example/problems/review_already_decided", "title": "Review already decided", "status": 409, "code": "review_already_decided", "request_id": "req_0197f3a2", "winning_decision": {"decision": "reject", "actor_display_name": "Test Reviewer B", "decided_at": "2026-12-27T10:09:00Z"}}
+                review_version_conflict:
+                  value: {"type": "https://telcoguard.example/problems/review_version_conflict", "title": "Review version conflict", "status": 409, "code": "review_version_conflict", "request_id": "req_0197f3a2"}
+                review_not_pending:
+                  value: {"type": "https://telcoguard.example/problems/review_not_pending", "title": "Review not pending", "status": 409, "code": "review_not_pending", "request_id": "req_0197f3a2"}
+                possession_not_proven:
+                  value: {"type": "https://telcoguard.example/problems/possession_not_proven", "title": "Possession not proven", "status": 409, "code": "possession_not_proven", "request_id": "req_0197f3a2"}
+        '422':
+          description: "`reason_required`, `reason_invalid`, `acknowledgement_required` or `idempotency_mismatch`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                reason_invalid:
+                  value: {"type": "https://telcoguard.example/problems/reason_invalid", "title": "Reason invalid", "status": 422, "code": "reason_invalid", "request_id": "req_0197f3a2"}
+                reason_required:
+                  value: {"type": "https://telcoguard.example/problems/reason_required", "title": "Reason required", "status": 422, "code": "reason_required", "request_id": "req_0197f3a2"}
+                acknowledgement_required:
+                  value: {"type": "https://telcoguard.example/problems/acknowledgement_required", "title": "Acknowledgement required", "status": 422, "code": "acknowledgement_required", "request_id": "req_0197f3a2"}
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /v1/operator/verifications/{verification_id}/block-evidence:
+    post:
+      tags: [operator]
+      operationId: blockEvidence
+      summary: Stop evidence for a wrongly approved case
+      description: |
+        Role `reviewer`, fresh authentication. Not an undo: the decision and `status` stay. Stops further issuance
+        and makes online verification reject any outstanding token. `already_consumed: true` means a relying
+        service has already used it and the business action must be handled there. Repeating it, with any key,
+        returns the first `blocked_at` and adds no history or outbox entry.
+      security: [{ operatorSession: [] }]
+      parameters:
+        - $ref: '#/components/parameters/VerificationId'
+        - $ref: '#/components/parameters/CsrfToken'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { $ref: '#/components/schemas/ReviewReason' }
+      responses:
+        '200':
+          description: Blocked.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [blocked_at, already_consumed]
+                properties:
+                  blocked_at: { type: string, format: date-time }
+                  already_consumed: { type: boolean }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401':
+          description: "`unauthorized`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                reauth_required:
+                  value: {"type": "https://telcoguard.example/problems/reauth_required", "title": "Reauth required", "status": 401, "code": "reauth_required", "request_id": "req_0197f3a2"}
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: "`invalid_state` (never approved) or `idempotency_in_progress`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '422':
+          description: "`reason_invalid` or `idempotency_mismatch`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /v1/provider-callbacks/{adapter_id}:
+    post:
+      tags: [provider]
+      operationId: providerCallback
+      summary: Delivery reports from provider adapters
+      description: |
+        Public only because providers call it. The body and signature scheme belong to the adapter, so adding a
+        provider does not change this contract. The adapter authenticates the raw bytes, enforces a 5-minute
+        freshness window, matches the report to the stored dispatch (provider, tenant, operation) and
+        deduplicates event ids durably. Which of `204`, `401` or `404` a stale or mismatched report gets is set by
+        each adapter's own contract; in every case nothing changes. A late or repeated report never reverses a finished result. A delivery
+        report never proves possession.
+      security: []
+      parameters:
+        - { name: adapter_id, in: path, required: true, schema: { type: string, pattern: '^[a-z0-9][a-z0-9-]{1,31}$' } }
+      requestBody:
+        required: true
+        content:
+          '*/*':
+            schema: { description: "Adapter-specific, at most 64 kB." }
+      responses:
+        '204': { description: "Accepted, including duplicates." }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /v1/demo/inbox:
+    get:
+      tags: [demo]
+      operationId: getDemoInbox
+      summary: Simulated messages and calls (mock deployments only)
+      description: |
+        Scope `demo:inbox`. **Exists only where every adapter is simulated:** production builds do not register
+        the route (`404`), and startup refuses a configuration that enables it together with production mode or any
+        live adapter. Returns only the caller's tenant's demo messages. The readable message is held in separate
+        mock storage and is readable only while the time is before `sent_at` plus 10 minutes; the main tables keep only a keyed hash of the code, and codes are
+        never logged.
+      parameters:
+        - { name: verification_id, in: query, required: true, schema: { $ref: '#/components/schemas/VerificationId' } }
+      responses:
+        '200':
+          description: Newest first. Empty if nothing was delivered (for example `send_ambiguous`).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [messages]
+                properties:
+                  messages:
+                    type: array
+                    items:
+                      type: object
+                      required: [channel, code, sent_at, superseded]
+                      properties:
+                        channel: { type: string, enum: [sms, voice] }
+                        code: { type: string, pattern: '^[0-9]{6}$' }
+                        sent_at: { type: string, format: date-time }
+                        superseded: { type: boolean }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /v1/sim-swap/check:
+    post:
+      tags: [risk]
+      operationId: checkSimSwap
+      summary: Check for a recent SIM swap
+      description: |
+        Scope `sim_swap:check`, granted separately because this reveals information about any number.
+        Every call is audited. The adapter also calls CAMARA `retrieve-date`, because `check` alone
+        cannot reveal that the operator holds less history than the requested window. Provider failure is a **200 with `state: unavailable`**, never an error that a
+        caller might swallow and never `not_detected`. To retry after `unavailable`, use a new idempotency key.
+
+        **Why `unavailable` recommends `deny` here but not in a verification:** this call proves no possession and
+        has no next step, so the only safe advice about acting on a required signal that is unknown is not to. A
+        verification can still go on to prove possession and then send the case to review. It also recommends
+        `deny` when it gets no answer and a remembered detection is still in force.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SimSwapCheckRequest' }
+      responses:
+        '200':
+          description: Signal. `recommended_decision` applies tenant policy to this one signal.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SimSwapCheckResponse' }
+              examples:
+                notDetected:
+                  summary: Success
+                  value: { sim_swap: { state: not_detected, source: mock-camara, environment: mock, observed_at: "2026-12-27T10:00:00Z", window_hours: 240 }, recommended_decision: allow }
+                detected:
+                  summary: Failure
+                  value: { sim_swap: { state: detected, source: mock-camara, environment: mock, observed_at: "2026-12-27T10:00:00Z", window_hours: 240 }, recommended_decision: deny }
+                unavailable:
+                  summary: Provider unavailable
+                  value: { sim_swap: { state: unavailable, reason: timeout, source: mock-camara, environment: mock, observed_at: "2026-12-27T10:00:00Z", window_hours: 240 }, recommended_decision: deny }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/IdempotencyInProgress' }
+        '422':
+          description: "`invalid_number` or `idempotency_mismatch`."
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /v1/evidence/verify:
+    post:
+      tags: [evidence]
+      operationId: verifyEvidence
+      summary: Verify and consume evidence
+      description: |
+        Scope `evidence:verify`, and the API key must be bound to the requested audience. Performs every step in
+        `docs/evidence-token.md` and, only if all pass, records the `jti` as consumed in the same database
+        transaction. A second call returns `valid: false`, `reasons: [replayed]`. This is a backstop: it cannot
+        be atomic with the caller's business action, so the caller still consumes its own `nonce` there.
+        Order: form, crypto profile, signature set, key, key status and both signatures first; if any fails,
+        nothing else is evaluated (`expiry_status: not_checked`). Then every binding, environment and time check is
+        evaluated and all failures are listed in the order of the `reasons` enum. `superseded`, `evidence_blocked`
+        and `replayed` are evaluated only when everything else passed.
+        No external provider is involved; if the database is unreachable the answer is `503` and the caller must not proceed.
+
+        Relying parties may instead verify offline with the published keys, but then they own single-use
+        enforcement.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VerifyEvidenceRequest' }
+      responses:
+        '200':
+          description: Verdict. Always read `valid`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VerifyEvidenceResponse' }
+              examples:
+                valid:
+                  summary: Success (claims omitted here for brevity)
+                  value: { valid: true, reasons: [], signature_status: valid, expiry_status: current, consumed_at: "2026-12-27T10:00:40Z" }
+                replayed:
+                  summary: Failure
+                  value: { valid: false, reasons: [replayed], signature_status: valid, expiry_status: current }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /.well-known/telcoguard/jwks.json:
+    get:
+      tags: [keys]
+      operationId: getKeys
+      summary: Published verification keys
+      description: |
+        Public, unauthenticated, rate limited per source IP. `keys` is a JWK Set; ML-DSA keys use `kty: AKP`
+        (RFC 9964). `tg_key_sets` says which two keys form a signing pair. On an
+        unknown `tg_ks` refetch at most once per 10 s. Cache for at most 60 seconds so revocation takes effect
+        within 60 seconds; if key status is older than that and cannot be refreshed, reject.
+      security: []
+      responses:
+        '200':
+          description: Success.
+          headers:
+            Cache-Control:
+              schema: { type: string, examples: ["public, max-age=60"] }
+          content:
+            application/jwk-set+json:
+              schema: { $ref: '#/components/schemas/KeySetDocument' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+components:
+  securitySchemes:
+    tenantApiKey:
+      type: http
+      scheme: bearer
+      description: |
+        `tg_<key_id>_<secret>` with at least 256 random bits of secret. Only a keyed hash is stored. Keys carry
+        scopes and, for `results:read`, `evidence:issue` and `evidence:verify`, an audience list. Two keys may be
+        live at once for rotation.
+    operatorSession:
+      type: http
+      scheme: bearer
+      description: Opaque operator session token from `POST /v1/operator/sessions`. Never a tenant API key.
+  parameters:
+    CsrfToken:
+      name: TG-CSRF-Token
+      in: header
+      required: true
+      schema: { type: string, maxLength: 128 }
+    SessionBinding:
+      name: TG-Session-Binding
+      in: header
+      required: true
+      description: Must equal the `session_binding` given at start. Otherwise the answer is `404`.
+      schema: { type: string, pattern: '^[A-Za-z0-9_-]{43}$' }
+    BackgroundRefresh:
+      name: TG-Background-Refresh
+      in: header
+      required: false
+      description: "`true` on automatic polling, which then does not count as operator activity."
+      schema: { type: boolean, default: false }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, minLength: 16, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' }
+    VerificationId:
+      name: verification_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/VerificationId' }
+  headers:
+    RetryAfter:
+      description: Seconds to wait.
+      schema: { type: integer, minimum: 1 }
+    IdempotentReplayed:
+      description: Present and `true` when this is a stored response.
+      schema: { type: boolean }
+  responses:
+    BadRequest:
+      description: "`invalid_request`: malformed JSON, unknown field or constraint violation."
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unauthorized:
+      description: "`unauthorized`."
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: "`forbidden`: missing scope, wrong audience or role."
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: "`not_found`, including another tenant's identifiers."
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    IdempotencyInProgress:
+      description: "`idempotency_in_progress`."
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    RateLimited:
+      description: "`rate_limited` (RFC 6585 §4)."
+      headers:
+        Retry-After: { $ref: '#/components/headers/RetryAfter' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example:
+            type: "https://telcoguard.example/problems/rate_limited"
+            title: Too many requests
+            status: 429
+            code: rate_limited
+            limit_scope: number
+            retry_after_seconds: 42
+            request_id: req_0197f3a2
+    InternalError:
+      description: "`internal_error`. Treat as not verified."
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    ServiceUnavailable:
+      description: |
+        `service_unavailable`: TelcoGuard's database, limiter or signer is down. `provider_unavailable` (send code
+        only): no provider can definitely take the message. Fail closed.
+      headers:
+        Retry-After: { $ref: '#/components/headers/RetryAfter' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+  schemas:
+    Problem:
+      description: RFC 9457 problem details. Never echoes input values.
+      type: object
+      required: [type, title, status, code, request_id]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        code:
+          type: string
+          enum: [invalid_request, invalid_number, unsupported_number, code_incorrect, code_expired,
+                 attempts_exhausted, verification_expired, invalid_state, unknown_audience, unauthorized, forbidden,
+                 not_found, csrf_failed, reauth_required, self_review_forbidden, review_already_decided,
+                 review_version_conflict, review_not_pending, possession_not_proven, reason_required, reason_invalid,
+                 acknowledgement_required, send_limit_reached, check_outcome_unknown, evidence_not_available, evidence_blocked, observations_stale,
+                 transaction_expired, transaction_mismatch, idempotency_in_progress, idempotency_mismatch, rate_limited, provider_unavailable,
+                 service_unavailable, internal_error]
+        request_id: { type: string }
+        limit_scope: { type: string, enum: [tenant, global, number, source, ip, destination, code_checks] }
+        retry_after_seconds: { type: integer }
+        attempts_remaining: { type: integer, minimum: 0, description: At most this many for the current code only. }
+        winning_decision:
+          type: object
+          description: With `review_already_decided`, on operator endpoints only.
+          properties:
+            decision: { type: string, enum: [approve, reject] }
+            actor_display_name: { type: string }
+            decided_at: { type: string, format: date-time }
+      if:
+        properties: { code: { const: rate_limited } }
+      then:
+        required: [retry_after_seconds, limit_scope]
+    VerificationId:
+      type: string
+      pattern: '^vrf_[0-9a-f]{32}$'
+    PhoneNumber:
+      type: string
+      maxLength: 32
+      description: |
+        E.164 preferred (`+` and up to 15 digits). National format is accepted only with `country`.
+        The server normalises before any lookup or rate limit.
+    Method:
+      type: string
+      enum: [number_verification, sms_otp, voice_otp]
+    Purpose:
+      type: string
+      enum: [signup, login, transaction, account_recovery, number_change]
+    Audience:
+      type: string
+      pattern: '^[a-z0-9][a-z0-9._-]{1,63}$'
+      description: Relying party registered for this tenant.
+    Transaction:
+      type: object
+      additionalProperties: false
+      required: [id, digest]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9._:-]+$' }
+        digest:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: BASE64URL (no padding) SHA-256 of the transaction. See the evidence spec for the canonical form.
+        expires_at:
+          type: string
+          format: date-time
+          description: |
+            Given at start: when the pending action stops being valid. Default 30 minutes, at most 24 hours ahead.
+            Ignored if sent later.
+    Decision:
+      type: string
+      enum: [allow, step_up, manual_review, deny]
+      description: "`step_up` is reserved and never returned in v1."
+    DecisionReason:
+      type: string
+      enum: [sim_swap_detected, sim_swap_unavailable, sim_swap_not_checked, network_number_mismatch_detected,
+             network_number_mismatch_unavailable, network_number_mismatch_not_checked, tenant_policy,
+             review_approved, review_rejected, review_expired, review_queue_full]
+    Status:
+      type: string
+      enum: [checking_network, code_available, code_sent, verified, approved, manual_review, denied, failed, expired, unavailable]
+    DecisionSource:
+      type: string
+      enum: [policy, manual_review, review_timeout]
+    OperatorId:
+      type: string
+      pattern: '^opr_[0-9a-f]{32}$'
+    ReviewState:
+      type: string
+      enum: [pending, approved, rejected, expired, closed]
+      description: "`closed`: a later SIM swap detection ended the case."
+    ReviewReason:
+      type: string
+      minLength: 5
+      maxLength: 200
+      description: |
+        No personal data. Rejected (`reason_invalid`) if it contains 6 or more digits (ignoring spaces and
+        punctuation) or an `@`. The filter is a guard, not a guarantee.
+    Gap:
+      type: string
+      enum: [sim_swap, network_number_mismatch, no_risk_checks]
+      description: A signal that is `not_checked` or `unavailable`, or no checks at all.
+    OperatorSession:
+      type: object
+      required: [operator, csrf_token, expires_at, idle_expires_at, absolute_expires_at, decision_auth_expires_at, server_time]
+      properties:
+        session_token: { type: string, description: Returned only when the session is created. }
+        csrf_token: { type: string }
+        expires_at: { type: string, format: date-time, description: The earlier of the two times below. }
+        idle_expires_at: { type: string, format: date-time }
+        absolute_expires_at: { type: string, format: date-time }
+        decision_auth_expires_at: { type: string, format: date-time, description: "Decisions need a fresh sign-in from this instant on." }
+        server_time: { type: string, format: date-time }
+        operator:
+          type: object
+          required: [operator_id, display_name, tenant_id, permissions]
+          properties:
+            operator_id: { $ref: '#/components/schemas/OperatorId' }
+            display_name: { type: string }
+            tenant_id: { type: string }
+            permissions:
+              type: array
+              items: { type: string, enum: [view_verifications, review_verifications] }
+    HistoryEntry:
+      type: object
+      required: [id, actor, decision, decided_at]
+      properties:
+        id: { type: string }
+        actor:
+          type: object
+          required: [type]
+          properties:
+            type: { type: string, enum: [system, operator] }
+            id: { $ref: '#/components/schemas/OperatorId' }
+            display_name: { type: string, description: As it was at the time. }
+        decision: { type: string, enum: [sent_to_review, approved, rejected, expired, closed_sim_swap, evidence_blocked] }
+        reason: { type: string, description: Operator text; absent after retention or redaction. }
+        reason_codes:
+          type: array
+          items: { $ref: '#/components/schemas/DecisionReason' }
+        acknowledged_gaps:
+          type: array
+          items: { $ref: '#/components/schemas/Gap' }
+        decided_at: { type: string, format: date-time }
+    OperatorVerification:
+      description: "Operator-only. List items omit `signals`, `network_check` and `review.history`."
+      type: object
+      required: [verification_id, status, purpose, phone_masked, possession, system_decision, decision, created_at, support_reference, provider_mode, evidence, review, server_time]
+      properties:
+        verification_id: { $ref: '#/components/schemas/VerificationId' }
+        status: { $ref: '#/components/schemas/Status' }
+        purpose: { $ref: '#/components/schemas/Purpose' }
+        audience: { $ref: '#/components/schemas/Audience' }
+        phone_masked: { $ref: '#/components/schemas/PhoneMasked' }
+        method:
+          oneOf:
+            - $ref: '#/components/schemas/Method'
+            - type: "null"
+        possession: { type: string, enum: [pending, verified, not_verified] }
+        network_check: { $ref: '#/components/schemas/NetworkCheck' }
+        system_decision:
+          oneOf:
+            - $ref: '#/components/schemas/Decision'
+            - type: "null"
+        decision:
+          oneOf:
+            - $ref: '#/components/schemas/Decision'
+            - type: "null"
+        decision_reasons:
+          type: array
+          items: { $ref: '#/components/schemas/DecisionReason' }
+        signals: { $ref: '#/components/schemas/Signals' }
+        unresolved_signal_count: { type: integer, minimum: 0 }
+        server_time: { type: string, format: date-time }
+        policy_version: { type: integer }
+        created_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time }
+        support_reference: { type: string }
+        provider_mode: { $ref: '#/components/schemas/Environment' }
+        evidence: { $ref: '#/components/schemas/EvidenceMeta' }
+        review:
+          type: object
+          required: [state]
+          properties:
+            state: { type: string, enum: [not_required, pending, approved, rejected, expired, closed] }
+            version: { type: integer, minimum: 1 }
+            requested_at: { type: string, format: date-time }
+            expires_at: { type: string, format: date-time }
+            required_approvals: { type: integer, minimum: 1, maximum: 2, description: Always 1 in v1. }
+            allowed_actions:
+              type: array
+              items: { type: string, enum: [approve, reject, block_evidence] }
+            unavailable_reason: { type: string, enum: [view_only, own_case, not_pending] }
+            required_gaps:
+              type: array
+              items: { $ref: '#/components/schemas/Gap' }
+            history:
+              type: array
+              description: Append-only, newest first.
+              items: { $ref: '#/components/schemas/HistoryEntry' }
+    Environment:
+      type: string
+      enum: [mock, production]
+    Signal:
+      description: |
+        `reason` is required unless the state is `detected` or `not_detected`. `source`, `environment` and
+        `observed_at` are required whenever a check was attempted.
+      type: object
+      additionalProperties: false
+      required: [state]
+      properties:
+        state: { type: string, enum: [detected, not_detected, not_checked, unavailable] }
+        reason:
+          type: string
+          enum: [not_requested, no_network_authorization, unsupported_connection, not_applicable, timeout,
+                 provider_error, circuit_open, insufficient_history, window_not_supported, stale_response,
+                 mismatched_response]
+        source: { type: string, maxLength: 64, description: "Adapter name, e.g. mock-camara." }
+        environment: { $ref: '#/components/schemas/Environment' }
+        observed_at: { type: string, format: date-time }
+        window_hours: { type: integer, minimum: 1, maximum: 2400, description: Requested look-back window. }
+      allOf:
+        - if:
+            properties: { state: { enum: [detected, not_detected] } }
+          then:
+            required: [source, environment, observed_at]
+          else:
+            required: [reason]
+        - if:
+            properties: { state: { const: unavailable } }
+          then:
+            required: [source, environment, observed_at]
+    Signals:
+      type: object
+      additionalProperties: false
+      required: [sim_swap, network_number_mismatch]
+      properties:
+        sim_swap: { $ref: '#/components/schemas/Signal' }
+        network_number_mismatch: { $ref: '#/components/schemas/Signal' }
+    NetworkCheck:
+      type: object
+      additionalProperties: false
+      required: [result]
+      properties:
+        result: { type: string, enum: [confirmed, not_confirmed, not_checked, unavailable] }
+        reason: { type: string, enum: [not_requested, no_network_authorization, unsupported_connection, timeout, provider_error, circuit_open, mismatched_response] }
+    StartVerificationRequest:
+      type: object
+      additionalProperties: false
+      required: [phone_number, methods, purpose, audience, transaction, session_binding, initiator_ref, end_user_ip]
+      properties:
+        phone_number: { $ref: '#/components/schemas/PhoneNumber' }
+        country: { type: string, pattern: '^[A-Z]{2}$', description: Needed only for national-format input. }
+        methods:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: { $ref: '#/components/schemas/Method' }
+          description: "`number_verification` is always tried first."
+        network_authorization:
+          type: string
+          maxLength: 4096
+          writeOnly: true
+          description: |
+            Opaque proof from the device's mobile-network session, passed to the provider. v1 accepts only the
+            mock provider's value `mock-network-authorization`; a `demo_scenario` that concerns the network stands
+            in for it, so a demo page needs to send only the scenario. A real CAMARA integration needs an OpenID Connect redirect or a TS.43 operator
+            token flow that v1 does not model; `redirect_url` is reserved for it.
+        purpose: { $ref: '#/components/schemas/Purpose' }
+        audience: { $ref: '#/components/schemas/Audience' }
+        transaction: { $ref: '#/components/schemas/Transaction' }
+        end_user_ref:
+          type: string
+          pattern: '^[A-Za-z0-9._:-]{1,64}$'
+          description: Opaque tenant user id of the person being verified (not a phone number or email).
+        initiator_ref:
+          type: string
+          pattern: '^[A-Za-z0-9._:-]{1,64}$'
+          description: |
+            Opaque tenant id of whoever started this: the user, a staff member, or a fixed service name such as
+            `svc:checkout`. Required so that a missing value can never bypass the self-review rule.
+        session_binding:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: BASE64URL SHA-256 of a secret tied to the person's browser session.
+        end_user_ip: { type: string, description: "IPv4 or IPv6 of the person being verified, asserted by the tenant." }
+        locale: { type: string, enum: [en, zh-Hant-TW], default: en }
+        demo_scenario:
+          type: string
+          description: Rejected with `invalid_request` unless the deployment runs the mock provider.
+          enum: [network_confirms, network_not_confirmed, network_unavailable, unsupported_connection,
+                 code_expires_quickly, verification_expires_quickly,
+                 sms_unavailable, voice_unavailable, send_ambiguous, sim_swap_detected, sim_swap_insufficient_history, sim_swap_unavailable,
+                 manual_review, review_missing_signals, denied, rate_limited, review_expires_quickly, code_cooldown,
+                 check_outcome_unknown, review_queue_full]
+    SubmitOtpRequest:
+      type: object
+      additionalProperties: false
+      required: [code, end_user_ip]
+      properties:
+        code: { type: string, pattern: '^[0-9]{6}$', writeOnly: true }
+        end_user_ip: { type: string }
+    Nonce:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{22,128}$'
+      description: Issued by the relying service, at least 128 random bits, consumed by it once.
+    PhoneMasked:
+      type: string
+      examples: ["+44 ••••••• 123"]
+      description: Country code and last three digits only. Masked by the server.
+    VerificationView:
+      description: Safe to show to the person verifying. Contains no risk signals. `verified` and `approved` both mean a proven number.
+      type: object
+      additionalProperties: false
+      required: [verification_id, status, next_actions, phone_masked, method, network_check, expires_at, server_time, support_reference, provider_mode]
+      properties:
+        verification_id: { $ref: '#/components/schemas/VerificationId' }
+        status: { $ref: '#/components/schemas/Status' }
+        next_actions:
+          type: array
+          items: { type: string, enum: [send_sms, send_voice, submit_code, resend_code, restart] }
+        phone_masked: { $ref: '#/components/schemas/PhoneMasked' }
+        method:
+          oneOf:
+            - $ref: '#/components/schemas/Method'
+            - type: "null"
+        network_check: { $ref: '#/components/schemas/NetworkCheck' }
+        code:
+          description: Present only in `code_sent`.
+          type: object
+          required: [channel, delivery, length, expires_at, resend_available_at, attempts_remaining]
+          properties:
+            channel: { type: string, enum: [sms, voice] }
+            delivery: { type: string, enum: [accepted, unknown], description: "`unknown` after an ambiguous send." }
+            length: { const: 6 }
+            expires_at: { type: string, format: date-time }
+            resend_available_at: { type: string, format: date-time }
+            attempts_remaining: { type: integer, minimum: 0, maximum: 5, description: At most this many for the current code only. }
+        expires_at: { type: string, format: date-time, description: "The whole verification, 15 minutes after start; while waiting for review, `review.expires_at` instead (poll about every 30 s)." }
+        server_time: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time, description: "Only on a final status, never on `manual_review`." }
+        restart_available_at: { type: string, format: date-time, description: "Only on a verification that `failed` because its own wrong guess started a cooldown: when codes can be used again." }
+        expired_reason: { type: string, enum: [verification_timeout, review_timeout], description: Present only when `status` is `expired`. }
+        support_reference: { type: string }
+        provider_mode: { $ref: '#/components/schemas/Environment' }
+        redirect_url: { type: string, format: uri, description: Reserved. Never set in v1. }
+    EvidenceMeta:
+      description: Metadata only. Never contains the token.
+      type: object
+      additionalProperties: false
+      required: [state]
+      properties:
+        state: { type: string, enum: [not_issued, valid, expired, blocked], description: "Issuer's record; expiry is not a signature failure. `blocked` wins over `valid` and `expired`, keeps `issued_at` and `expires_at` if a token was issued, and has `blocked_at`." }
+        not_issued_reason: { type: string, enum: [in_progress, awaiting_review, rejected_by_review, decision_not_allow, not_requested] }
+        collect_by: { type: string, format: date-time, description: Present while evidence may still be requested. }
+        issued_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        audience: { $ref: '#/components/schemas/Audience' }
+        purpose: { $ref: '#/components/schemas/Purpose' }
+        crypto_profile: { const: tg-hybrid-1 }
+        possession: { const: verified }
+        decision_source: { type: string, enum: [policy, manual_review] }
+        consumed_at: { type: string, format: date-time }
+        blocked_at: { type: string, format: date-time }
+      if:
+        properties: { state: { const: blocked } }
+      then:
+        required: [blocked_at]
+    VerificationResult:
+      description: Server side only.
+      type: object
+      required: [verification_id, status, purpose, audience, phone_masked, method, possession, system_decision, decision, decision_source, decision_reasons, signals, policy_version, created_at, support_reference, provider_mode, evidence]
+      properties:
+        verification_id: { $ref: '#/components/schemas/VerificationId' }
+        status: { $ref: '#/components/schemas/Status' }
+        purpose: { $ref: '#/components/schemas/Purpose' }
+        audience: { $ref: '#/components/schemas/Audience' }
+        phone_masked: { $ref: '#/components/schemas/PhoneMasked' }
+        method:
+          oneOf:
+            - $ref: '#/components/schemas/Method'
+            - type: "null"
+        possession: { type: string, enum: [pending, verified, not_verified] }
+        network_check: { $ref: '#/components/schemas/NetworkCheck' }
+        system_decision:
+          description: What policy decided. Never changed afterwards.
+          oneOf:
+            - $ref: '#/components/schemas/Decision'
+            - type: "null"
+        decision:
+          description: Effective decision, after any review.
+          oneOf:
+            - $ref: '#/components/schemas/Decision'
+            - type: "null"
+        decision_source:
+          oneOf:
+            - $ref: '#/components/schemas/DecisionSource'
+            - type: "null"
+        decision_reasons:
+          type: array
+          items: { $ref: '#/components/schemas/DecisionReason' }
+        signals: { $ref: '#/components/schemas/Signals' }
+        review:
+          type: object
+          description: Present when a review case exists. Never names the operator or gives the reason.
+          required: [state, expires_at]
+          properties:
+            state: { $ref: '#/components/schemas/ReviewState' }
+            expires_at: { type: string, format: date-time }
+            decided_at: { type: string, format: date-time }
+        policy_version: { type: integer, minimum: 1 }
+        created_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time }
+        support_reference: { type: string }
+        provider_mode: { $ref: '#/components/schemas/Environment' }
+        evidence: { $ref: '#/components/schemas/EvidenceMeta' }
+    SimSwapCheckRequest:
+      type: object
+      additionalProperties: false
+      required: [phone_number, purpose]
+      properties:
+        phone_number: { $ref: '#/components/schemas/PhoneNumber' }
+        country: { type: string, pattern: '^[A-Z]{2}$' }
+        purpose: { $ref: '#/components/schemas/Purpose' }
+        max_age_hours: { type: integer, minimum: 1, maximum: 2400, default: 240 }
+        end_user_ip: { type: string }
+    SimSwapCheckResponse:
+      type: object
+      required: [sim_swap, recommended_decision]
+      properties:
+        sim_swap: { $ref: '#/components/schemas/Signal' }
+        recommended_decision:
+          type: string
+          enum: [allow, deny]
+          description: |
+            For this signal alone; it proves no possession, so it never recommends review. `detected` is `deny`.
+            `unavailable` is `deny` while `sim_swap` is required.
+    Evidence:
+      type: object
+      additionalProperties: false
+      required: [payload, signatures]
+      description: JWS General JSON Serialization. No unprotected `header` members.
+      properties:
+        payload: { type: string, pattern: '^[A-Za-z0-9_-]+$', maxLength: 4096 }
+        signatures:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            type: object
+            additionalProperties: false
+            required: [protected, signature]
+            properties:
+              protected: { type: string, pattern: '^[A-Za-z0-9_-]+$', maxLength: 512 }
+              signature: { type: string, pattern: '^[A-Za-z0-9_-]+$', maxLength: 4412 }
+    EvidenceClaims:
+      description: Decoded payload. Not sent as a separate object on the wire except in the verify response.
+      type: object
+      additionalProperties: false
+      required: [iss, aud, sub, tid, jti, iat, exp, env, purpose, verification_id, txn_id, txn_digest, nonce,
+                 method, possession, possession_check, signals, decision, decision_source, decision_reasons,
+                 policy_version, crypto_profile]
+      properties:
+        iss: { type: string, format: uri, description: Different for mock and production deployments. }
+        aud: { $ref: '#/components/schemas/Audience' }
+        sub: { type: string, pattern: '^psub_[A-Za-z0-9_-]{22}$', description: "Random pairwise subject per tenant, number and audience." }
+        tid: { type: string, pattern: '^ten_[0-9a-f]{32}$' }
+        jti: { type: string, pattern: '^[A-Za-z0-9_-]{22}$', description: "Issuer-made, 128 random bits." }
+        iat: { type: integer }
+        exp: { type: integer, description: "Absolute, seconds since the epoch. At most iat+120." }
+        env: { $ref: '#/components/schemas/Environment', description: "`mock` if any check came from a mock." }
+        purpose: { $ref: '#/components/schemas/Purpose' }
+        verification_id: { $ref: '#/components/schemas/VerificationId' }
+        txn_id: { type: string }
+        txn_digest: { type: string }
+        nonce: { $ref: '#/components/schemas/Nonce' }
+        method: { $ref: '#/components/schemas/Method' }
+        possession: { const: verified, description: A relying service rejects anything else. }
+        possession_check:
+          type: object
+          additionalProperties: false
+          required: [source, environment, observed_at]
+          properties:
+            code_checked_by: { type: string, enum: [telcoguard, provider], description: Present for code methods. }
+            source: { type: string, maxLength: 64 }
+            environment: { $ref: '#/components/schemas/Environment' }
+            observed_at: { type: string, format: date-time }
+        signals: { $ref: '#/components/schemas/Signals' }
+        decision: { const: allow }
+        decision_source: { type: string, enum: [policy, manual_review] }
+        decision_reasons:
+          type: array
+          items: { $ref: '#/components/schemas/DecisionReason' }
+        policy_version: { type: integer, minimum: 1 }
+        crypto_profile: { const: tg-hybrid-1 }
+    VerifyEvidenceRequest:
+      type: object
+      additionalProperties: false
+      required: [evidence, audience, purpose, transaction, nonce]
+      properties:
+        evidence: { $ref: '#/components/schemas/Evidence' }
+        audience: { $ref: '#/components/schemas/Audience' }
+        purpose: { $ref: '#/components/schemas/Purpose' }
+        transaction: { $ref: '#/components/schemas/Transaction' }
+        nonce: { $ref: '#/components/schemas/Nonce' }
+        accepted_environments:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          default: [production]
+          items: { $ref: '#/components/schemas/Environment' }
+          description: A demo must opt in to `mock` explicitly. A production deployment rejects `mock` regardless.
+    VerifyEvidenceResponse:
+      type: object
+      required: [valid, reasons, signature_status, expiry_status]
+      properties:
+        valid: { type: boolean }
+        signature_status: { type: string, enum: [valid, invalid, not_checked] }
+        expiry_status: { type: string, enum: [current, expired, not_checked] }
+        reasons:
+          type: array
+          items:
+            type: string
+            enum: [malformed, unknown_crypto_profile, signature_set_invalid, unknown_key, key_revoked,
+                   signature_invalid, issuer_mismatch, tenant_mismatch, audience_mismatch, purpose_mismatch,
+                   transaction_mismatch, nonce_mismatch, environment_not_accepted, issued_in_future, expired,
+                   superseded, evidence_blocked, replayed]
+        consumed_at: { type: string, format: date-time }
+        claims:
+          $ref: '#/components/schemas/EvidenceClaims'
+          description: Present only when `valid` is true.
+    Jwk:
+      oneOf:
+        - type: object
+          required: [kty, crv, x, y, kid, alg, use]
+          properties:
+            kty: { const: EC }
+            crv: { const: P-256 }
+            x: { type: string }
+            y: { type: string }
+            kid: { type: string }
+            alg: { const: ES256 }
+            use: { const: sig }
+        - type: object
+          required: [kty, alg, pub, kid, use]
+          properties:
+            kty: { const: AKP }
+            alg: { const: ML-DSA-65 }
+            pub: { type: string }
+            kid: { type: string }
+            use: { const: sig }
+    KeySetDocument:
+      type: object
+      required: [keys, tg_key_sets]
+      properties:
+        keys:
+          type: array
+          items: { $ref: '#/components/schemas/Jwk' }
+        tg_key_sets:
+          type: array
+          items:
+            type: object
+            required: [tg_ks, crypto_profile, es256_kid, mldsa65_kid, status, not_before, not_after]
+            properties:
+              tg_ks: { type: string }
+              crypto_profile: { const: tg-hybrid-1 }
+              es256_kid: { type: string }
+              mldsa65_kid: { type: string }
+              status: { type: string, enum: [next, active, retired, revoked] }
+              not_before: { type: integer }
+              not_after: { type: integer }
