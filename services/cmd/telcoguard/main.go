@@ -74,7 +74,7 @@ func run(ctx context.Context, args []string) error {
 		if err := db.Migrate(ctx, admin); err != nil {
 			return err
 		}
-		if err := audit.Setup(ctx, admin, archive); err != nil {
+		if err := audit.Setup(ctx, archive); err != nil {
 			return fmt.Errorf("audit archive: %w", err)
 		}
 		fmt.Println("schema and audit archive are in place")

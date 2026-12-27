@@ -216,3 +216,29 @@ func TestProcessExportsAndVerifiesTheAuditTrail(t *testing.T) {
 		t.Errorf("%v: %s", err, out)
 	}
 }
+
+// A process that dies between writing the archive and its record leaves the archive ahead, which is no alarm.
+func TestProcessKilledBetweenArchiveAndRecord(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	dying := c.start("export.archived")
+	select {
+	case <-dying.done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the export did not run")
+	}
+	if n := c.one("SELECT count(*)::text FROM tg.audit_marks"); n != "0" {
+		t.Fatalf("%s records written", n)
+	}
+	cmd := exec.CommandContext(t.Context(), binary.path, "audit-verify", "--config", c.config)
+	cmd.Env = append(os.Environ(), "TELCOGUARD_DATABASE_URL="+c.db)
+	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "agree") {
+		t.Errorf("%v: %s", err, out)
+	}
+	if n := c.one("SELECT (count(*) > 0)::text FROM tg.audit_marks"); n != "true" {
+		t.Error("no record after the next export")
+	}
+	if n := c.one("SELECT count(*)::text FROM tg.alarms WHERE kind LIKE 'audit%'"); n != "0" {
+		t.Errorf("%s audit alarms", n)
+	}
+}

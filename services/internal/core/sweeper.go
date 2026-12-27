@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -201,6 +202,9 @@ func (s *Service) Sweep(ctx context.Context) error {
 
 // RunSweeper expires every second and does the retention jobs every minute, until ctx ends.
 func (s *Service) RunSweeper(ctx context.Context) {
+	var trail sync.WaitGroup
+	trail.Go(func() { s.runTrail(ctx) })
+	defer trail.Wait()
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	for n := 0; ; n++ {
@@ -209,7 +213,6 @@ func (s *Service) RunSweeper(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		s.trail(ctx, n)
 		err := s.expire(ctx)
 		if err == nil && n%60 == 0 {
 			err = s.Retain(ctx)

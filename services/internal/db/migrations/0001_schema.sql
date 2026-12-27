@@ -350,6 +350,15 @@ END $$;
 CREATE TRIGGER audit_no_change BEFORE UPDATE OR DELETE ON audit_events
   FOR EACH ROW EXECUTE FUNCTION audit_is_append_only();
 
+-- The newest entry each tenant's trail had in the archive, written by the export only (the roles that serve requests
+-- and sweep cannot). An archive that no longer holds it has been cut.
+CREATE TABLE audit_marks (
+  tenant_id text PRIMARY KEY,
+  seq       bigint NOT NULL,
+  mac       bytea NOT NULL,
+  at        timestamptz NOT NULL DEFAULT clock()
+);
+
 CREATE TABLE outbox (
   outbox_id     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   tenant_id     text NOT NULL,
@@ -546,6 +555,9 @@ GRANT SELECT, DELETE ON oidc_states TO tg_worker;
 GRANT INSERT ON alarms TO tg_worker;
 GRANT SELECT (tenant_id, max_pending_reviews) ON tenants TO tg_worker;  -- to close queue alarms
 GRANT SELECT ON audit_events TO tg_archiver;
+GRANT SELECT, INSERT, UPDATE ON audit_marks TO tg_archiver;
+GRANT SELECT (tenant_id) ON tenants TO tg_archiver;
+GRANT SELECT, DELETE ON audit_marks TO tg_admin;       -- a person clears a record after looking
 GRANT SELECT, UPDATE, DELETE ON verifications, code_sends, evidence_issues, review_cases, review_reasons, outbox,
   idempotency, limit_events, cooldowns, rate_buckets, code_stats, attack_modes, alarms, spend, callback_events,
   subscribers, subscriber_lookups, pairwise_subjects, operator_sessions, oidc_states TO tg_worker;

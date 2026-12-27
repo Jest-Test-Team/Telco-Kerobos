@@ -137,10 +137,17 @@ func TestT16_WhatTheArchiveCannotDetect(t *testing.T) {
 	e.Exec(`INSERT INTO tg.audit_events (tenant_id, actor_type, actor_id, action, target_id)
 		VALUES ($1, 'operator', 'opr_x', 'evidence.blocked', $2)`, e.Tenants[0].TenantID, vid)
 	export(t, e)
-	// the newest entry removed from both
+	// the newest entry removed from both, and the record put back to the entry before it
 	last := "(SELECT max(event_id) FROM audit_events)"
 	inArchive(e, "SET search_path = audit; DELETE FROM events WHERE event_id = "+strings.Replace(last, "audit_events", "events", 1))
 	behind(e, "DELETE FROM tg.audit_events WHERE event_id = (SELECT max(event_id) FROM tg.audit_events)")
+	for _, tenant := range e.Tenants {
+		row := archived(e, "SELECT coalesce((SELECT seq || ' ' || encode(mac, 'hex') FROM audit.events WHERE tenant_id = '"+
+			tenant.TenantID+"' ORDER BY seq DESC LIMIT 1), '')")
+		if seq, mac, ok := strings.Cut(row, " "); ok {
+			e.Exec("UPDATE tg.audit_marks SET seq = $2::bigint, mac = decode($3, 'hex') WHERE tenant_id = $1", tenant.TenantID, seq, mac)
+		}
+	}
 	if got := findings(t, e); got != "" {
 		t.Errorf("the documented limit no longer holds: %s", got)
 	}

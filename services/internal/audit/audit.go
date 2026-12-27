@@ -4,10 +4,14 @@
 // The archive holds one chain per tenant: every entry carries its place and a MAC over itself and the entry before,
 // with a key that is in neither database. The archive login may only add and read.
 //
-// What is found: a row changed or removed on either side, a row slipped into the database behind the exporter, a
-// review case decided without its event. What is not: a change made before the row was exported, the same newest
-// entries removed from both sides, a row that the service or a database administrator inserts in the ordinary way,
-// and anything done by someone who holds the MAC key as well as the archive.
+// The export also keeps, in the service's database, the place and MAC of the newest entry of each tenant, and
+// appends nothing for a tenant whose archive no longer holds that entry.
+//
+// What is found: a row changed or removed on either side, the end of the archive cut off, a row slipped into the
+// database behind the exporter, a review case decided without its event. What is not: a change made before the row
+// was exported, entries removed from both sides by someone who also puts back an older record, a row that the
+// service or a database administrator inserts in the ordinary way, and anything done by someone who holds the MAC
+// key as well as the archive.
 package audit
 
 import (
@@ -34,6 +38,10 @@ const writerLogin = "telcoguard_archive"
 // late is how long after its own time a row may still reach the archive unremarked: identity values are assigned
 // out of commit order.
 const late = 5 * time.Minute
+
+// batch is the most one tenant gets appended in one transaction, so that a backlog is worked off inside the time
+// limit instead of being rolled back again and again.
+const batch = 5000
 
 // Where is the archive's connection, as an administrator: TELCOGUARD_ARCHIVE_DATABASE_URL, or a database beside
 // the service's own, named after it.
@@ -78,18 +86,16 @@ GRANT SELECT, INSERT ON audit.events TO ` + writerLogin + `;
 `
 
 // Setup creates the archive database, its table and the login that may only add and read. It can be run again.
-func Setup(ctx context.Context, admin, archive *pgxpool.Config) error {
-	server, err := pgx.ConnectConfig(ctx, admin.ConnConfig.Copy())
-	if err != nil {
-		return err
-	}
-	defer server.Close(ctx)
-	var pe *pgconn.PgError
-	_, err = server.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{archive.ConnConfig.Database}.Sanitize())
-	if err != nil && !(errors.As(err, &pe) && pe.Code == "42P04") { // already there
-		return err
-	}
+// archive is an administrator's connection to the archive's own server, which need not be the service's.
+func Setup(ctx context.Context, archive *pgxpool.Config) error {
 	conn, err := pgx.ConnectConfig(ctx, archive.ConnConfig.Copy())
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && pe.Code == "3D000" { // no such database yet
+		if err = create(ctx, archive); err != nil {
+			return err
+		}
+		conn, err = pgx.ConnectConfig(ctx, archive.ConnConfig.Copy())
+	}
 	if err != nil {
 		return err
 	}
@@ -105,6 +111,38 @@ func Setup(ctx context.Context, admin, archive *pgxpool.Config) error {
 	}
 }
 
+func create(ctx context.Context, archive *pgxpool.Config) error {
+	c := archive.ConnConfig.Copy()
+	name := c.Database
+	c.Database = "postgres"
+	server, err := pgx.ConnectConfig(ctx, c)
+	if err != nil {
+		return err
+	}
+	defer server.Close(ctx)
+	var pe *pgconn.PgError
+	_, err = server.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize())
+	if errors.As(err, &pe) && pe.Code == "42P04" { // made meanwhile
+		return nil
+	}
+	return err
+}
+
+// ErrPowerful means the archive login could rewrite the archive, so nothing is exported with it.
+var ErrPowerful = errors.New("audit archive: the login can change the archive")
+
+func harmless(ctx context.Context, q querier) error {
+	var powerful bool
+	if err := q.QueryRow(ctx, `SELECT session_user <> $1 OR has_table_privilege('audit.events', 'UPDATE, DELETE, TRUNCATE')`,
+		writerLogin).Scan(&powerful); err != nil {
+		return err
+	}
+	if powerful {
+		return ErrPowerful
+	}
+	return nil
+}
+
 // Open logs in to the archive as the login that may only add and read. When the archive cannot be reached it
 // returns the pool with the error: decisions do not wait for the archive, and the export retries.
 func Open(ctx context.Context, archive *pgxpool.Config) (*pgxpool.Pool, error) {
@@ -114,15 +152,14 @@ func Open(ctx context.Context, archive *pgxpool.Config) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	var powerful bool
-	err = pool.QueryRow(ctx, `SELECT session_user <> $1 OR has_table_privilege('audit.events', 'UPDATE, DELETE, TRUNCATE')`,
-		writerLogin).Scan(&powerful)
-	if err != nil {
-		return pool, fmt.Errorf("audit archive (has migrate run?): %w", err)
-	}
-	if powerful {
+	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	switch err := harmless(wait, pool); {
+	case errors.Is(err, ErrPowerful):
 		pool.Close()
-		return nil, errors.New("audit archive: the login can change the archive")
+		return nil, err
+	case err != nil:
+		return pool, fmt.Errorf("audit archive (has migrate run?): %w", err)
 	}
 	return pool, nil
 }
@@ -133,6 +170,46 @@ type Trail struct {
 	Cases   *pgxpool.Pool // reads review cases (tg_worker)
 	Archive *pgxpool.Pool
 	MAC     func(purpose string, parts ...string) []byte
+	Limit   time.Duration // for one batch of an export; the check gets ten times as long. 30 s when zero.
+	// Archived is called between the archive's commit and the record, where tests end the process.
+	Archived func()
+}
+
+func (t *Trail) limit() time.Duration {
+	if t.Limit > 0 {
+		return t.Limit
+	}
+	return 30 * time.Second
+}
+
+// Mark is the newest entry of one tenant that the export knows to be archived.
+type Mark struct {
+	Tenant string
+	Seq    int64
+	MAC    []byte
+}
+
+// Marks reads the record. It is also written to the log at each check, a third copy.
+func (t *Trail) Marks(ctx context.Context) ([]Mark, error) {
+	rows, err := t.Source.Query(ctx, "SELECT tenant_id, seq, mac FROM tg.audit_marks ORDER BY tenant_id")
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Mark])
+}
+
+type querier interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+// holds says whether the archive still has the recorded entry at its place.
+func holds(ctx context.Context, archive querier, m Mark) (bool, error) {
+	var mac []byte
+	err := archive.QueryRow(ctx, "SELECT mac FROM audit.events WHERE tenant_id=$1 AND seq=$2", m.Tenant, m.Seq).Scan(&mac)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return hmac.Equal(mac, m.MAC), err
 }
 
 type event struct {
@@ -168,12 +245,10 @@ func (t *Trail) link(previous []byte, seq int64, e *event) []byte {
 	return t.MAC("audit-chain", append([]string{hex.EncodeToString(previous), strconv.FormatInt(seq, 10)}, e.parts()...)...)
 }
 
-// newest is the time of the newest archived event, the mark behind which nothing new may appear.
-func newest(ctx context.Context, q interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}) (at time.Time, err error) {
+// newest is the time of a tenant's newest archived event, behind which nothing new may appear.
+func newest(ctx context.Context, q querier, tenant string) (at time.Time, err error) {
 	var found *time.Time
-	if err = q.QueryRow(ctx, "SELECT max(occurred_at) FROM audit.events").Scan(&found); err == nil && found != nil {
+	if err = q.QueryRow(ctx, "SELECT max(occurred_at) FROM audit.events WHERE tenant_id=$1", tenant).Scan(&found); err == nil && found != nil {
 		at = *found
 	}
 	return at, err
@@ -192,65 +267,136 @@ func events(ctx context.Context, pool interface {
 	})
 }
 
-// Export appends what is new, one process at a time. A row older than the mark by more than the trailing window is
-// left out on purpose, and Verify reports it.
+// Export appends what is new, one process at a time, and records where each tenant's chain ends. A row older than
+// its tenant's newest entry by more than the trailing window is left out on purpose, and Verify reports it. A tenant
+// whose archive no longer holds the recorded entry gets an alarm and nothing appended, until a person has cleared it.
 func (t *Trail) Export(ctx context.Context) error {
-	return pgx.BeginFunc(ctx, t.Archive, func(tx pgx.Tx) error {
+	for {
+		limited, cancel := context.WithTimeout(ctx, t.limit())
+		more, err := t.exportBatch(limited)
+		cancel()
+		if err != nil || !more {
+			return err
+		}
+	}
+}
+
+func (t *Trail) exportBatch(ctx context.Context) (more bool, err error) {
+	var marks []Mark
+	var cut []string
+	err = pgx.BeginFunc(ctx, t.Archive, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('audit-export'))"); err != nil {
 			return err
 		}
-		mark, err := newest(ctx, tx)
+		if err := harmless(ctx, tx); err != nil {
+			return err
+		}
+		recorded, err := t.Marks(ctx)
 		if err != nil {
 			return err
 		}
-		since := time.Time{}
-		if !mark.IsZero() {
-			since = mark.Add(-late)
+		known := map[string]Mark{}
+		for _, m := range recorded {
+			known[m.Tenant] = m
 		}
-		old, err := events(ctx, tx, "SELECT "+strings.Replace(columns, "::text", "", 1)+" FROM audit.events WHERE occurred_at >= $1", since)
+		rows, err := t.Source.Query(ctx, "SELECT tenant_id FROM tg.tenants UNION SELECT '*' UNION SELECT tenant_id FROM tg.audit_marks")
 		if err != nil {
 			return err
 		}
-		archived := map[key]bool{}
-		for _, e := range old {
-			archived[e.key()] = true
-		}
-		fresh, err := events(ctx, t.Source, "SELECT "+columns+` FROM tg.audit_events WHERE occurred_at >= $1
-			ORDER BY occurred_at, event_id`, since)
+		tenants, err := pgx.CollectRows(rows, pgx.RowTo[string])
 		if err != nil {
 			return err
 		}
-		type head struct {
-			seq int64
-			mac []byte
-		}
-		heads := map[string]*head{}
-		for _, e := range fresh {
-			if archived[e.key()] {
-				continue
-			}
-			h := heads[e.Tenant]
-			if h == nil {
-				h = &head{}
-				err := tx.QueryRow(ctx, "SELECT seq, mac FROM audit.events WHERE tenant_id=$1 ORDER BY seq DESC LIMIT 1",
-					e.Tenant).Scan(&h.seq, &h.mac)
-				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		for _, tenant := range tenants {
+			if m, ok := known[tenant]; ok {
+				still, err := holds(ctx, tx, m)
+				if err != nil {
 					return err
 				}
-				heads[e.Tenant] = h
+				if !still {
+					cut = append(cut, tenant)
+					continue
+				}
 			}
-			h.seq, h.mac = h.seq+1, t.link(h.mac, h.seq+1, &e)
-			if _, err := tx.Exec(ctx, `INSERT INTO audit.events (tenant_id, event_id, occurred_at, actor_type, actor_id,
-				action, target_id, case_version, detail, seq, mac) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-				e.Tenant, e.ID, e.At, e.ActorType, e.ActorID, e.Action, e.Target, e.Version, e.Detail, h.seq, h.mac); err != nil {
+			head, added, err := t.append(ctx, tx, tenant)
+			if err != nil {
 				return err
+			}
+			more = more || added == batch
+			if head.Seq > 0 {
+				marks = append(marks, head)
 			}
 		}
 		return nil
 	})
+	if err != nil {
+		return false, err
+	}
+	for _, tenant := range cut {
+		if err := t.Alarm(ctx, tenant, "audit_truncated"); err != nil {
+			return false, err
+		}
+	}
+	if t.Archived != nil {
+		t.Archived()
+	}
+	// a process that dies here leaves the archive ahead of the record, which is normal
+	for _, m := range marks {
+		if _, err := t.Source.Exec(ctx, `INSERT INTO tg.audit_marks (tenant_id, seq, mac) VALUES ($1,$2,$3)
+			ON CONFLICT (tenant_id) DO UPDATE SET seq = excluded.seq, mac = excluded.mac, at = tg.clock()
+			WHERE excluded.seq > audit_marks.seq`, m.Tenant, m.Seq, m.MAC); err != nil {
+			return false, err
+		}
+	}
+	return more, nil
 }
 
-// Finding is one thing that does not agree. Kind is changed, removed, unarchived, chain or case_without_event.
+// append adds one tenant's new rows to its chain and returns where the chain then ends.
+func (t *Trail) append(ctx context.Context, tx pgx.Tx, tenant string) (head Mark, added int, err error) {
+	head.Tenant = tenant
+	err = tx.QueryRow(ctx, "SELECT seq, mac FROM audit.events WHERE tenant_id=$1 ORDER BY seq DESC LIMIT 1", tenant).
+		Scan(&head.Seq, &head.MAC)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return head, 0, err
+	}
+	since, err := newest(ctx, tx, tenant)
+	if err != nil {
+		return head, 0, err
+	}
+	if !since.IsZero() {
+		since = since.Add(-late)
+	}
+	old, err := events(ctx, tx, "SELECT "+strings.Replace(columns, "::text", "", 1)+
+		" FROM audit.events WHERE tenant_id = $1 AND occurred_at >= $2", tenant, since)
+	if err != nil {
+		return head, 0, err
+	}
+	archived := map[key]bool{}
+	for _, e := range old {
+		archived[e.key()] = true
+	}
+	fresh, err := events(ctx, t.Source, "SELECT "+columns+` FROM tg.audit_events WHERE tenant_id = $1 AND occurred_at >= $2
+		ORDER BY occurred_at, event_id LIMIT $3`, tenant, since, len(old)+batch)
+	if err != nil {
+		return head, 0, err
+	}
+	for _, e := range fresh {
+		if archived[e.key()] || added == batch {
+			continue
+		}
+		added++
+		head.Seq, head.MAC = head.Seq+1, t.link(head.MAC, head.Seq+1, &e)
+		if _, err := tx.Exec(ctx, `INSERT INTO audit.events (tenant_id, event_id, occurred_at, actor_type, actor_id,
+			action, target_id, case_version, detail, seq, mac) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+			e.Tenant, e.ID, e.At, e.ActorType, e.ActorID, e.Action, e.Target, e.Version, e.Detail, head.Seq, head.MAC); err != nil {
+			return head, 0, err
+		}
+	}
+	return head, added, nil
+}
+
+// Finding is one thing that does not agree. Kind is changed, removed, unarchived, chain, truncated or
+// case_without_event.
 type Finding struct {
 	Tenant, Kind, Ref string
 }
@@ -273,14 +419,28 @@ func (t *Trail) Verify(ctx context.Context) ([]Finding, error) {
 		return nil, err
 	}
 	tenants = append(tenants, more...)
-	slices.Sort(tenants)
-	mark, err := newest(ctx, t.Archive)
+	var found []Finding
+	recorded, err := t.Marks(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var found []Finding
+	for _, m := range recorded {
+		tenants = append(tenants, m.Tenant)
+		still, err := holds(ctx, t.Archive, m)
+		if err != nil {
+			return nil, err
+		}
+		if !still {
+			found = append(found, Finding{m.Tenant, "truncated", fmt.Sprintf("entry %d", m.Seq)})
+		}
+	}
+	slices.Sort(tenants)
 	for _, tenant := range slices.Compact(tenants) {
-		// ponytail: one tenant's whole trail in memory; page by sequence when a tenant outgrows that
+		mark, err := newest(ctx, t.Archive, tenant)
+		if err != nil {
+			return nil, err
+		}
+		// One tenant's whole trail, from the database and from the archive, is held in memory while it is compared.
 		type entry struct {
 			event
 			seq int64
@@ -363,4 +523,11 @@ func (t *Trail) Check(ctx context.Context) ([]Finding, error) {
 		}
 	}
 	return found, err
+}
+
+// CheckWithin is Check with its time limit.
+func (t *Trail) CheckWithin(ctx context.Context) ([]Finding, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*t.limit())
+	defer cancel()
+	return t.Check(ctx)
 }

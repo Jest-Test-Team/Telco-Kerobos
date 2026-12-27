@@ -129,7 +129,7 @@ func Database(t testing.TB) *pgxpool.Config {
 		_ = exec(context.Background(), admin, "DROP DATABASE IF EXISTS "+name+"_audit WITH (FORCE)")
 	})
 	cfg := named(admin, name)
-	if err := audit.Setup(ctx, admin, named(admin, name+"_audit")); err != nil {
+	if err := audit.Setup(ctx, named(admin, name+"_audit")); err != nil {
 		t.Fatal(err)
 	}
 	return cfg

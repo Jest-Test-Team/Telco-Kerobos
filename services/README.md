@@ -144,10 +144,21 @@ compared with the archive and every review case with its event. A disagreement i
 open until a person closes it; 5 minutes without a successful export is `audit_lag`. Decisions do not wait for the
 archive.
 
-**Not detected:** a change made before a row was exported (up to about 10 seconds, longer while the archive is
-away); the same newest entries removed from both sides; a row the service or a database administrator adds in the
-ordinary way, where it contradicts no review case; anything by someone who holds the MAC key and can write the
-archive. In this demonstration one PostgreSQL superuser owns both databases: **separate administration of the
+The export also keeps each tenant's newest place and MAC in the service's database (`tg.audit_marks`, which the
+roles that serve requests and sweep cannot write), and each daily check writes them to the log, a third copy. An
+archive that no longer holds the recorded entry is an alarm `audit_truncated`, and nothing is appended for that
+tenant: the exporter never signs again what was cut off. **To clear it:** find out what happened (compare the
+archive with `audit mark` log lines and backups), then as `tg_admin` delete that tenant's row in `tg.audit_marks`
+and set `cleared_at` on the alarm. The export then continues from what the archive still holds, so rows that were
+cut and are still in the database are archived as they are now; entries gone from both stay gone.
+
+One export has a 30 s limit per batch of 5,000 rows and runs beside the sweeper, so a silent archive holds up
+neither expiry nor alarms. It does not export with a login that can change the archive.
+
+**Not detected:** a change made before a row was first exported (up to about 10 seconds, longer while the archive
+is away); entries removed from both sides by someone who also puts back an older record in `tg.audit_marks`; a row
+the service or a database administrator adds in the ordinary way, where it contradicts no review case; anything by
+someone who holds the MAC key and can write the archive and the record. In this demonstration one PostgreSQL superuser owns both databases: **separate administration of the
 archive is a matter of deployment and is not shown here.**
 
 ## Limits and tenants
@@ -198,6 +209,8 @@ Also not built or not covered:
 - Administration of cooldowns, caps, prices and operators other than by SQL; delivery of review events (written,
   not consumed).
 - Real identity providers and real multi-factor sign-in; a second reviewer for one case.
+- The daily check holds one tenant's whole trail in memory: 200,000 events took 1.5 s and about 180 MB more heap
+  here. It is not paged.
 - Dropping old audit partitions (they are only created ahead), object lock on the archive.
 - `resend_available_at` reflects this verification's sends only; another verification of the same number can make
   the send answer 429 with a later time.
