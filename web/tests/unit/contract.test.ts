@@ -79,8 +79,6 @@ describe('the stand-in answers as the contract says', () => {
     c.standIn.advance(61)
     c.send(first, 'voice')
     c.standIn.advance(61)
-    c.send(first)
-    c.standIn.advance(61)
     c.send(first) // no sends left
     c.standIn.advance(5 * 60)
     c.otp(first, codeOf(c.standIn, first)) // code expired
@@ -111,6 +109,25 @@ describe('the stand-in answers as the contract says', () => {
       '404 not_found', '409 invalid_state', '429 rate_limited', '422 code_incorrect', '409 send_limit_reached',
       '409 code_expired', '410 verification_expired', '409 attempts_exhausted', '200 failed', '200 expired', '200 denied',
     ]))
+  })
+
+  test.each(['sms', 'voice'])('after a text and then a %s, no send is offered and a late one is refused', (second) => {
+    const c = client()
+    const v = id(c.start('network_unavailable'))
+    expect((c.send(v).body as { next_actions: string[] }).next_actions).toEqual(['submit_code', 'resend_code', 'send_voice', 'restart'])
+    c.standIn.advance(61)
+    expect((c.send(v, second).body as { next_actions: string[] }).next_actions).toEqual(['submit_code', 'restart'])
+    for (const channel of ['sms', 'voice']) {
+      // At once and after the 60 s wait alike: waiting does not help, so no retry time.
+      for (const wait of [0, 61]) {
+        c.standIn.advance(wait)
+        const late = c.send(v, channel)
+        expect(late.status).toBe(409)
+        expect(late.body).toMatchObject({ code: 'send_limit_reached' })
+        expect(late.body).not.toHaveProperty('retry_after_seconds')
+      }
+    }
+    expect((c.otp(v, codeOf(c.standIn, v)).body as { status: string }).status).toBe('verified')
   })
 
   test('number errors and idempotency', () => {

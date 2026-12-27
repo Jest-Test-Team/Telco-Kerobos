@@ -36,6 +36,8 @@ export interface Record_ {
   messages: { channel: Channel; code: string; sentAt: number; superseded: boolean }[]
 }
 
+/** Sends per verification, text and call together (contract, "Rate limits"). */
+const MAX_SENDS = 2
 const FINAL = new Set(['verified', 'approved', 'denied', 'failed', 'expired', 'unavailable'])
 // `network_not_confirmed` reports another number, and after that a right code leads at best to review.
 const REVIEW_SCENARIOS = new Set([
@@ -204,7 +206,7 @@ export class StandIn {
     if (channel !== 'sms' && channel !== 'voice') return problem(400, 'invalid_request')
     if (record.status === 'expired') return problem(410, 'verification_expired')
     if (record.status !== 'code_available' && record.status !== 'code_sent') return problem(409, 'invalid_state')
-    if (record.sends >= 3) return problem(409, 'send_limit_reached')
+    if (record.sends >= MAX_SENDS) return problem(409, 'send_limit_reached')
     const now = this.now()
     if (record.code && now < record.code.resendAt) {
       return problem(429, 'rate_limited', {
@@ -230,7 +232,7 @@ export class StandIn {
       attempts: 5,
     }
     const other = channel === 'sms' ? 'send_voice' : 'send_sms'
-    record.nextActions = record.sends >= 3 ? ['submit_code', 'restart'] : ['submit_code', 'resend_code', other, 'restart']
+    record.nextActions = record.sends >= MAX_SENDS ? ['submit_code', 'restart'] : ['submit_code', 'resend_code', other, 'restart']
     return { status: 200, body: this.view(record) }
   }
 
