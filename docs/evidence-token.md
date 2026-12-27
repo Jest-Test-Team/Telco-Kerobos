@@ -131,19 +131,46 @@ digest, and keep low-entropy personal data out of it: anyone holding the token c
 A relying service verifies offline with published keys, or calls `POST /v1/evidence/verify`. Either way, in this
 order, stopping at the first failure in steps 1 to 6:
 
-1. **Size and shape.** At most 16 kB; exactly the members in section 2; two signatures. Else `malformed`.
+1. **Size and form.** At most 16 kB; exactly the members in section 2, none repeated; two signatures; and each of
+   the five values (the payload, both headers, both signatures) is non-empty base64url without padding: no
+   character outside `A-Z a-z 0-9 - _` (line breaks and spaces included), and the unused bits of the last
+   character zero. Else `malformed`. All of this comes before any signature work. Online verify answers a fault
+   inside a JSON object given as `evidence` with `200` and `reasons: [malformed]`; a fault in the request around
+   it (a repeated member of the request, `evidence` missing or not an object) is `400 invalid_request`.
 2. **Headers.** Decode both. Only the members in 2.1, with exactly those values. `tg_profile` is in the
    verifier's own allow-list, else `unknown_crypto_profile`. Both carry the same `tg_ks`. The two `alg` values
    are `{ES256, ML-DSA-65}`, else `signature_set_invalid`.
+   The faults of this step and step 2, and their reasons:
+
+   | Fault | Reason |
+   |---|---|
+   | A signature removed or added; a value empty or not base64url as above | `malformed` (step 1) |
+   | A header that is not a JSON object, or repeats a member | `malformed` |
+   | `tg_profile` a string other than `tg-hybrid-1` (looked at before the other members) | `unknown_crypto_profile` |
+   | `tg_profile` missing or not a string; an unknown member; a member of the wrong type; `typ` other than `tg-evidence+jws`; `tg_ks` missing or empty; `crit` other than `["tg_profile","tg_ks"]` | `malformed` |
+   | The headers name different `tg_ks`; the `alg` values are not one `ES256` and one `ML-DSA-65` (a repeated signature, a changed or missing `alg`) | `signature_set_invalid` |
+   | `kid` missing or not the one the key set names (step 3) | `unknown_key` |
+
+   The first header is examined completely before the second.
+
 3. **Keys.** Look up `tg_ks` in the cached set from the **configured** issuer. Its `es256_kid` and
    `mldsa65_kid` must equal the two headers' `kid`s. The algorithm comes from the key, and must equal `alg`.
    Else `unknown_key`.
-4. **Key status.** `active` or `retired`, not `revoked` or `next`; `iat` within `not_before`..`not_after`; the
-   status information is at most 60 s old. Else `key_revoked` or `unknown_key`.
+4. **Key status.** `active` or `retired`, not `revoked` or `next`; the status information is at most 60 s old.
+   Else `key_revoked` or `unknown_key`. The key set's `not_before`..`not_after` window needs `iat`, so it is
+   checked after step 6, once the payload is decoded; outside it: `unknown_key`.
 5. **Both signatures** over their exact signing inputs. Else `signature_invalid`.
-6. **Decode the payload** and check it against the `EvidenceClaims` schema, rejecting unknown claims.
+6. **Decode the payload** and check it against the `EvidenceClaims` schema, rejecting unknown claims. Else
+   `malformed` (with `signature_status: valid`): not a JSON object, a repeated or unknown member at any depth, a
+   member of the wrong type, a required claim missing, `possession`, `decision`, `decision_source` or
+   `crypto_profile` outside its values, or `exp - iat` over 120. The TelcoGuard verifier checks these and the
+   alphabet of `sub`, `jti`, `nonce` and `txn_digest`; it does not check every other pattern and enum of the
+   schema, which only the holder of a signing key could break.
 7. **Context**, each compared with the verifier's own trusted state, never with values read from the token:
    `iss`, `tid`, `aud`, `purpose`, `txn_id` and `txn_digest` (recomputed from the pending action), `nonce`.
+   A relying service gets its issuer and tenant id out of band when it is onboarded, and never takes them from a
+   token or from the key document. It should also compare `verification_id` with the one stored with its pending
+   action: a recommended extra check of its own, since online verify takes no such input.
 8. **Environment.** A production verifier accepts only `env: production`, and every `environment` inside
    `possession_check` and `signals` must also be `production`. Mock evidence is rejected.
 9. **Time.** `exp - iat <= 120`; `iat <= now + 10 s`; `now < exp + 10 s`.
@@ -189,7 +216,8 @@ reports `already_consumed: true`.
 
 - The verifier's allow-list of profiles is local configuration. A token cannot choose what is acceptable.
 - A profile fixes both algorithms. There is no negotiation and no "either signature" mode.
-- Removing a signature, adding one, or changing an `alg` fails in step 2.
+- Removing a signature or adding one fails in step 1 (`malformed`). Repeating one in place of the other, or
+  changing an `alg`, fails in step 2 (`signature_set_invalid`).
 - A new algorithm pair is a new profile name. Verifiers add it, issuers switch, then verifiers remove the old one.
 - Keys are bound to one algorithm, one profile, one environment and this one function.
 

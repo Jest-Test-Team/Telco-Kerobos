@@ -204,7 +204,10 @@ sequenceDiagram
   W->>R: begin pretend payment
   R->>R: create pending action and txn digest
   R-->>W: transaction
-  W->>C: start and complete verification with that transaction
+  W->>C: start the verification with that transaction
+  W->>R: verification_id
+  R->>R: store it with the pending action
+  W->>C: complete the verification
   W->>R: finish (verification_id)
   R->>C: get result
   R->>R: store a fresh nonce on the action
@@ -220,6 +223,13 @@ sequenceDiagram
   R-->>W: offline result, online result, action done or not
 ```
 
+The relying service stores the `verification_id` with its own pending action when the verification is created,
+and accepts no other for that action: a result does not say which transaction it belongs to, and no field is
+added for that. Issue also refuses a wrong transaction with `422 transaction_mismatch`.
+
+A relying service whose offline check fails stops there; it need not call online verify, and doing so would spend
+a token it has already refused. The demo calls both only to show both results.
+
 It shows both results side by side. The offline check proves what was signed and for which action; only the
 online check sees `superseded` and `evidence_blocked`; only the local transaction makes the action happen once
 (evidence spec §4.2 lists each guarantee and what offline-only loses). The online call has a 2 s timeout and no
@@ -230,8 +240,9 @@ evidence. If the local commit fails after the online check consumed the token, t
 |---|---|
 | `manual_review` | waits and polls the result; issues nothing |
 | `denied`, `failed`, `expired`, `unavailable` | drops the pending action |
-| issue answers `503` | retries the same request until `collect_by` |
+| issue answers `503` | a few quick tries, then keeps the action pending and lets the caller come back until `collect_by` |
 | `evidence_blocked`, `observations_stale`, `transaction_expired` | drops the action and asks the person to start again |
+| issue answers `409 evidence_not_available`: a fourth issue for the verification, or one after its evidence was consumed | drops the action and asks the person to start again |
 
 ## 5. Policy
 
