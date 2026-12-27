@@ -4,6 +4,7 @@ package core
 // changes nothing.
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -240,23 +242,118 @@ func (c cursor) String() *string {
 var statuses = []string{"checking_network", "code_available", "code_sent", "verified", "approved", "manual_review",
 	"denied", "failed", "expired", "unavailable"}
 
-// listRows gives each verification its place: (grp, k, id) ascending. Newest first counts time backwards; longest
-// waiting puts the cases still waiting first, the oldest of them on top, then the rest newest first. A status is
-// the one a reader would be shown, also before the sweeper has written it.
-const listRows = `WITH t AS (SELECT tg.clock() AS now), r AS (
-	SELECT v.verification_id AS id, v.created_at,
-		c.state = 'pending' AND c.expires_at > t.now AS waiting, c.requested_at,
-		CASE WHEN v.status IN ('checking_network','code_available','code_sent') AND v.expires_at <= t.now THEN 'expired'
-		     WHEN v.status = 'manual_review' AND c.state = 'pending' AND c.expires_at <= t.now THEN 'expired'
-		     ELSE v.status END AS status
-	FROM t, tg.verifications v LEFT JOIN tg.review_cases c USING (tenant_id, verification_id)
-	WHERE v.tenant_id = $1),
-p AS (SELECT id,
-	CASE WHEN $2 = 'longest_waiting' AND waiting THEN 0 ELSE 1 END AS grp,
-	CASE WHEN $2 = 'longest_waiting' AND waiting THEN (extract(epoch FROM requested_at) * 1000000)::bigint
-	     ELSE -(extract(epoch FROM created_at) * 1000000)::bigint END AS k
-	FROM r WHERE ($3 = '' OR status = $3) AND (NOT $4 OR coalesce(waiting, false)))
-SELECT grp, k, id FROM p `
+// The list is ordered by (group, key, id), ascending. Newest first counts creation time backwards, all in group 1;
+// longest waiting puts the cases still waiting in group 0 by the time they were queued, then the rest newest first.
+func place(a, b cursor) int {
+	return cmp.Or(cmp.Compare(a.Group, b.Group), cmp.Compare(a.Key, b.Key), strings.Compare(a.ID, b.ID))
+}
+
+type waitingCase struct {
+	ID                 string
+	Requested, Created time.Time
+}
+
+// waitingCases are the tenant's pending cases that have not run out, at most its queue cap, from q_review_queue.
+func waitingCases(ctx context.Context, tx pgx.Tx, tenant string, at time.Time) ([]waitingCase, error) {
+	rows, err := tx.Query(ctx, `SELECT c.verification_id, c.requested_at, v.created_at FROM tg.review_cases c
+		JOIN tg.verifications v USING (tenant_id, verification_id)
+		WHERE c.tenant_id = $1 AND c.state = 'pending' AND c.expires_at > $2`, tenant, at)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[waitingCase])
+}
+
+// latest reads q_latest_verification newest first (or, going back, oldest first) from a place until it has n rows,
+// leaving out skip. A status is the one a reader would be shown, also before the sweeper has written it; it has no
+// index, so the scan goes on until n rows match or the tenant's verifications end.
+func latest(ctx context.Context, tx pgx.Tx, tenant, status string, at time.Time, skip []string, from *cursor,
+	back bool, n int) ([]cursor, error) {
+	args := []any{tenant, n}
+	arg := func(v any) string { args = append(args, v); return "$" + strconv.Itoa(len(args)) }
+	q := `SELECT v.verification_id, v.created_at FROM tg.verifications v WHERE v.tenant_id = $1`
+	if from != nil {
+		// the range on created_at is what the index is entered by
+		t, id := arg(time.UnixMicro(-from.Key).UTC()), arg(from.ID)
+		past, side := "<", ">"
+		if back {
+			past, side = ">", "<"
+		}
+		q += fmt.Sprintf(" AND v.created_at %[1]s= %[3]s AND (v.created_at %[1]s %[3]s OR v.verification_id %[2]s %[4]s)", past, side, t, id)
+	}
+	if len(skip) > 0 {
+		q += " AND v.verification_id <> ALL(" + arg(skip) + ")"
+	}
+	if status != "" {
+		now := arg(at)
+		q += fmt.Sprintf(` AND CASE WHEN v.status IN ('checking_network','code_available','code_sent') AND v.expires_at <= %[1]s
+			THEN 'expired' WHEN v.status = 'manual_review' AND EXISTS (SELECT 1 FROM tg.review_cases c
+			WHERE c.tenant_id = v.tenant_id AND c.verification_id = v.verification_id AND c.state = 'pending'
+			AND c.expires_at <= %[1]s) THEN 'expired' ELSE v.status END = %[2]s`, now, arg(status))
+	}
+	if back {
+		q += " ORDER BY v.created_at, v.verification_id DESC LIMIT $2"
+	} else {
+		q += " ORDER BY v.created_at DESC, v.verification_id LIMIT $2"
+	}
+	rows, err := tx.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	var out []cursor
+	var id string
+	var created time.Time
+	_, err = pgx.ForEachRow(rows, []any{&id, &created}, func() error {
+		out = append(out, cursor{Group: 1, Key: -created.UnixMicro(), ID: id})
+		return nil
+	})
+	return out, err
+}
+
+// pick returns up to n places after from in the list's order, or before it going back, nearest first. The waiting
+// cases are few and known; the rest is read in order, only as far as needed.
+func pick(ctx context.Context, tx pgx.Tx, tenant string, q ListQuery, at time.Time, waiting []waitingCase,
+	from *cursor, n int) ([]cursor, error) {
+	back := from != nil && from.Back
+	// Which cases come from the queue: all that are asked for when only waiting ones can match, and the first group
+	// of longest waiting. Only a waiting case is shown as manual_review.
+	onlyWaiting := q.Pending || q.Status == "manual_review"
+	first := q.Sort == "longest_waiting"
+	var out []cursor
+	var skip []string
+	for _, w := range waiting {
+		c := cursor{Group: 1, Key: -w.Created.UnixMicro(), ID: w.ID}
+		if first {
+			c.Group, c.Key = 0, w.Requested.UnixMicro()
+			skip = append(skip, w.ID)
+		}
+		if (onlyWaiting || first) && (q.Status == "" || q.Status == "manual_review") &&
+			(from == nil || back && place(c, *from) < 0 || !back && place(c, *from) > 0) {
+			out = append(out, c)
+		}
+	}
+	if !onlyWaiting {
+		at1 := from // the place inside group 1
+		if from != nil && from.Group == 0 {
+			at1 = nil
+		}
+		// going back from the first group there is nothing of the second before it
+		if !(back && from.Group == 0) {
+			rest, err := latest(ctx, tx, tenant, q.Status, at, skip, at1, back, n)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, rest...)
+		}
+	}
+	slices.SortFunc(out, func(a, b cursor) int {
+		if back {
+			return place(b, a)
+		}
+		return place(a, b)
+	})
+	return out[:min(n, len(out))], nil
+}
 
 // List is one page of the operator's tenant.
 func (s *Service) List(ctx context.Context, o *Operator, q ListQuery) (*Page, error) {
@@ -281,25 +378,15 @@ func (s *Service) List(ctx context.Context, o *Operator, q ListQuery) (*Page, er
 	}
 	page := &Page{Items: []*OperatorView{}, ProviderMode: "mock"}
 	err := s.tx(ctx, o.TenantID, func(tx pgx.Tx) error {
-		query, args := listRows, []any{o.TenantID, q.Sort, q.Status, q.Pending, q.Limit + 1}
-		order := "ORDER BY grp, k, id"
-		if from != nil {
-			compare := ">"
-			if from.Back {
-				compare, order = "<", "ORDER BY grp DESC, k DESC, id DESC"
-			}
-			query += fmt.Sprintf("WHERE (grp, k, id) %s ($6::int, $7::bigint, $8::text) ", compare)
-			args = append(args, from.Group, from.Key, from.ID)
-		}
-		rows, err := tx.Query(ctx, query+order+" LIMIT $5", args...)
+		at, err := now(ctx, tx)
 		if err != nil {
 			return err
 		}
-		found, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (c cursor, err error) {
-			c.Sort = q.Sort
-			err = r.Scan(&c.Group, &c.Key, &c.ID)
-			return c, err
-		})
+		waiting, err := waitingCases(ctx, tx, o.TenantID, at)
+		if err != nil {
+			return err
+		}
+		found, err := pick(ctx, tx, o.TenantID, q, at, waiting, from, q.Limit+1)
 		if err != nil {
 			return err
 		}
@@ -312,7 +399,8 @@ func (s *Service) List(ctx context.Context, o *Operator, q ListQuery) (*Page, er
 			slices.Reverse(found)
 		}
 		page.Items = page.Items[:0]
-		for _, row := range found {
+		for i, row := range found {
+			found[i].Sort = q.Sort
 			item, err := operatorView(ctx, tx, o, row.ID, false)
 			if err != nil {
 				return err
@@ -330,12 +418,10 @@ func (s *Service) List(ctx context.Context, o *Operator, q ListQuery) (*Page, er
 				page.PreviousCursor = before.String()
 			}
 		}
-		return tx.QueryRow(ctx, `SELECT tg.clock(), t.max_pending_reviews, (SELECT count(*) FROM tg.review_cases c
-			WHERE c.tenant_id = t.tenant_id AND c.state = 'pending' AND c.expires_at > tg.clock())
-			FROM tg.tenants t WHERE t.tenant_id = $1`, o.TenantID).
-			Scan(&page.ServerTime, &page.PendingLimit, &page.PendingCount)
+		page.ServerTime, page.PendingCount = at, len(waiting)
+		return tx.QueryRow(ctx, "SELECT max_pending_reviews FROM tg.tenants WHERE tenant_id = $1", o.TenantID).
+			Scan(&page.PendingLimit)
 	})
-	page.ServerTime = page.ServerTime.UTC()
 	return page, err
 }
 
