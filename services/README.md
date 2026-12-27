@@ -24,6 +24,9 @@ scripts/pg-stop.sh                       # when done; deletes the data (--keep k
   `verifications:read`, `demo:inbox`), `relying` for the demo relying service (`results:read`, `evidence:issue`,
   `evidence:verify`), and for the tests `full` (every tenant scope) and `no-results` (all but `results:read`). Running it again replaces the keys and the file. It takes `--config` too, and
   `base_url` follows `listen` there.
+- Support references have had a new form since phase 3 (never more than five digits in a row, contract
+  `SupportReference`). There is no migration: **recreate an older demo database** (`scripts/pg-stop.sh`, delete
+  `.local/`, start again).
 - `.local/keys/` holds the generated master and signing keys. Delete `.local/` only together with the database.
 - `TELCOGUARD_DATABASE_URL` is the administrator URL, used by `migrate` and `demo-seed`. `serve` derives two
   restricted logins from it (`telcoguard_app`, under row-level security, and `telcoguard_worker`) and refuses to
@@ -156,7 +159,8 @@ Also not built or not covered:
 | `google.golang.org/protobuf` | BSD-3-Clause | needed by `phonenumbers` |
 | `go.yaml.in/yaml/v3` | MIT and Apache-2.0 | deployment file; reading the contract in tests |
 | `github.com/santhosh-tekuri/jsonschema/v6` | Apache-2.0 | tests only: responses against `openapi.yaml` |
-| `golang.org/x/text`, `golang.org/x/sync` | BSD-3-Clause | indirect |
+| `golang.org/x/text` | BSD-3-Clause | Unicode form NFKC for operator reasons |
+| `golang.org/x/sync` | BSD-3-Clause | indirect |
 
 Signatures use the standard library (`crypto/ecdsa`, `crypto/mldsa`).
 

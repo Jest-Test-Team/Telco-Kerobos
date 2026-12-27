@@ -231,6 +231,11 @@ info:
     | fresh login asked for, `auth_time` too old | `401 reauth_required` |
     | genuine sign-in, but not a provisioned and active operator, or assurance level too low | `403 forbidden` (one body for all) |
 
+    **Changes during a session.** Tenant, role and whether the account is active are read on every request. When an
+    operator is disabled, all their sessions end at once: every call, `getOperatorSession` included, answers
+    `401 unauthorized`. When an operator's role is lowered, the session stays: `getOperatorSession` shows the new
+    permissions (so it never answers `403`), and a decision or a block answers `403 forbidden`.
+
     **Activity.** A session ends after 15 minutes without activity or 8 hours in all. Operator reads count as
     activity except those sent with `TG-Background-Refresh: true`, so an unattended page that polls signs out.
     Signing out twice answers `401` the second time and records nothing.
@@ -913,7 +918,8 @@ paths:
         Exchanges the code at the provider and validates the ID token (issuer, audience, signature, nonce, expiry,
         `auth_time`, `acr`). The `(issuer, subject)` must match a provisioned, active operator. Sessions are opaque,
         stored only as a hash, 15 minutes idle and 8 hours absolute. Answers follow the sign-in table in the
-        introduction.
+        introduction. A used, expired or unknown `state` is answered exactly like a failed check, on purpose: the
+        answer tells an attacker nothing about which it was.
       security: []
       requestBody:
         required: true
@@ -934,7 +940,7 @@ paths:
               schema: { $ref: '#/components/schemas/OperatorSession' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401':
-          description: "`unauthorized`."
+          description: "`unauthorized` (the `state`, the code or the ID token) or `reauth_required` (a fresh sign-in was asked for and `auth_time` is too old)."
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -1039,8 +1045,10 @@ paths:
           description: Provider outages appear as signals in state `unavailable`.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/OperatorVerification' }
+              schema: { $ref: '#/components/schemas/OperatorVerificationDetail' }
               examples:
+                pending:
+                  value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "status": "manual_review", "purpose": "transaction", "audience": "routekit", "phone_masked": "+44 ••••••• 123", "method": "sms_otp", "possession": "verified", "system_decision": "manual_review", "decision": "manual_review", "decision_reasons": ["sim_swap_unavailable", "network_number_mismatch_not_checked"], "policy_version": 1, "created_at": "2026-12-27T10:00:00Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "evidence": {"state": "not_issued", "not_issued_reason": "awaiting_review"}, "signals": {"sim_swap": {"state": "unavailable", "reason": "timeout", "source": "mock-camara", "environment": "mock", "observed_at": "2026-12-27T10:00:05Z", "window_hours": 240}, "network_number_mismatch": {"state": "not_checked", "reason": "not_requested"}}, "server_time": "2026-12-27T10:01:00Z", "review": {"state": "pending", "version": 1, "requested_at": "2026-12-27T10:00:40Z", "expires_at": "2026-12-27T10:20:40Z", "required_approvals": 1, "allowed_actions": ["approve", "reject"], "required_gaps": ["sim_swap", "network_number_mismatch"], "history": [{"id": "h1", "actor": {"type": "system"}, "decision": "sent_to_review", "decided_at": "2026-12-27T10:00:40Z", "reason_codes": ["sim_swap_unavailable"]}]}}
                 approved:
                   value: {"verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f", "status": "approved", "purpose": "transaction", "audience": "routekit", "phone_masked": "+44 ••••••• 123", "method": "sms_otp", "possession": "verified", "system_decision": "manual_review", "decision": "allow", "decision_reasons": ["sim_swap_unavailable", "network_number_mismatch_not_checked", "review_approved"], "policy_version": 1, "created_at": "2026-12-27T10:00:00Z", "completed_at": "2026-12-27T10:04:00Z", "support_reference": "TG-7F3K2Q", "provider_mode": "mock", "evidence": {"state": "not_issued", "not_issued_reason": "not_requested", "collect_by": "2026-12-27T10:30:00Z"}, "signals": {"sim_swap": {"state": "unavailable", "reason": "timeout", "source": "mock-camara", "environment": "mock", "observed_at": "2026-12-27T10:00:05Z", "window_hours": 240}, "network_number_mismatch": {"state": "not_checked", "reason": "not_requested"}}, "server_time": "2026-12-27T10:21:00Z", "review": {"state": "approved", "version": 2, "expires_at": "2026-12-27T10:20:40Z", "required_approvals": 1, "allowed_actions": ["block_evidence"], "history": [{"id": "h2", "actor": {"type": "operator", "id": "opr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "display_name": "Test Reviewer A"}, "decision": "approved", "decided_at": "2026-12-27T10:04:00Z", "reason": "Customer confirmed by the support desk", "acknowledged_gaps": ["sim_swap", "network_number_mismatch"]}]}}
                 rejected:
@@ -1094,7 +1102,7 @@ paths:
             Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/OperatorVerification' }
+              schema: { $ref: '#/components/schemas/OperatorVerificationDetail' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401':
           description: "`unauthorized` or `reauth_required`."
@@ -1188,11 +1196,13 @@ paths:
                   already_consumed: { type: boolean }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401':
-          description: "`unauthorized`."
+          description: "`unauthorized` (no live session) or `reauth_required` (the sign-in is older than 5 minutes)."
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
               examples:
+                unauthorized:
+                  value: {"type": "https://telcoguard.example/problems/unauthorized", "title": "Unauthorized", "status": 401, "code": "unauthorized", "request_id": "req_0197f3a2"}
                 reauth_required:
                   value: {"type": "https://telcoguard.example/problems/reauth_required", "title": "Reauth required", "status": 401, "code": "reauth_required", "request_id": "req_0197f3a2"}
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1203,10 +1213,15 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '422':
-          description: "`reason_invalid` or `idempotency_mismatch`."
+          description: "`reason_required`, `reason_invalid` or `idempotency_mismatch`."
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                reason_required:
+                  value: {"type": "https://telcoguard.example/problems/reason_required", "title": "Reason required", "status": 422, "code": "reason_required", "request_id": "req_0197f3a2"}
+                reason_invalid:
+                  value: {"type": "https://telcoguard.example/problems/reason_invalid", "title": "Reason invalid", "status": 422, "code": "reason_invalid", "request_id": "req_0197f3a2"}
         '429': { $ref: '#/components/responses/RateLimited' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
@@ -1588,6 +1603,11 @@ components:
     DecisionSource:
       type: string
       enum: [policy, manual_review, review_timeout]
+    SupportReference:
+      type: string
+      pattern: '^TG-[0-9A-Z]{6,12}$'
+      not: { pattern: '[0-9]{6}' }
+      description: "For people to quote. Never more than 5 digits in a row, so it cannot be taken for a number or a code."
     OperatorId:
       type: string
       pattern: '^opr_[0-9a-f]{32}$'
@@ -1600,8 +1620,19 @@ components:
       minLength: 5
       maxLength: 200
       description: |
-        No personal data. Rejected (`reason_invalid`) if it contains 6 or more digits (ignoring spaces and
-        punctuation) or an `@`. The filter is a guard, not a guarantee.
+        No personal data. The answer to a `reason`, on every route that takes one:
+
+        | Given | Answer |
+        |---|---|
+        | missing, `null`, empty or only spaces | `422 reason_required` |
+        | not a string | `400 invalid_request` |
+        | shorter than 5 or longer than 200 characters after trimming; a run of 6 or more digits; an `@` | `422 reason_invalid` |
+
+        Characters are Unicode code points. Digits are any decimal digits, full-width ones included (the text is
+        read in Unicode form NFKC, so a full-width `@` counts too). A run is consecutive digits: spaces,
+        punctuation, symbols and invisible control characters between them do not break it, a letter (Chinese
+        characters included) does. A NUL character is `reason_invalid`. The trimmed text is what is kept. Shared
+        examples: `docs/examples/review-reasons.json`. The filter is a guard, not a guarantee.
     Gap:
       type: string
       enum: [sim_swap, network_number_mismatch, no_risk_checks]
@@ -1649,7 +1680,10 @@ components:
           items: { $ref: '#/components/schemas/Gap' }
         decided_at: { type: string, format: date-time }
     OperatorVerification:
-      description: "Operator-only. List items omit `signals`, `network_check` and `review.history`."
+      description: |
+        Operator-only. List items omit `signals`, `network_check` and `review.history`. While `review.state` is
+        `pending`, `version`, `requested_at`, `expires_at`, `required_approvals` and `allowed_actions` are always
+        present, in the list and in the single view.
       type: object
       required: [verification_id, status, purpose, phone_masked, possession, system_decision, decision, created_at, support_reference, provider_mode, evidence, review, server_time]
       properties:
@@ -1681,7 +1715,7 @@ components:
         policy_version: { type: integer }
         created_at: { type: string, format: date-time }
         completed_at: { type: string, format: date-time }
-        support_reference: { type: string }
+        support_reference: { $ref: '#/components/schemas/SupportReference' }
         provider_mode: { $ref: '#/components/schemas/Environment' }
         evidence: { $ref: '#/components/schemas/EvidenceMeta' }
         review:
@@ -1702,8 +1736,24 @@ components:
               items: { $ref: '#/components/schemas/Gap' }
             history:
               type: array
-              description: Append-only, newest first.
+              description: "Append-only, newest first. In the single view for every state except `not_required`."
               items: { $ref: '#/components/schemas/HistoryEntry' }
+          if:
+            properties: { state: { const: pending } }
+          then:
+            required: [version, requested_at, expires_at, required_approvals, allowed_actions]
+    OperatorVerificationDetail:
+      description: "The single view: `OperatorVerification` with `review.history` unless no review was required."
+      allOf:
+        - $ref: '#/components/schemas/OperatorVerification'
+        - type: object
+          properties:
+            review:
+              type: object
+              if:
+                properties: { state: { const: not_required } }
+              else:
+                required: [history]
     Environment:
       type: string
       enum: [mock, production]
@@ -1847,7 +1897,7 @@ components:
         completed_at: { type: string, format: date-time, description: "Only on a final status, never on `manual_review`." }
         restart_available_at: { type: string, format: date-time, description: "Only on a verification that `failed` because its own wrong guess started a cooldown: when codes can be used again." }
         expired_reason: { type: string, enum: [verification_timeout, review_timeout], description: Present only when `status` is `expired`. }
-        support_reference: { type: string }
+        support_reference: { $ref: '#/components/schemas/SupportReference' }
         provider_mode: { $ref: '#/components/schemas/Environment' }
         redirect_url: { type: string, format: uri, description: Reserved. Never set in v1. }
     EvidenceMeta:
@@ -1917,7 +1967,7 @@ components:
         policy_version: { type: integer, minimum: 1 }
         created_at: { type: string, format: date-time }
         completed_at: { type: string, format: date-time }
-        support_reference: { type: string }
+        support_reference: { $ref: '#/components/schemas/SupportReference' }
         provider_mode: { $ref: '#/components/schemas/Environment' }
         evidence: { $ref: '#/components/schemas/EvidenceMeta' }
     SimSwapCheckRequest:

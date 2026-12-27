@@ -193,7 +193,7 @@ func (s *Service) Start(ctx context.Context, p Principal, r StartRequest) (*View
 // create writes the verification and counts the start, together.
 func (s *Service) create(ctx context.Context, p Principal, r StartRequest, id string, num phone, ip netip.Addr) error {
 	script := deref(r.DemoScenario)
-	ref := "TG-" + strings.ToUpper(randomHex(4))
+	ref := newSupportReference()
 	locale := "en"
 	if r.Locale != nil {
 		locale = *r.Locale

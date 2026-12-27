@@ -1244,6 +1244,11 @@ then writes case, verification, reason, audit row and outbox row together. Appro
 queued or approved verification must have `oldest_observed_at` (constraint); without it `queue_review` returns
 `observation_missing` and nothing changes, which the application answers as `internal_error`.
 
+The application judges the reason before calling `decide_review` or blocking (contract, `ReviewReason`; shared
+examples in `docs/examples/review-reasons.json`) and stores it trimmed; the column's length check is only a
+backstop. Operator role and `disabled_at` are read on every request: a disabled operator's sessions all answer
+as absent, a lowered role keeps its session with the new rights.
+
 Constraints back two rules that must survive a code bug: a case requires `possession = 'verified'` and forbids a
 detected SIM swap, and a case that has left `pending` cannot change.
 
