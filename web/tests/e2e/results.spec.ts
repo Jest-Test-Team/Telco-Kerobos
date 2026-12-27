@@ -120,6 +120,49 @@ for (const locale of LOCALES) {
       await checkScreen(page, locale)
     })
 
+    test('review: a check in flight at closing time is followed by one more, at once', async ({ page }) => {
+      await page.clock.install()
+      await toReview(page, locale, 'review_expires_quickly')
+      let release = () => {}
+      let fetched = () => {}
+      const released = new Promise<void>((resolve) => (release = resolve))
+      const holding = new Promise<void>((resolve) => (fetched = resolve))
+      let asked = 0
+      await page.route('**/api/verification', async (route) => {
+        if (route.request().method() !== 'GET' || ++asked > 1) return route.continue()
+        const response = await route.fetch() // answered while the review is still waiting
+        fetched()
+        await released
+        await route.fulfill({ response })
+      })
+      // The review closes after 16 seconds and a request is given up after 10, so start the check at 8.
+      await page.clock.fastForward(8_000)
+      await button(page, t.checkAgain).click()
+      await holding
+      await control('advance', { seconds: 16 })
+      await page.clock.fastForward(9_000) // past closing, well before the next 30-second check
+      await expect(heading(page, t.reviewTitle)).toBeVisible()
+      expect(asked).toBe(1) // never two at once
+      release()
+      await expect(heading(page, t.reviewTimeout)).toBeVisible({ timeout: 5000 })
+      expect(asked).toBe(2)
+    })
+
+    test('review: Retry-After is respected when closing time passes', async ({ page }) => {
+      await page.clock.install()
+      await toReview(page, locale, 'review_expires_quickly')
+      await control('fault', { operation: 'view', reply: { ...problemReply(429, 'rate_limited', { limit_scope: 'tenant', retry_after_seconds: 60 }), headers: { 'Retry-After': '60' } } })
+      await button(page, t.checkAgain).click()
+      await expect(page.getByText(w.stale)).toBeVisible()
+      const views = async () => (await control('log')).filter((r: any) => r.operation === 'view').length
+      const before = await views()
+      await control('advance', { seconds: 16 })
+      await page.clock.runFor(30_000)
+      expect(await views()).toBe(before)
+      await page.clock.runFor(32_000)
+      await expect(heading(page, t.reviewTimeout)).toBeVisible()
+    })
+
     test('review ran out quickly', async ({ page }) => {
       await page.clock.install()
       await toReview(page, locale, 'review_expires_quickly')
