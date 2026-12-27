@@ -166,10 +166,14 @@ type call struct {
 }
 
 type op struct {
-	name, scope         string
-	binding, idempotent bool
-	run                 func(call) (answer, error)
+	name, scope string
+	binding     bool
+	// authorize makes an operation idempotent: it is asked before an Idempotency-Key is looked at.
+	authorize func(call) core.Authorize
+	run       func(call) (answer, error)
 }
+
+func scopeOnly(call) core.Authorize { return core.ScopeSuffices }
 
 func (a *API) handle(o op) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -198,7 +202,7 @@ func (a *API) handle(o op) http.HandlerFunc {
 					return answer{}, err
 				}
 			}
-			if !o.idempotent {
+			if o.authorize == nil {
 				return o.run(c)
 			}
 			key := r.Header.Get("Idempotency-Key")
@@ -206,7 +210,7 @@ func (a *API) handle(o op) http.HandlerFunc {
 				return answer{}, &core.Problem{Status: 400, Code: "invalid_request", Detail: "Idempotency-Key"}
 			}
 			fingerprint := a.Core.Keys.MAC("idempotency", r.URL.Path, c.binding, string(c.body))
-			status, body, replayed, err := a.Core.Idempotent(ctx, p.TenantID, o.name, key, fingerprint, func() (int, []byte) {
+			status, body, replayed, err := a.Core.Idempotent(ctx, p.TenantID, o.name, key, fingerprint, o.authorize(c), func() (int, []byte) {
 				res, err := o.run(c)
 				if err != nil {
 					res = a.fail(ctx, err)
@@ -232,7 +236,7 @@ func (a *API) handle(o op) http.HandlerFunc {
 func (a *API) Handler() http.Handler {
 	mux := http.NewServeMux()
 	s := a.Core
-	mux.Handle("POST /v1/verifications", a.handle(op{name: "startVerification", scope: "verifications:write", idempotent: true,
+	mux.Handle("POST /v1/verifications", a.handle(op{name: "startVerification", scope: "verifications:write", authorize: scopeOnly,
 		run: func(c call) (answer, error) {
 			req, err := decode[core.StartRequest](c.body)
 			if err != nil {
@@ -242,7 +246,7 @@ func (a *API) Handler() http.Handler {
 			return ok(201, v, err)
 		}}))
 	mux.Handle("POST /v1/verifications/{verification_id}/code", a.handle(op{name: "sendCode", scope: "verifications:write",
-		binding: true, idempotent: true, run: func(c call) (answer, error) {
+		binding: true, authorize: func(c call) core.Authorize { return s.MayUse(c.p, c.id, c.binding) }, run: func(c call) (answer, error) {
 			req, err := decode[core.SendRequest](c.body)
 			if err != nil {
 				return answer{}, err
@@ -251,7 +255,7 @@ func (a *API) Handler() http.Handler {
 			return ok(200, v, err)
 		}}))
 	mux.Handle("POST /v1/verifications/{verification_id}/otp", a.handle(op{name: "submitOtp", scope: "verifications:write",
-		binding: true, idempotent: true, run: func(c call) (answer, error) {
+		binding: true, authorize: func(c call) core.Authorize { return s.MayUse(c.p, c.id, c.binding) }, run: func(c call) (answer, error) {
 			req, err := decode[core.SubmitRequest](c.body)
 			if err != nil {
 				return answer{}, err
@@ -270,7 +274,7 @@ func (a *API) Handler() http.Handler {
 			return ok(200, v, err)
 		}}))
 	mux.Handle("POST /v1/verifications/{verification_id}/evidence", a.handle(op{name: "issueEvidence", scope: "evidence:issue",
-		idempotent: true, run: func(c call) (answer, error) {
+		authorize: func(c call) core.Authorize { return s.MayIssue(c.p, c.id) }, run: func(c call) (answer, error) {
 			req, err := decode[core.IssueRequest](c.body)
 			if err != nil {
 				return answer{}, err
@@ -287,7 +291,7 @@ func (a *API) Handler() http.Handler {
 		v, err := s.Verify(c.ctx, c.p, req)
 		return ok(200, v, err)
 	}}))
-	mux.Handle("POST /v1/sim-swap/check", a.handle(op{name: "checkSimSwap", scope: "sim_swap:check", idempotent: true,
+	mux.Handle("POST /v1/sim-swap/check", a.handle(op{name: "checkSimSwap", scope: "sim_swap:check", authorize: scopeOnly,
 		run: func(c call) (answer, error) {
 			req, err := decode[core.SimSwapRequest](c.body)
 			if err != nil {
