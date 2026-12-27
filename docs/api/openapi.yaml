@@ -7,7 +7,7 @@ info:
     name: Not yet chosen
     identifier: LicenseRef-undecided
   description: |
-    **Status: design draft; no code exists.** The owner-confirmed v1 scope is a verification API, signed
+    **Status: draft contract. Phase 1, the core on simulated providers, is built in `services/`; the operator endpoints and most limits are not yet.** The owner-confirmed v1 scope is a verification API, signed
     evidence, simulated providers behind many adapters (SMS, voice, network, SIM swap, number lookup) and an
     operator review queue. It is a demonstration and claims no NIST assurance level:
     SP 800-63B-4 restricts SMS over the telephone network and requires an alternative authenticator, which v1
