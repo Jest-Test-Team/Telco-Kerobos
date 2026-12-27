@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"time"
@@ -272,7 +273,9 @@ func (s *Service) List(ctx context.Context, o *Operator, q ListQuery) (*Page, er
 	if q.Cursor != "" {
 		from = &cursor{}
 		b, err := base64.RawURLEncoding.DecodeString(q.Cursor)
-		if len(q.Cursor) > 256 || err != nil || json.Unmarshal(b, from) != nil || from.Sort != q.Sort || !vrfID(from.ID) {
+		// anyone can write a cursor: every member must be one this service could have made
+		if len(q.Cursor) > 256 || err != nil || json.Unmarshal(b, from) != nil || from.Sort != q.Sort ||
+			from.Group < 0 || from.Group > 1 || from.Key < -maxKey || from.Key > maxKey || !vrfID.MatchString(from.ID) {
 			return nil, invalid("cursor")
 		}
 	}
@@ -336,6 +339,7 @@ func (s *Service) List(ctx context.Context, o *Operator, q ListQuery) (*Page, er
 	return page, err
 }
 
-func vrfID(s string) bool {
-	return len(s) == 36 && s[:4] == "vrf_"
-}
+var vrfID = regexp.MustCompile(`^vrf_[0-9a-f]{32}$`)
+
+// maxKey bounds a cursor's key, a time in microseconds: far past any date here and well inside the database's.
+const maxKey = 1 << 53

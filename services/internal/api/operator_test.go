@@ -3,6 +3,7 @@ package api_test
 // Operator review. A test name that carries T11 to T17 covers that row of the table in services/README.md.
 
 import (
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"net/url"
@@ -741,5 +742,53 @@ func TestQueueFullScenario(t *testing.T) {
 	want(t, result, 200, "possession", "verified", "decision", "<nil>", "decision_source", "<nil>", "system_decision", "<nil>")
 	if !strings.Contains(string(result.Raw), "review_queue_full") {
 		t.Errorf("reasons: %s", result.Raw)
+	}
+}
+
+// A cursor the service did not make is refused or gives a normal page, never a server error.
+func TestMadeUpCursors(t *testing.T) {
+	e := env(t)
+	e.Queue("", phone(1), nil)
+	o := e.SignIn("a-reviewer-1")
+	id := "vrf_" + strings.Repeat("0", 32)
+	for _, raw := range []string{"", "x", "[]", "1", "null", `{}`, `{"s":1}`, `{"s":"newest"}`,
+		`{"s":"oldest","g":1,"k":0,"i":"` + id + `"}`,
+		`{"s":"newest","g":"1","k":0,"i":"` + id + `"}`,
+		`{"s":"newest","g":9223372036854775807,"k":0,"i":"` + id + `"}`,
+		`{"s":"newest","g":2147483648,"k":0,"i":"` + id + `"}`,
+		`{"s":"newest","g":1,"k":9223372036854775807,"i":"` + id + `"}`,
+		`{"s":"newest","g":1,"k":-9223372036854775808,"i":"` + id + `"}`,
+		`{"s":"newest","g":1,"k":1e400,"i":"` + id + `"}`,
+		`{"s":"newest","g":1,"k":0,"i":"vrf_` + strings.Repeat("\\u0000", 32) + `"}`,
+		`{"s":"newest","g":1,"k":0,"i":"vrf_'); --"}`,
+		`{"s":"newest","g":0,"k":9007199254740992,"i":"` + id + `"}`,
+		`{"s":"newest","b":true,"g":0,"k":-9007199254740992,"i":"` + id + `"}`,
+		`{"s":"longest_waiting","g":0,"k":9007199254740992,"i":"` + id + `"}`,
+		`{"s":"longest_waiting","b":true,"g":1,"k":-9007199254740992,"i":"` + id + `"}`,
+	} {
+		for _, sort := range []string{"newest", "longest_waiting"} {
+			for _, more := range []string{"", "&review_state=pending"} {
+				r := o.List("sort=" + sort + more + "&cursor=" + base64.RawURLEncoding.EncodeToString([]byte(raw)))
+				if r.Status != 200 && !(r.Status == 400 && r.Body["code"] == "invalid_request") {
+					t.Errorf("%s as %s%s: %d %s", raw, sort, more, r.Status, r.Raw)
+				}
+			}
+		}
+	}
+}
+
+// A row that lacks its observation time, which normal use never makes, is refused and not a server error.
+func TestApprovalWithoutAnObservationTime(t *testing.T) {
+	e := env(t)
+	vid := e.Queue("", phone(1), nil)
+	e.Exec("ALTER TABLE tg.verifications DROP CONSTRAINT " + testenv.One[string](e, `SELECT conname FROM pg_constraint
+		WHERE conrelid = 'tg.verifications'::regclass AND pg_get_constraintdef(oid) LIKE '%oldest_observed_at IS NOT NULL%'`))
+	e.Exec("ALTER TABLE tg.verifications DISABLE TRIGGER USER")
+	e.Exec("UPDATE tg.verifications SET oldest_observed_at = NULL WHERE verification_id = $1", vid)
+	e.Exec("ALTER TABLE tg.verifications ENABLE TRIGGER USER")
+	o := e.SignIn("a-reviewer-1")
+	want(t, o.Decide(vid, "approve", 1, nil), 409, "code", "possession_not_proven")
+	if n := decisions(e); n != 0 {
+		t.Errorf("%d decisions", n)
 	}
 }

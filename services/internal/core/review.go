@@ -44,6 +44,10 @@ var refusals = map[string]int{"forbidden": 403, "self_review_forbidden": 403, "n
 	"possession_not_proven": 409, "acknowledgement_required": 422, "invalid_state": 409}
 
 func refusal(result string) error {
+	// a case without an observation time cannot be approved: nothing proves possession was checked in time
+	if result == "observation_missing" {
+		result = "possession_not_proven"
+	}
 	if status, ok := refusals[result]; ok {
 		return Fail(status, result)
 	}
