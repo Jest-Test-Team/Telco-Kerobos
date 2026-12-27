@@ -8,7 +8,7 @@ import { BlockEvidence } from './BlockEvidence'
 import { useDash } from './context'
 import { Decision } from './Decision'
 import { History } from './History'
-import { Icon, Link, LoadFailed, Placeholders, SIGNAL_ICON, signalClass, statusKey, useTimes } from './parts'
+import { Icon, Link, LoadFailed, Placeholders, SIGNAL_ICON, signalClass, statusKey, useTimes, unknownKey } from './parts'
 
 export interface Notice {
   key: string
@@ -43,6 +43,13 @@ export function CaseDetail({ id }: { id: string }) {
   }, [call, id])
 
   useEffect(() => { void load() }, [load])
+
+  // After an unknown outcome, if the button the operator used cannot take the focus back, the notice does.
+  const unknown = notice?.key === 'dash.decision.unknown'
+  const noticeLine = useRef<HTMLParagraphElement>(null)
+  useEffect(() => {
+    if (unknown && !busy && document.activeElement === document.body) noticeLine.current?.focus()
+  }, [unknown, busy])
 
   // When the closing time passes, ask once; the service alone says whether the case has closed.
   const closesAt = found?.status === 'manual_review' && found.review.expires_at ? Date.parse(found.review.expires_at) : undefined
@@ -176,12 +183,12 @@ export function CaseDetail({ id }: { id: string }) {
           </dl>
         )}
       </section>
-      <BlockEvidence found={c} load={load} />
+      <BlockEvidence found={c} load={load} reading={busy} unread={!!problem} />
 
       <History found={c} onRetry={() => void load()} />
 
       <Decision found={c} load={load} notice={notice} setNotice={setNotice} seenWaiting={seenWaiting} reloading={busy || !!problem} />
-      <Live>{notice && <p className={notice.tone === 'good' ? 'notice' : 'warning'} data-testid="notice"><Icon>{notice.tone === 'good' ? '✓' : '⚠'}</Icon>{t(notice.key, notice.values)}</p>}</Live>
+      <Live>{notice && <p className={notice.tone === 'good' ? 'notice' : 'warning'} data-testid="notice" ref={noticeLine} tabIndex={-1}><Icon>{notice.tone === 'good' ? '✓' : '⚠'}</Icon>{t(unknown ? unknownKey(busy, !!problem) : notice.key, notice.values)}</p>}</Live>
     </article>
   )
 }

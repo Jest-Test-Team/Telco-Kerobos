@@ -4,6 +4,28 @@ import {
   pick, problemReply, reasonBox, screen, signIn, test,
 } from './dashboard-helpers.ts'
 
+type Page = Parameters<typeof decision>[0]
+type Service = import('./dashboard-helpers.ts').Service
+
+const operations = async (service: Service, ...wanted: string[]) => (await service.log()).filter((r) => wanted.includes(r.operation))
+const caseReads = async (service: Service) => (await operations(service, 'case')).length
+const readsAndWrites = async (service: Service) => (await operations(service, 'case', 'decision')).map((r) => r.operation)
+const keysSent = async (service: Service, write: 'decision' | 'block') => (await operations(service, write)).map((r) => r.headers['Idempotency-Key'])
+
+/** Keeps the screen's reads of the case waiting in the browser until the test lets them go. */
+async function holdReads(page: Page) {
+  let release!: () => void
+  let asked!: () => void
+  const gate = new Promise<void>((resolve) => (release = resolve))
+  const arrived = new Promise<void>((resolve) => (asked = resolve))
+  await page.route('**/api/operator/verifications/*', async (route) => {
+    asked()
+    await gate
+    await route.continue()
+  })
+  return { arrived, release }
+}
+
 for (const locale of LOCALES) {
   const t = TEXT[locale]
   const panel = (page: Parameters<typeof decision>[0]) => decision(page)
@@ -176,17 +198,83 @@ for (const locale of LOCALES) {
       // The first answer is lost before anything was saved.
       await service.control('fault', { operation: 'decision', reply: { status: 500, body: problemReply(500, 'internal_error').body } })
       await choose(page, locale, 'reject')
-      const reads = (await service.log()).filter((r) => r.operation === 'case').length
+      const reads = await caseReads(service)
       await confirm(page, locale, 'reject')
       await expect(page.getByTestId('notice')).toContainText(t.unknown)
-      expect((await service.log()).filter((r) => r.operation === 'case').length).toBe(reads + 1)
+      // The notice comes first. Wait for the read to arrive and be shown, and see that it was the only one.
+      await expect.poll(() => caseReads(service)).toBe(reads + 1)
+      await expect(dialog(page)).toHaveCount(0)
+      await expect(reasonBox(page, locale)).toBeEnabled()
+      expect(await caseReads(service)).toBe(reads + 1)
       await screen(page, locale)
       await choose(page, locale, 'reject')
       await confirm(page, locale, 'reject')
       await expect(heading(page, t.rejectedStatus)).toBeVisible()
-      const keys = (await service.log()).filter((r) => r.operation === 'decision').map((r) => r.headers['Idempotency-Key'])
+      // One read on opening and one after each answer, with nothing extra before the second try.
+      await expect.poll(() => readsAndWrites(service)).toEqual(['case', 'decision', 'case', 'decision', 'case'])
+      const keys = await keysSent(service, 'decision')
       expect(keys).toHaveLength(2)
       expect(new Set(keys).size).toBe(1)
+    })
+
+    test('outcome unknown: nothing can be tried while the case is being read', async ({ page, service }) => {
+      await openCase(page, locale, service, 'waiting')
+      await service.control('fault', { operation: 'decision', reply: problemReply(500, 'internal_error') })
+      await choose(page, locale, 'reject')
+      const read = await holdReads(page)
+      await confirm(page, locale, 'reject')
+      await read.arrived
+      await expect(dialog(page).getByRole('button', { name: t.saving })).toBeDisabled()
+      await expect(dialog(page).getByRole('button', { name: t.back })).toBeDisabled()
+      await page.keyboard.press('Escape')
+      await expect(dialog(page)).toBeVisible()
+      await expect(reasonBox(page, locale)).toBeDisabled()
+      await expect(dialog(page).getByRole('status')).toContainText(t.reading)
+      await expect(page.getByTestId('notice')).toContainText(t.reading)
+      await expect(page.getByTestId('notice')).not.toContainText(t.readAgain)
+      read.release()
+      await expect(dialog(page)).toHaveCount(0)
+      await expect(page.getByTestId('notice')).toContainText(t.readAgain)
+      await expect(panel(page).getByRole('button', { name: t.reject })).toBeFocused()
+      await screen(page, locale)
+    })
+
+    test('outcome unknown and the second read fails: no other try until the case has been read', async ({ page, service }) => {
+      await openCase(page, locale, service, 'waiting')
+      await service.control('fault', { operation: 'decision', reply: problemReply(500, 'internal_error') })
+      await service.control('fault', { operation: 'case', reply: problemReply(503, 'service_unavailable') })
+      await choose(page, locale, 'reject')
+      await confirm(page, locale, 'reject')
+      await expect(page.getByText(t.loadFailed)).toBeVisible()
+      await expect(dialog(page)).toHaveCount(0)
+      await expect(reasonBox(page, locale)).toBeDisabled()
+      await expect(panel(page).getByRole('button', { name: t.approve })).toBeDisabled()
+      await expect(panel(page).getByRole('button', { name: t.reject })).toBeDisabled()
+      await expect(page.getByTestId('notice')).toContainText(t.notRead)
+      await expect(page.getByTestId('notice')).toBeFocused()
+      await screen(page, locale)
+      await button(page, t.tryAgain).click()
+      await expect(reasonBox(page, locale)).toBeEnabled()
+      await expect(page.getByTestId('notice')).toContainText(t.readAgain)
+      await expect(page.getByTestId('notice')).toBeFocused()
+    })
+
+    test('a changed decision or reason gets a new idempotency key', async ({ page, service }) => {
+      await openCase(page, locale, service, 'waiting')
+      await service.control('fault', { operation: 'decision', reply: problemReply(500, 'internal_error'), times: 3 })
+      const other = `${GOOD_REASON} again`
+      for (const [tries, reason] of [GOOD_REASON, GOOD_REASON, other].entries()) {
+        await choose(page, locale, 'reject', reason)
+        await confirm(page, locale, 'reject')
+        await expect.poll(async () => (await readsAndWrites(service)).length).toBe(3 + 2 * tries)
+        await expect(dialog(page)).toHaveCount(0)
+      }
+      await choose(page, locale, 'approve', other)
+      await confirm(page, locale, 'approve')
+      await expect(heading(page, t.approvedStatus)).toBeVisible()
+      const [first, repeat, newReason, newChoice] = await keysSent(service, 'decision')
+      expect(repeat).toBe(first)
+      expect(new Set([first, newReason, newChoice]).size).toBe(3)
     })
 
     test('outcome unknown when it was in fact saved: the reload shows the decision', async ({ page, service }) => {
@@ -272,7 +360,7 @@ for (const locale of LOCALES) {
       await page.route('**/api/operator/verifications/**', (route) => route.abort('internetdisconnected'))
       await choose(page, locale, 'reject')
       await confirm(page, locale, 'reject')
-      await expect(page.getByTestId('notice')).toContainText(t.unknown)
+      await expect(page.getByTestId('notice')).toContainText(t.notRead)
       await expect(page.getByText(t.loadFailed)).toBeVisible()
       await expect(panel(page).getByRole('button', { name: t.reject })).toBeDisabled()
       await screen(page, locale)
@@ -399,6 +487,44 @@ for (const locale of LOCALES) {
         await screen(page, locale)
       })
     }
+
+    test('block outcome unknown: not again until the case has been read; keys', async ({ page, service }) => {
+      await openCase(page, locale, service, 'approved')
+      await service.control('fault', { operation: 'block', reply: problemReply(500, 'internal_error'), times: 2 })
+      const opener = block(page).getByRole('button', { name: t.block })
+      await ask(page)
+      const read = await holdReads(page)
+      await service.control('fault', { operation: 'case', reply: problemReply(503, 'service_unavailable') })
+      await press(page)
+      await read.arrived
+      await expect(dialog(page).getByRole('button', { name: t.saving })).toBeDisabled()
+      await page.keyboard.press('Escape')
+      await expect(dialog(page)).toBeVisible()
+      await expect(dialog(page).getByRole('status')).toContainText(t.reading)
+      await expect(block(page)).not.toContainText(t.readAgain)
+      read.release()
+      await expect(page.getByText(t.loadFailed)).toBeVisible()
+      await expect(dialog(page)).toHaveCount(0)
+      await expect(opener).toBeDisabled()
+      await expect(block(page)).toContainText(t.notRead)
+      await expect(block(page).locator('[tabindex="-1"]')).toBeFocused()
+      await screen(page, locale)
+      await button(page, t.tryAgain).click()
+      await expect(opener).toBeEnabled()
+      await expect(block(page)).toContainText(t.readAgain)
+      // The same reason again keeps its key; another reason gets a new one.
+      await ask(page)
+      await press(page)
+      await expect.poll(async () => (await keysSent(service, 'block')).length).toBe(2)
+      await expect(dialog(page)).toHaveCount(0)
+      await opener.click()
+      await dialog(page).getByLabel(t.reason).fill(`${GOOD_REASON} again`)
+      await press(page)
+      await expect(opener).toHaveCount(0)
+      const [first, repeat, changed] = await keysSent(service, 'block')
+      expect(repeat).toBe(first)
+      expect(changed).not.toBe(first)
+    })
 
     test('a fresh sign-in is needed to block', async ({ page, service }) => {
       await page.clock.install()
