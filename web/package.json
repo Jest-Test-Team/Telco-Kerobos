@@ -15,6 +15,7 @@
     "typecheck": "tsc --noEmit",
     "test:unit": "vitest run",
     "test:e2e": "NEXT_TELEMETRY_DISABLED=1 playwright test",
+    "test:real": "vitest run -c vitest.real.config.ts && NEXT_TELEMETRY_DISABLED=1 playwright test -c playwright.real.config.ts",
     "test": "pnpm typecheck && pnpm test:unit && pnpm build && pnpm test:e2e"
   },
   "dependencies": {
