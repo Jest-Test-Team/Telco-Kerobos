@@ -4,9 +4,10 @@ Method: the service was first built from `docs/architecture.md` 4.4, `docs/evide
 `docs/api/openapi.yaml` at e75b86c, without reading `services/`, and committed (0726957). It was run against the
 TelcoGuard of that commit on 2026-12-27, which gave the findings below. The phase 2 branch then answered them.
 The service now follows those answers and was run again the same day against TelcoGuard at **ab96b91** (which
-contains 4fa89a2 and f64200b) with simulated providers, on its own ports and database.
+contains 4fa89a2 and f64200b) with simulated providers, on its own ports and database. Finding 14 came later; the
+runs since then are against f08db71.
 
-Document section numbers below are those of ab96b91.
+Document section numbers below are those of ab96b91 and f08db71.
 
 ## Differences between the service and the specification
 
@@ -33,6 +34,8 @@ Document section numbers below are those of ab96b91.
 | 12 | "Retries until `collect_by`" is too long for one request. | architecture 4.4 table: a few quick tries, then the caller comes back. | Three tries 1 s apart. A `503` could not be caused in the real service, so this is tested only with the stand-in. |
 | 13 | No key for just the relying service. | `demo-seed` (f64200b) makes `relying` and `web`. | The tests and walkthrough use them. |
 
+| 14 | A mock-mode verifier's offline check: step 8 said only what a production verifier refuses, and this service accepted production and mixed evidence offline, leaving the refusal to online verify. | evidence-token §4 step 8 (f08db71): one list of accepted environments for both checks. | With the list `["mock"]`, any `production` value is refused offline with `environment_not_accepted` and online verify is not asked. |
+
 ## One choice the specification leaves open
 
 evidence-token §6 asks for one more fetch of the keys before calling a `tg_ks` or `kid` unknown. A key set with
@@ -55,6 +58,6 @@ and `web` keys doing each service's part with no other scope.
 
 Retired, `next` or really revoked key sets published by TelcoGuard (a revoked status and an outage of the key
 document were imitated by the test proxy); payload schema failures, a wrong issuer or tenant inside a signed
-token, and production evidence (these need evidence signed with TelcoGuard's key, which these tests do not do, or
+token, and production or mixed-environment evidence (these need evidence signed with TelcoGuard's key, which these tests do not do, or
 a production build); operator `block-evidence` (not built); issue answering `503`; `observations_stale` and
 `transaction_expired`.

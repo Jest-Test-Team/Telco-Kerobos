@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -158,6 +159,7 @@ type Server struct {
 	LastToken     []byte
 
 	// Test controls, set before requests are made.
+	EditClaims  func(map[string]any)                        // change the claims before signing
 	Tamper      func(*Token)                                // change the token before it is returned
 	VerifyHook  func(w http.ResponseWriter) bool            // answer online verify instead; true if it did
 	AlwaysValid bool                                        // online verify accepts anything
@@ -271,6 +273,9 @@ func (f *Server) Handler() http.Handler {
 			return
 		}
 		claims := Claims(id, v.txnID, v.digest, in.Nonce, time.Now())
+		if f.EditClaims != nil {
+			f.EditClaims(claims)
+		}
 		token := f.Signer.Sign(claims)
 		if f.Tamper != nil {
 			f.Tamper(&token)
@@ -297,10 +302,14 @@ func (f *Server) Handler() http.Handler {
 		var in struct {
 			Evidence    Token
 			Nonce       string
+			Accepted    []string `json:"accepted_environments"`
 			Transaction struct{ ID, Digest string }
 		}
 		json.Unmarshal(body, &in)
 		var claims struct {
+			Env            string
+			Possession     struct{ Environment string } `json:"possession_check"`
+			Signals        map[string]struct{ Environment string }
 			Jti            string
 			Nonce          string
 			VerificationID string `json:"verification_id"`
@@ -315,6 +324,9 @@ func (f *Server) Handler() http.Handler {
 		v := f.verifications[claims.VerificationID]
 		if !f.AlwaysValid {
 			switch {
+			case !accepted(in.Accepted, claims.Env, claims.Possession.Environment,
+				claims.Signals["sim_swap"].Environment, claims.Signals["network_number_mismatch"].Environment):
+				reasons = append(reasons, "environment_not_accepted")
 			case v == nil || len(in.Evidence.Signatures) != 2:
 				reasons = append(reasons, "malformed")
 			case claims.TxnDigest != in.Transaction.Digest:
@@ -335,4 +347,14 @@ func (f *Server) Handler() http.Handler {
 		json.NewEncoder(w).Encode(map[string]any{"valid": len(reasons) == 0, "reasons": reasons, "signature_status": "valid", "expiry_status": "current"})
 	})
 	return mux
+}
+
+// accepted reports whether every environment named is in the list.
+func accepted(list []string, named ...string) bool {
+	for _, e := range named {
+		if e != "" && !slices.Contains(list, e) {
+			return false
+		}
+	}
+	return true
 }

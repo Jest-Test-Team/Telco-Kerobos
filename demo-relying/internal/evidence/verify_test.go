@@ -143,10 +143,14 @@ func TestSharedVector(t *testing.T) {
 			if c.want != nil {
 				c.want(&want)
 			}
+			accepted := []string{"mock"}
+			if c.noMock {
+				accepted = []string{"production"}
+			}
 			v := &evidence.Verifier{
-				Keys:       &evidence.KeyCache{URL: server.URL, Client: server.Client()},
-				AcceptMock: !c.noMock,
-				Now:        func() time.Time { return time.Unix(at, 0) },
+				Keys:     &evidence.KeyCache{URL: server.URL, Client: server.Client()},
+				Accepted: accepted,
+				Now:      func() time.Time { return time.Unix(at, 0) },
 			}
 			_, f := v.Verify(context.Background(), tok, want)
 			if c.reason == "incomplete" {
@@ -172,7 +176,7 @@ func TestHeaderAndClaimRules(t *testing.T) {
 	signer := fakeguard.NewSigner()
 	doc := signer.JWKS()
 	server, _ := keyServer(t, &doc)
-	v := &evidence.Verifier{Keys: &evidence.KeyCache{URL: server.URL, Client: server.Client()}, AcceptMock: true}
+	v := &evidence.Verifier{Keys: &evidence.KeyCache{URL: server.URL, Client: server.Client()}, Accepted: []string{"mock"}}
 	now := time.Now()
 	want := exampleWant
 	want.Issuer = fakeguard.Issuer
@@ -231,10 +235,54 @@ func TestHeaderAndClaimRules(t *testing.T) {
 	claim("iat as fraction", evidence.Malformed, func(c map[string]any) { c["iat"] = 1.5 })
 	claim("unavailable without reason", evidence.Malformed, func(c map[string]any) { sim(c)["state"] = "unavailable" })
 	claim("lifetime 121 s", evidence.Malformed, func(c map[string]any) { c["exp"] = now.Unix() + 121 })
-	claim("production env with a mock check", "", func(c map[string]any) { c["env"] = "production" })
-	v.AcceptMock = false
-	claim("production env with a mock check, production verifier", evidence.EnvNotAccepted, func(c map[string]any) { c["env"] = "production" })
-	v.AcceptMock = true
+	// Step 8: every environment must be in the list.
+	possession := func(c map[string]any) map[string]any { return c["possession_check"].(map[string]any) }
+	mismatch := func(c map[string]any) map[string]any {
+		return c["signals"].(map[string]any)["network_number_mismatch"].(map[string]any)
+	}
+	allProduction := func(c map[string]any) {
+		c["env"], possession(c)["environment"], sim(c)["environment"] = "production", "production", "production"
+	}
+	for _, list := range [][]string{{"mock"}, {"production"}} {
+		v.Accepted = list
+		mockOnly := list[0] == "mock"
+		refusedIf := func(refused bool) string {
+			if refused {
+				return evidence.EnvNotAccepted
+			}
+			return ""
+		}
+		claim(list[0]+" list: all mock", refusedIf(!mockOnly), func(map[string]any) {})
+		claim(list[0]+" list: all production", refusedIf(mockOnly), allProduction)
+		claim(list[0]+" list: production env, mock checks", evidence.EnvNotAccepted, func(c map[string]any) { c["env"] = "production" })
+		claim(list[0]+" list: nested possession_check differs", evidence.EnvNotAccepted, func(c map[string]any) {
+			if !mockOnly {
+				allProduction(c)
+				possession(c)["environment"] = "mock"
+			} else {
+				possession(c)["environment"] = "production"
+			}
+		})
+		claim(list[0]+" list: nested sim_swap differs", evidence.EnvNotAccepted, func(c map[string]any) {
+			if !mockOnly {
+				allProduction(c)
+				sim(c)["environment"] = "mock"
+			} else {
+				sim(c)["environment"] = "production"
+			}
+		})
+		claim(list[0]+" list: second signal differs", evidence.EnvNotAccepted, func(c map[string]any) {
+			other := "production"
+			if !mockOnly {
+				allProduction(c)
+				other = "mock"
+			}
+			mismatch(c)["environment"] = other
+		})
+	}
+	v.Accepted = nil
+	claim("empty list", evidence.EnvNotAccepted, func(map[string]any) {})
+	v.Accepted = []string{"mock"}
 
 	dup := strings.Replace(string(mustJSON(claims())), `{`, `{"aud":"other",`, 1)
 	check("duplicate claim", evidence.Malformed, signer.SignPayload([]byte(dup)))
@@ -257,7 +305,7 @@ func TestKeyCacheAges(t *testing.T) {
 	server, fetches := keyServer(t, &doc)
 	clock := time.Unix(exampleIat+1, 0)
 	now := func() time.Time { return clock }
-	v := &evidence.Verifier{Keys: &evidence.KeyCache{URL: server.URL, Client: server.Client(), Now: now}, AcceptMock: true, Now: now}
+	v := &evidence.Verifier{Keys: &evidence.KeyCache{URL: server.URL, Client: server.Client(), Now: now}, Accepted: []string{"mock"}, Now: now}
 	token := read(t, "evidence-example.json")
 	verify := func() *evidence.Failure {
 		_, f := v.Verify(context.Background(), token, exampleWant)

@@ -64,8 +64,12 @@ func run(ctx context.Context) error {
 	issuer := need("TELCOGUARD_ISSUER")
 	tenant := need("TELCOGUARD_TENANT_ID")
 	audience := or("TELCOGUARD_AUDIENCE", "routekit")
-	// Accepting mock evidence is an explicit choice.
-	acceptMock := os.Getenv("RELYING_ACCEPT_MOCK") == "true"
+	// Accepting mock evidence is an explicit choice. It replaces production in
+	// the list: a mock-mode service refuses production evidence.
+	accepted := []string{"production"}
+	if os.Getenv("RELYING_ACCEPT_MOCK") == "true" {
+		accepted = []string{"mock"}
+	}
 	if len(missing) > 0 {
 		return errors.New("set " + strings.Join(missing, ", "))
 	}
@@ -96,10 +100,10 @@ func run(ctx context.Context) error {
 		Locks:  locks,
 		Client: &telcoguard.Client{BaseURL: base, APIKey: apiKey, HTTP: httpClient},
 		Verifier: &evidence.Verifier{
-			Keys:       &evidence.KeyCache{URL: jwks, Client: httpClient},
-			AcceptMock: acceptMock,
+			Keys:     &evidence.KeyCache{URL: jwks, Client: httpClient},
+			Accepted: accepted,
 		},
-		Issuer: issuer, TenantID: tenant, Audience: audience, AcceptMock: acceptMock,
+		Issuer: issuer, TenantID: tenant, Audience: audience,
 		RetryPause: time.Second,
 	}
 
@@ -119,7 +123,7 @@ func run(ctx context.Context) error {
 		defer cancel()
 		_ = server.Shutdown(shutdown)
 	}()
-	slog.Info(relying.Notice, "listening", l.Addr().String(), "accepts_mock_evidence", acceptMock)
+	slog.Info(relying.Notice, "listening", l.Addr().String(), "accepted_environments", accepted)
 	if err := server.Serve(l); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}

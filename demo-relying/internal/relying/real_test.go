@@ -652,7 +652,7 @@ func TestRealDefiniteRefusals(t *testing.T) {
 		{"nonce", evidence.NonceMismatch, func(r *realEnv, id string) {
 			sql(r, id, "UPDATE pending_actions SET nonce = 'AAAAAAAAAAAAAAAAAAAAAAAAAA' WHERE txn_id = $1")
 		}, nil},
-		{"environment", evidence.EnvNotAccepted, func(r *realEnv, _ string) { r.svc.Verifier.AcceptMock = false }, nil},
+		{"environment", evidence.EnvNotAccepted, func(r *realEnv, _ string) { r.svc.Verifier.Accepted = []string{"production"} }, nil},
 		{"issued in the future", evidence.IssuedInFuture, func(r *realEnv, _ string) { at(r, -time.Minute) }, nil},
 		{"expired by this service's clock", evidence.Expired, func(r *realEnv, _ string) { at(r, 5*time.Minute) }, nil},
 	}
@@ -746,7 +746,11 @@ func TestRealDifferential(t *testing.T) {
 		TxnID: a.TxnID, TxnDigest: a.Digest, Nonce: nonce, VerificationID: vrf}
 
 	line := func(name string, tok []byte, w evidence.Expected, mock bool, edit func(map[string]any)) {
-		verifier := &evidence.Verifier{Keys: r.svc.Verifier.Keys, AcceptMock: mock}
+		accepted := []string{"mock"}
+		if !mock {
+			accepted = []string{"production"}
+		}
+		verifier := &evidence.Verifier{Keys: r.svc.Verifier.Keys, Accepted: accepted}
 		off := "VALID"
 		if _, f := verifier.Verify(context.Background(), tok, w); f != nil {
 			off = f.Reason

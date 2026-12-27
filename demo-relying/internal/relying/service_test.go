@@ -117,12 +117,12 @@ func (e *env) service() *relying.Service {
 		Locks:  e.locks,
 		Client: &telcoguard.Client{BaseURL: e.url, APIKey: "test-key", HTTP: httpClient},
 		Verifier: &evidence.Verifier{
-			Keys:       &evidence.KeyCache{URL: e.url + "/.well-known/telcoguard/jwks.json", Client: httpClient},
-			AcceptMock: true,
+			Keys:     &evidence.KeyCache{URL: e.url + "/.well-known/telcoguard/jwks.json", Client: httpClient},
+			Accepted: []string{"mock"},
 		},
 		Issuer: fakeguard.Issuer, TenantID: fakeguard.TenantID, Audience: fakeguard.Audience,
-		AcceptMock: true, RetryPause: 10 * time.Millisecond,
-		OnPay: func(context.Context, *relying.Action) error { e.pays.Add(1); return nil },
+		RetryPause: 10 * time.Millisecond,
+		OnPay:      func(context.Context, *relying.Action) error { e.pays.Add(1); return nil },
 	}
 }
 
@@ -637,7 +637,7 @@ func TestDefiniteRefusalsNeverReachOnlineVerify(t *testing.T) {
 			sql(e, id, "UPDATE pending_actions SET nonce = 'AAAAAAAAAAAAAAAAAAAAAAAAAA' WHERE txn_id = $1")
 			return nil
 		}},
-		{"environment", evidence.EnvNotAccepted, func(e *env, _ string) edit { e.svc.Verifier.AcceptMock = false; return nil }},
+		{"environment", evidence.EnvNotAccepted, func(e *env, _ string) edit { e.svc.Verifier.Accepted = []string{"production"}; return nil }},
 		{"issued in the future", evidence.IssuedInFuture, func(e *env, _ string) edit { at(e, -time.Minute); return nil }},
 		{"expired", evidence.Expired, func(e *env, _ string) edit { at(e, 5*time.Minute); return nil }},
 	}
@@ -1049,6 +1049,93 @@ func TestStuckCopyLosesTheLock(t *testing.T) {
 	close(release)
 	if o := <-late; o == nil || o.State == relying.StatePaid {
 		t.Errorf("the stuck copy: %+v", o)
+	}
+	e.wantPayments(1)
+}
+
+// refusedForEnvironment finishes a payment with evidence whose environments are
+// set by edit, expects the offline check to refuse it with online verify never
+// called, and then shows that the same token was not used up: it verifies once
+// with a list that includes its environments.
+func refusedForEnvironment(t *testing.T, list []string, edit func(map[string]any)) {
+	e := newEnv(t)
+	e.svc.Verifier.Accepted = list
+	e.fake.EditClaims = edit
+	a, vrf := e.begin()
+	o := e.finish(a.TxnID, vrf)
+	e.wantNotAsked(o)
+	if o.Offline.Reason != evidence.EnvNotAccepted {
+		t.Fatalf("%+v", o.Offline)
+	}
+	if _, verifies := e.fake.Counts(); verifies != 0 {
+		t.Fatal("online verify was called", verifies)
+	}
+	e.wantNoPayment(o)
+	now := e.pending(a.TxnID)
+
+	verify := func(accepted ...string) *telcoguard.Verdict {
+		v, err := e.svc.Client.Verify(context.Background(), telcoguard.VerifyRequest{
+			Evidence: e.fake.LastToken, Audience: fakeguard.Audience, Purpose: "transaction", Nonce: now.Nonce,
+			Transaction: telcoguard.Transaction{ID: a.TxnID, Digest: a.Digest}, AcceptedEnvironments: accepted,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	// Online verify with the same list refuses it too.
+	if v := verify(list...); v.Passed() || !slices.Equal(v.Reasons, []string{"environment_not_accepted"}) {
+		t.Fatalf("same list online: %+v", v)
+	}
+	if v := verify("mock", "production"); !v.Passed() {
+		t.Fatalf("the token was used up: %+v", v)
+	}
+	if v := verify("mock", "production"); v.Passed() {
+		t.Fatal("verified twice")
+	}
+}
+
+func environmentOf(c map[string]any, path ...string) map[string]any {
+	for _, k := range path {
+		c = c[k].(map[string]any)
+	}
+	return c
+}
+
+func TestMockModeRefusesProductionEvidence(t *testing.T) {
+	set := func(c map[string]any, value string, path ...string) {
+		environmentOf(c, path...)["environment"] = value
+	}
+	for name, edit := range map[string]func(map[string]any){
+		"env production": func(c map[string]any) {
+			c["env"] = "production"
+			set(c, "production", "possession_check")
+			set(c, "production", "signals", "sim_swap")
+		},
+		"env production, mock checks":           func(c map[string]any) { c["env"] = "production" },
+		"env mock, possession_check production": func(c map[string]any) { set(c, "production", "possession_check") },
+		"env mock, sim_swap production":         func(c map[string]any) { set(c, "production", "signals", "sim_swap") },
+		"env mock, second signal production":    func(c map[string]any) { set(c, "production", "signals", "network_number_mismatch") },
+	} {
+		t.Run(name, func(t *testing.T) { refusedForEnvironment(t, []string{"mock"}, edit) })
+	}
+}
+
+func TestProductionModeRefusesMockEvidence(t *testing.T) {
+	refusedForEnvironment(t, []string{"production"}, nil)
+}
+
+// The default claims have a signal without an environment, which is no failure.
+func TestSignalWithoutEnvironmentIsAccepted(t *testing.T) {
+	e := newEnv(t)
+	e.fake.EditClaims = func(c map[string]any) {
+		if _, has := environmentOf(c, "signals", "network_number_mismatch")["environment"]; has {
+			t.Error("this signal should have no environment")
+		}
+	}
+	a, vrf := e.begin()
+	if o := e.finish(a.TxnID, vrf); o.State != relying.StatePaid {
+		t.Fatalf("%+v %+v", o, o.Offline)
 	}
 	e.wantPayments(1)
 }

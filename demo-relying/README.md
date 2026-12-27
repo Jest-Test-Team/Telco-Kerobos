@@ -49,7 +49,7 @@ TELCOGUARD_REAL_KEYS=/path/to/that/services/.local/demo-keys.json \
 go test -race -count=1 -run '^TestReal' -v ./internal/relying/
 ```
 
-The service must be the phase 2 one (4fa89a2 or later); ab96b91 is what these were last run against.
+The service must be the phase 2 one (4fa89a2 or later); f08db71 is what these were last run against.
 `TELCOGUARD_REAL_SLOW=1` adds the expiry test, which waits about 135 s. The tests use the `relying` and `web` keys
 of tenant `demo-a` (made by `demo-seed` since f64200b; otherwise `full`), the issuer of `config/demo.yaml`, and a
 proxy of their own to alter, drop and count traffic. The log shows what TelcoGuard answered in each case.
@@ -71,7 +71,10 @@ go run .
 ```
 
 The issuer and tenant id are what evidence must say; get them from whoever runs TelcoGuard, never from a token.
-`RELYING_ACCEPT_MOCK=true` is needed for mock evidence. `TELCOGUARD_JWKS_URL` overrides the key address.
+The accepted environments are one list, checked offline (the top-level `env`, `possession_check` and every signal
+that names one) and sent to online verify as `accepted_environments`. `RELYING_ACCEPT_MOCK=true` makes it
+`mock` only, so production and mixed evidence are refused; without it the list is `production` only, so mock
+evidence is refused. `TELCOGUARD_JWKS_URL` overrides the key address.
 
 A whole run, playing the web app with its own key (`web`: verifications and `demo:inbox`) and a fictional number:
 

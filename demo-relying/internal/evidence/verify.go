@@ -76,9 +76,11 @@ type Expected struct {
 }
 
 type Verifier struct {
-	Keys       *KeyCache
-	AcceptMock bool
-	Now        func() time.Time
+	Keys *KeyCache
+	// Accepted is the configured list of accepted environments. The same list
+	// is sent to online verify as accepted_environments.
+	Accepted []string
+	Now      func() time.Time
 }
 
 var b64Re = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
@@ -153,10 +155,11 @@ func (v *Verifier) Verify(ctx context.Context, token []byte, want Expected) (*Cl
 		}
 	}
 
-	// Step 8: environment.
-	if !v.AcceptMock {
-		if c.Env != "production" || slices.ContainsFunc(c.Environments, func(e string) bool { return e != "production" }) {
-			return nil, fail(8, EnvNotAccepted, "mock evidence is not accepted")
+	// Step 8: environment. The top-level value, possession_check's and that of
+	// every signal that has one must all be accepted.
+	for _, e := range append([]string{c.Env}, c.Environments...) {
+		if !slices.Contains(v.Accepted, e) {
+			return nil, fail(8, EnvNotAccepted, e+" is not an accepted environment")
 		}
 	}
 

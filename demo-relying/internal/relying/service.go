@@ -89,7 +89,6 @@ type Service struct {
 	Verifier *evidence.Verifier
 
 	Issuer, TenantID, Audience string
-	AcceptMock                 bool
 
 	// OnPay is the pretend action. It runs inside the transaction that
 	// consumes the nonce; an error undoes both.
@@ -454,15 +453,11 @@ func (s *Service) Settle(ctx context.Context, txnID, verificationID, nonce strin
 		return s.record(ctx, notPaid(OnlineResult{Status: CheckNotAsked}, "a newer evidence request replaced this one.")), nil
 	}
 
-	accepted := []string{"production"}
-	if s.AcceptMock {
-		accepted = []string{"mock"}
-	}
 	online := OnlineResult{Status: CheckNoAnswer, Called: true}
 	verdict, err := s.Client.Verify(ctx, telcoguard.VerifyRequest{
 		Evidence: token, Audience: s.Audience, Purpose: a.Purpose,
 		Transaction: telcoguard.Transaction{ID: a.TxnID, Digest: digest},
-		Nonce:       a.Nonce, AcceptedEnvironments: accepted,
+		Nonce:       a.Nonce, AcceptedEnvironments: s.Verifier.Accepted,
 	})
 	if err != nil {
 		online.Error = err.Error()
