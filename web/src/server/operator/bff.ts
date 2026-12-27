@@ -158,7 +158,9 @@ export async function beginSignIn(request: NextRequest): Promise<NextResponse> {
 
 /** Where the sign-in service sends the browser back to. Always ends in a redirect to a dashboard page. */
 export async function completeSignIn(request: NextRequest): Promise<NextResponse> {
-  let back = `/en/dashboard`
+  // With nothing to return to (a used or expired sign-in), the last chosen or the browser's language.
+  const language = request.cookies.get('NEXT_LOCALE')?.value ?? request.headers.get('accept-language') ?? ''
+  let back = `/${language.startsWith('zh') ? 'zh-Hant-TW' : 'en'}/dashboard`
   let config: Config | undefined
   let outcome: string | undefined
   let retry: number | undefined

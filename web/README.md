@@ -1,7 +1,8 @@
 # TelcoGuard web
 
 The screens a person uses to prove they control a phone number (UX draft 5, screens S1 to S5), in English
-(`/en/verify`) and Traditional Chinese (`/zh-Hant-TW/verify`). **All providers are simulated.**
+(`/en/verify`) and Traditional Chinese (`/zh-Hant-TW/verify`), and the operator dashboard (screens D0 to D2) at `/en/dashboard` and
+`/zh-Hant-TW/dashboard`. **All providers are simulated.**
 
 Node 24 and pnpm 11 (pinned in `package.json`). Next.js telemetry is off in every script.
 
@@ -22,6 +23,11 @@ TELCOGUARD_BACKEND=standin pnpm dev     # http://127.0.0.1:3000
 | `TELCOGUARD_CLIENT_IP_HEADER` | Set **only** behind a reverse proxy that writes this header; its last entry is used as the person's address. Unset, everyone is `127.0.0.1` and shares the API's per-address limits (10 starts in 10 minutes). |
 | `TELCOGUARD_SECURE_COOKIES` | `false` only to try the app over plain HTTP in a browser that refuses `Secure` cookies on loopback. |
 
+| `TELCOGUARD_PUBLIC_ORIGIN` | The address operators reach the dashboard at, for the sign-in return. Default: the request's own host, which the sign-in service must have registered exactly. |
+
+The operator routes use `TELCOGUARD_API_URL` with the operator's own session and never the API key. The real
+service answers them `501` today, and the dashboard then says so.
+
 `standin` refuses to run when `TELCOGUARD_API_URL` or `TELCOGUARD_API_KEY` is set, and a configured service
 that fails is never replaced by the stand-in.
 
@@ -34,6 +40,18 @@ HTTP-only cookie whose hash is the `session_binding`, and rebuild every answer f
 A start that has not been answered is remembered in the server process for up to 15 minutes, number included
 until the answer arrives, so that a reload repeats it with the same idempotency key. So run one copy.
 
+## Dashboard demo
+
+With `TELCOGUARD_BACKEND=standin`, open `/en/dashboard`. Sign-in goes to a plainly fake page at
+`/api/standin/idp` with two reviewers, a view-only operator, an account without access and two faults. That
+page is `404` unless the stand-in is configured. The stand-in starts with a few made-up cases; waiting ones close
+after at most 20 minutes, so make new ones on `/en/verify` with the scenario "Needs a person to review", or
+restart the server.
+
+The browser calls only `/api/operator/*`. The session token is an HTTP-only `__Host-` cookie; page script holds
+the CSRF token in memory and sends it with each change. Answers are rebuilt field by field
+(`src/server/operator/sanitise.ts`), and typed text that could hold a number is withheld.
+
 ## Tests
 
 ```sh
@@ -41,6 +59,10 @@ pnpm typecheck
 pnpm test:unit          # stand-in and server rules against docs/api/openapi.yaml
 pnpm build && pnpm test:e2e     # every state in both languages, with axe
 ```
+
+The browser tests run the verification screens in one worker and the dashboard in the others, each dashboard
+worker with its own servers. Ports start at 3610; set `TG_TEST_PORTS` if they are taken, and `TG_WORKERS`
+(default 3) to use fewer on a busy computer.
 
 Against a running phase 1 service (build first):
 

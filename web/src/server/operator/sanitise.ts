@@ -36,8 +36,9 @@ const time = (value: unknown, what: string): string => {
   need(typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?(Z|[+-]\d\d:\d\d)$/.test(value), what)
   return value
 }
-const count = (value: unknown, what: string): number => {
-  need(Number.isInteger(value) && (value as number) >= 0, what)
+/** Bounded, so that a number field cannot carry a phone number onto the screen either. */
+const count = (value: unknown, what: string, max = 100_000): number => {
+  need(Number.isInteger(value) && (value as number) >= 0 && (value as number) <= max, what)
   return value as number
 }
 /** A short label. Refused if it could carry a number or an address. */
@@ -98,7 +99,7 @@ function sanitiseSignal(body: unknown): Signal {
       source: (v) => label(v, /^[A-Za-z0-9._-]{1,64}$/, 'signal.source'),
       environment: (v) => (mock(v), 'mock'),
       observed_at: (v) => time(v, 'observed_at'),
-      window_hours: (v) => count(v, 'window_hours'),
+      window_hours: (v) => count(v, 'window_hours', 2400),
     }),
   }
 }
@@ -244,10 +245,12 @@ const PASSED = [
 export function sanitiseOperatorProblem(status: number, body: unknown, retryAfterHeader?: string): OperatorProblem {
   if (status === 501) return { code: 'not_implemented' }
   const source = isDict(body) ? body : {}
-  const code = typeof source['code'] === 'string' && PASSED.includes(source['code']) ? source['code'] : 'service_unavailable'
+  const listed = typeof source['code'] === 'string' && PASSED.includes(source['code']) ? source['code'] : undefined
+  // A 500, or a gateway's answer, does not say whether a change was made: only a 503 says it was not.
+  const code = listed ?? (status >= 500 && status !== 503 ? 'internal_error' : 'service_unavailable')
   const result: OperatorProblem = { code }
   const retry = Number(source['retry_after_seconds'] ?? retryAfterHeader)
-  if (status !== 401 && Number.isInteger(retry) && retry > 0) result.retry_after_seconds = retry
+  if (status !== 401 && Number.isInteger(retry) && retry > 0 && retry <= 86_400) result.retry_after_seconds = retry
   const winner = source['winning_decision']
   if (code === 'review_already_decided' && isDict(winner)) {
     const at = winner['decided_at']
