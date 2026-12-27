@@ -131,19 +131,47 @@ digest, and keep low-entropy personal data out of it: anyone holding the token c
 A relying service verifies offline with published keys, or calls `POST /v1/evidence/verify`. Either way, in this
 order, stopping at the first failure in steps 1 to 6:
 
-1. **Size and shape.** At most 16 kB; exactly the members in section 2; two signatures. Else `malformed`.
+1. **Size and form.** At most 16 KiB; the payload at most 4096 characters, a header 512, a signature 4412; exactly the members in section 2, none repeated; two signatures; and each of
+   the five values (the payload, both headers, both signatures) is non-empty base64url without padding: no
+   character outside `A-Z a-z 0-9 - _` (line breaks and spaces included), and the unused bits of the last
+   character zero. Else `malformed`. All of this comes before any signature work. Online verify answers a fault
+   inside a JSON object given as `evidence` with `200` and `reasons: [malformed]`; a fault in the request around
+   it (a bad or repeated member of the request, `evidence` missing or not an object) is `400 invalid_request`, as
+   is a request body over 64 KiB.
 2. **Headers.** Decode both. Only the members in 2.1, with exactly those values. `tg_profile` is in the
    verifier's own allow-list, else `unknown_crypto_profile`. Both carry the same `tg_ks`. The two `alg` values
    are `{ES256, ML-DSA-65}`, else `signature_set_invalid`.
+   The faults of this step and step 2, and their reasons:
+
+   | Fault | Reason |
+   |---|---|
+   | A signature removed or added; a value empty or not base64url as above | `malformed` (step 1) |
+   | A header that is not a JSON object, or repeats a member | `malformed` |
+   | `tg_profile` a string other than `tg-hybrid-1` (looked at before the other members) | `unknown_crypto_profile` |
+   | `tg_profile` missing or not a string; an unknown member; a member of the wrong type; `typ` other than `tg-evidence+jws`; `tg_ks` missing or empty; `crit` other than `["tg_profile","tg_ks"]` | `malformed` |
+   | The headers name different `tg_ks`; the `alg` values are not one `ES256` and one `ML-DSA-65` (a repeated signature, a changed or missing `alg`) | `signature_set_invalid` |
+   | `kid` missing or not the one the key set names (step 3) | `unknown_key` |
+
+   The first header is examined completely before the second.
+
 3. **Keys.** Look up `tg_ks` in the cached set from the **configured** issuer. Its `es256_kid` and
    `mldsa65_kid` must equal the two headers' `kid`s. The algorithm comes from the key, and must equal `alg`.
    Else `unknown_key`.
-4. **Key status.** `active` or `retired`, not `revoked` or `next`; `iat` within `not_before`..`not_after`; the
-   status information is at most 60 s old. Else `key_revoked` or `unknown_key`.
+4. **Key status.** `active` or `retired`, not `revoked` or `next`. Else `key_revoked` or `unknown_key`. The
+   status information is at most 60 s old; if it is older and cannot be refreshed, the check is not completed,
+   which is neither a pass nor a refusal (§4.3). The key set's `not_before`..`not_after` window needs `iat`, so it is
+   checked after step 6, once the payload is decoded; outside it: `unknown_key`.
 5. **Both signatures** over their exact signing inputs. Else `signature_invalid`.
-6. **Decode the payload** and check it against the `EvidenceClaims` schema, rejecting unknown claims.
+6. **Decode the payload** and check it against the `EvidenceClaims` schema, rejecting unknown claims. Else
+   `malformed` (with `signature_status: valid`): not a JSON object, a repeated or unknown member at any depth, a
+   member of the wrong type, a required claim missing, `possession`, `decision`, `decision_source` or
+   value outside a pattern, enum or bound of the schema, or `exp - iat` over 120 or not positive. TelcoGuard also
+   requires `txn_id` and `txn_digest` to be non-empty and `txn_digest` to be base64url.
 7. **Context**, each compared with the verifier's own trusted state, never with values read from the token:
    `iss`, `tid`, `aud`, `purpose`, `txn_id` and `txn_digest` (recomputed from the pending action), `nonce`.
+   A relying service gets its issuer and tenant id out of band when it is onboarded, and never takes them from a
+   token or from the key document. It should also compare `verification_id` with the one stored with its pending
+   action: a recommended extra check of its own, since online verify takes no such input.
 8. **Environment.** A production verifier accepts only `env: production`, and every `environment` inside
    `possession_check` and `signals` must also be `production`. Mock evidence is rejected.
 9. **Time.** `exp - iat <= 120`; `iat <= now + 10 s`; `now < exp + 10 s`.
@@ -185,11 +213,28 @@ verify, that token is spent and no further evidence is issued for the verificati
 again. Blocking and consumption are ordered: whichever commits first wins, and a block after consumption
 reports `already_consumed: true`.
 
+### 4.3 When a relying service uses both checks
+
+1. The offline check comes first. Online verify is called only after it has passed.
+2. **A definite refusal offline** (malformed, unknown profile, wrong signature set, unknown or revoked key after a
+   fresh fetch (§6), wrong signature, any binding or environment mismatch, issued in the future, expired): stop,
+   do not call online verify, do nothing with the evidence. The online call can use up evidence that will never
+   be acted on, and its answer could not change the outcome.
+3. **An offline check that could not be completed** (key document unreachable, or key status older than 60 s and
+   not refreshable): this is no answer, neither pass nor refusal. Do not call online verify and do not act. Retry
+   the key fetch a few times while the evidence is still valid. After that, keep the action pending and ask for
+   new evidence later, within the limit of issues and `collect_by`. Verify consumes the evidence, and if the keys
+   stay away the action could still not go ahead.
+4. **Offline passed, online gives no answer:** do not act. The evidence may have been consumed, so request new
+   evidence; if it was consumed, that request answers `409 evidence_not_available` and the person verifies again.
+5. A service that by choice uses only online verify makes no offline check, and rules 1 to 3 do not apply to it.
+
 ## 5. Downgrade prevention
 
 - The verifier's allow-list of profiles is local configuration. A token cannot choose what is acceptable.
 - A profile fixes both algorithms. There is no negotiation and no "either signature" mode.
-- Removing a signature, adding one, or changing an `alg` fails in step 2.
+- Removing a signature or adding one fails in step 1 (`malformed`). Repeating one in place of the other, or
+  changing an `alg`, fails in step 2 (`signature_set_invalid`).
 - A new algorithm pair is a new profile name. Verifiers add it, issuers switch, then verifiers remove the old one.
 - Keys are bound to one algorithm, one profile, one environment and this one function.
 
@@ -206,11 +251,12 @@ plus `tg_key_sets`.
 | `revoked` | Verifiers reject everything signed by it. Stays listed. |
 
 - Rotate both keys of a set together, every 90 days (proposed), and immediately on suspicion.
-- Verifiers cache at most 60 s. If status is older than that and cannot be refreshed, reject. So revocation
+- Verifiers cache at most 60 s. If status is older than that and cannot be refreshed, do not act (§4.3). So revocation
   reaches every verifier within 60 s, including during an outage of the key endpoint; the price is that the key
   endpoint's availability limits verification. It should therefore be served as static content apart from the
   API (architecture §7), never cached anywhere for more than 60 s.
-- On an unknown `tg_ks`, refetch at most once per 10 s.
+- On an unknown `tg_ks` or `kid`, fetch the document once more before calling it `unknown_key`; make at most one
+  such fetch per 10 s, and a document fetched within those 10 s counts as that fetch.
 - The signer is the only workload that can use the private keys. Production keys must be non-exportable. Whether
   an available key service or HSM can hold ML-DSA-65 keys this way was **not verified**; until one is chosen,
   production signing is blocked. Mock deployments use file keys.

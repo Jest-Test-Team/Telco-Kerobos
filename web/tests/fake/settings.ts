@@ -1,6 +1,10 @@
-/** Added to every port here, so another checkout can test on the same computer at the same time. */
-export const PORT_OFFSET = Number(process.env['TG_PORT_OFFSET'] ?? 0)
-export const FAKE_PORT = 4310 + PORT_OFFSET
+/**
+ * Test ports, from one base so that two runs on a shared computer can be kept apart:
+ * `TG_TEST_PORTS=4200 pnpm test:e2e`. The verification screens use base (fake) and base+1 to +3 (app), the
+ * real-service screens base+4, the dashboard tests base+10.. (fake) and base+20.. (app).
+ */
+export const PORT_BASE = Number(process.env['TG_TEST_PORTS'] || 3610)
+export const FAKE_PORT = PORT_BASE
 /** Not a secret: it only opens the fake service in these tests. */
 export const FAKE_KEY = 'fake-service-key-for-tests-only'
-export const APP = { api: 3310 + PORT_OFFSET, standin: 3311 + PORT_OFFSET, down: 3312 + PORT_OFFSET } as const
+export const APP = { api: PORT_BASE + 1, standin: PORT_BASE + 2, down: PORT_BASE + 3 } as const

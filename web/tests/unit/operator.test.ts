@@ -1,0 +1,258 @@
+/** The stand-in's operator routes: every answer checked against the contract, and the rules behind them. */
+import { randomBytes } from 'node:crypto'
+import { describe, expect, test } from 'vitest'
+import { StandIn } from '../../src/server/standin/core'
+import { SEED_KINDS, seed, seedAll } from '../../src/server/standin/seed'
+import type { AccountName } from '../../src/server/standin/operator'
+import type { UpstreamRequest, UpstreamResponse } from '../../src/server/upstream'
+import { errorsFor, responseSchema, spec } from './schema'
+
+const REDIRECT = 'http://127.0.0.1:3000/api/operator/callback'
+const schemas = spec.components.schemas
+const REASON = 'Customer confirmed by the support desk'
+
+/** No field the contract does not name, which its schemas alone would let through. */
+function noExtras(value: Record<string, unknown>) {
+  const known = Object.keys(schemas.OperatorVerification.properties)
+  expect(Object.keys(value).filter((k) => !known.includes(k))).toEqual([])
+  const review = value['review'] as { history?: Record<string, unknown>[] }
+  const reviewKnown = Object.keys(schemas.OperatorVerification.properties.review.properties)
+  expect(Object.keys(review).filter((k) => !reviewKnown.includes(k))).toEqual([])
+  for (const entry of review.history ?? []) {
+    expect(Object.keys(entry).filter((k) => !(k in schemas.HistoryEntry.properties))).toEqual([])
+  }
+}
+
+function client(standIn = new StandIn()) {
+  const call = (route: string, request: UpstreamRequest): UpstreamResponse => {
+    const reply = standIn.handle(request)
+    if (reply.status !== 204) {
+      const schema = responseSchema(route, request.method.toLowerCase(), reply.status)
+      expect(errorsFor(schema, reply.body), `${route} ${reply.status}`).toBeNull()
+    }
+    const body = reply.body as { items?: Record<string, unknown>[]; review?: unknown } | null
+    if (reply.status === 200 && body?.items) body.items.forEach(noExtras)
+    if (reply.status === 200 && body?.review) noExtras(body as Record<string, unknown>)
+    return reply
+  }
+
+  function signIn(who: AccountName = 'reviewer_a', options: { fresh?: boolean; outcome?: 'ok' | 'old' | 'fail' } = {}) {
+    const started = call('/v1/operator/sessions/authorize', {
+      method: 'POST', path: '/v1/operator/sessions/authorize', body: { redirect_uri: REDIRECT, fresh_login: options.fresh ?? false },
+    })
+    const state = (started.body as { state: string }).state
+    const back = new URL(standIn.operators.signIn(state, who, options.outcome)!)
+    return call('/v1/operator/sessions', {
+      method: 'POST', path: '/v1/operator/sessions', body: { state, code: back.searchParams.get('code') ?? 'none' },
+    })
+  }
+
+  function as(who: AccountName = 'reviewer_a') {
+    const session = signIn(who).body as { session_token: string; csrf_token: string }
+    const auth = { Authorization: `Bearer ${session.session_token}` }
+    const write = { ...auth, 'TG-CSRF-Token': session.csrf_token }
+    const one = '/v1/operator/verifications/{verification_id}'
+    return {
+      session,
+      current: (headers = {}) =>
+        call('/v1/operator/sessions/current', { method: 'GET', path: '/v1/operator/sessions/current', headers: { ...auth, ...headers } }),
+      signOut: () => call('/v1/operator/sessions/current', { method: 'DELETE', path: '/v1/operator/sessions/current', headers: write }),
+      list: (query: Record<string, string> = {}) =>
+        call('/v1/operator/verifications', { method: 'GET', path: '/v1/operator/verifications', query, headers: auth }),
+      get: (id: string) => call(one, { method: 'GET', path: `/v1/operator/verifications/${id}`, headers: auth }),
+      decide: (id: string, body: Record<string, unknown>, headers: Record<string, string> = {}) =>
+        call(`${one}/decision`, {
+          method: 'POST', path: `/v1/operator/verifications/${id}/decision`, body,
+          headers: { ...write, 'Idempotency-Key': randomBytes(16).toString('hex'), ...headers },
+        }),
+      block: (id: string, body: Record<string, unknown> = { reason: REASON }) =>
+        call(`${one}/block-evidence`, {
+          method: 'POST', path: `/v1/operator/verifications/${id}/block-evidence`, body,
+          headers: { ...write, 'Idempotency-Key': randomBytes(16).toString('hex') },
+        }),
+    }
+  }
+  return { standIn, call, signIn, as }
+}
+
+const code = (reply: UpstreamResponse) => (reply.body as { code?: string } | null)?.code
+const approve = (gaps: string[] = ['sim_swap'], version = 1) => ({ decision: 'approve', reason: REASON, review_version: version, acknowledged_gaps: gaps })
+const reject = { decision: 'reject', reason: REASON, review_version: 1 }
+
+describe('operator stand-in', () => {
+  test('every seeded kind of case matches the contract, in the list and alone', () => {
+    const { standIn, as } = client()
+    const ids = seedAll(standIn, [...SEED_KINDS])
+    const reviewer = as()
+    for (const [i, id] of ids.entries()) {
+      expect(reviewer.get(id).status, SEED_KINDS[i]).toBe(SEED_KINDS[i] === 'other_tenant' ? 404 : 200)
+    }
+    const page = reviewer.list({ limit: '100' }).body as { items: unknown[] }
+    expect(page.items).toHaveLength(SEED_KINDS.length - 1)
+    as('viewer').list({ review_state: 'pending', sort: 'longest_waiting' })
+  })
+
+  test('sign-in outcomes follow the contract', () => {
+    const { signIn } = client()
+    expect(signIn('reviewer_a').status).toBe(201)
+    expect(code(signIn('stranger'))).toBe('forbidden')
+    expect(code(signIn('reviewer_a', { outcome: 'fail' }))).toBe('unauthorized')
+    expect(code(signIn('reviewer_a', { fresh: true, outcome: 'old' }))).toBe('reauth_required')
+    expect(signIn('reviewer_a', { outcome: 'old' }).status).toBe(201)
+  })
+
+  test('a state works once, and for ten minutes', () => {
+    const { standIn, call } = client()
+    const begin = () => (call('/v1/operator/sessions/authorize', { method: 'POST', path: '/v1/operator/sessions/authorize', body: { redirect_uri: REDIRECT } }).body as { state: string }).state
+    const finish = (state: string, url: string) =>
+      call('/v1/operator/sessions', { method: 'POST', path: '/v1/operator/sessions', body: { state, code: new URL(url).searchParams.get('code') } })
+    const once = begin()
+    const url = standIn.operators.signIn(once, 'viewer')!
+    expect(finish(once, url).status).toBe(201)
+    expect(finish(once, url).status).toBe(401)
+    const late = begin()
+    const lateUrl = standIn.operators.signIn(late, 'viewer')!
+    standIn.advance(601)
+    expect(finish(late, lateUrl).status).toBe(401)
+  })
+
+  test('a tenant API key is not an operator session, and a session is not a tenant key', () => {
+    const { standIn, as } = client()
+    const [id] = seedAll(standIn, ['waiting'])
+    const asKey = standIn.handle({ method: 'GET', path: '/v1/operator/verifications', headers: { Authorization: 'Bearer fake-service-key-for-tests-only' } })
+    expect(asKey.status).toBe(401)
+    // The verification routes ask for the person's session binding, which an operator does not have.
+    const { session } = as()
+    expect(standIn.handle({ method: 'GET', path: `/v1/verifications/${id}`, headers: { Authorization: `Bearer ${session.session_token}` } }).status).toBe(404)
+  })
+
+  test('sessions end after 15 idle minutes or 8 hours; background reads are not activity', () => {
+    const { standIn, as } = client()
+    const reviewer = as()
+    standIn.advance(14 * 60)
+    expect(reviewer.current({ 'TG-Background-Refresh': 'true' }).status).toBe(200)
+    standIn.advance(61)
+    expect(reviewer.current().status).toBe(401)
+    const busy = as()
+    for (let i = 0; i < 8 * 6 - 1; i++) {
+      standIn.advance(10 * 60)
+      expect(busy.current().status).toBe(200)
+    }
+    standIn.advance(10 * 60)
+    expect(busy.current().status).toBe(401)
+    const gone = as()
+    expect(gone.signOut().status).toBe(204)
+    expect(gone.current().status).toBe(401)
+  })
+
+  test('permissions, CSRF, tenant and fresh sign-in are checked for direct requests', () => {
+    const { standIn, as } = client()
+    const [id, other] = seedAll(standIn, ['waiting', 'other_tenant'])
+    const viewer = as('viewer')
+    expect(code(viewer.decide(id!, approve()))).toBe('forbidden')
+    expect(code(viewer.block(id!))).toBe('forbidden')
+    const reviewer = as()
+    expect(code(reviewer.decide(id!, approve(), { 'TG-CSRF-Token': 'wrong' }))).toBe('csrf_failed')
+    expect(code(reviewer.get(other!))).toBe('not_found')
+    expect(code(reviewer.decide(other!, approve()))).toBe('not_found')
+    expect(code(reviewer.block(other!))).toBe('not_found')
+    standIn.advance(5 * 60)
+    expect(code(reviewer.decide(id!, approve()))).toBe('reauth_required')
+    expect((as().get(id!).body as { status: string }).status).toBe('manual_review')
+  })
+
+  test('permission removed while signed in is refused', () => {
+    const { standIn, as } = client()
+    const [id] = seedAll(standIn, ['waiting'])
+    const reviewer = as()
+    standIn.operators.accounts.reviewer_a.permissions = ['view_verifications']
+    expect(code(reviewer.decide(id!, approve()))).toBe('forbidden')
+  })
+
+  test.each(['unproven', 'denied_sim_swap', 'in_progress', 'queue_full'] as const)('%s can never be approved', (kind) => {
+    const { standIn, as } = client()
+    const record = seed(standIn, kind, '123', 2)
+    const reply = as().decide(record.id, approve([]))
+    expect(reply.status).toBe(409)
+    expect(record.status).not.toBe('approved')
+  })
+
+  test('a waiting case that was somehow never proven is still refused by the last guard', () => {
+    const { standIn, as } = client()
+    const record = seed(standIn, 'waiting', '123', 2)
+    record.proven = false
+    const reviewer = as()
+    expect((reviewer.get(record.id).body as { review: { allowed_actions: string[] } }).review.allowed_actions).toEqual(['reject'])
+    expect(code(reviewer.decide(record.id, approve()))).toBe('possession_not_proven')
+  })
+
+  test('the request cannot name the operator, and approval must list exactly the gaps', () => {
+    const { standIn, as } = client()
+    const [id] = seedAll(standIn, ['waiting_gaps'])
+    const reviewer = as()
+    expect(code(reviewer.decide(id!, { ...approve(), operator_id: 'opr_x' }))).toBe('invalid_request')
+    expect(code(reviewer.decide(id!, approve(['sim_swap'])))).toBe('acknowledgement_required')
+    expect(code(reviewer.decide(id!, { ...approve(), reason: '' }))).toBe('reason_required')
+    for (const reason of ['abc', 'call 07700 900123 back', 'mail a@b.example', 'x'.repeat(201)]) {
+      expect(code(reviewer.decide(id!, { ...approve(), reason })), reason).toBe('reason_invalid')
+    }
+    expect(code(reviewer.decide(id!, approve(['sim_swap', 'network_number_mismatch'], 2)))).toBe('review_version_conflict')
+  })
+
+  test('an approval leaves signals, possession and the system decision as they were', () => {
+    const { standIn, as } = client()
+    const [id] = seedAll(standIn, ['waiting_gaps'])
+    const reviewer = as()
+    const before = reviewer.get(id!).body as Record<string, unknown>
+    const after = reviewer.decide(id!, approve(['sim_swap', 'network_number_mismatch'])).body as Record<string, unknown>
+    for (const field of ['signals', 'possession', 'system_decision', 'network_check']) expect(after[field]).toEqual(before[field])
+    expect(after).toMatchObject({ status: 'approved', decision: 'allow' })
+  })
+
+  test('one decision wins; the same key replays it; another key learns who won', () => {
+    const { standIn, as } = client()
+    const [id] = seedAll(standIn, ['waiting'])
+    const [a, b] = [as('reviewer_a'), as('reviewer_b')]
+    const key = { 'Idempotency-Key': 'k'.repeat(32) }
+    expect(a.decide(id!, approve(), key).status).toBe(200)
+    expect(a.decide(id!, approve(), key).status).toBe(200)
+    expect(code(a.decide(id!, reject, key))).toBe('idempotency_mismatch')
+    const late = b.decide(id!, reject)
+    expect(late.body).toMatchObject({ code: 'review_already_decided', winning_decision: { decision: 'approve', actor_display_name: 'Test Reviewer A' } })
+    expect(standIn.records.get(id!)!.review.history.filter((h) => h.actor.type === 'operator')).toHaveLength(1)
+  })
+
+  test('own case, expired case and block evidence', () => {
+    const { standIn, as } = client()
+    const [own, soon, issued, used, waiting] = seedAll(standIn, ['waiting_own', 'waiting_closing', 'approved_issued', 'approved_consumed', 'waiting'])
+    const b = as('reviewer_b')
+    expect(code(b.decide(own!, approve()))).toBe('self_review_forbidden')
+    expect(b.block(issued!).body).toMatchObject({ already_consumed: false })
+    expect(b.block(issued!).body).toMatchObject({ already_consumed: false })
+    expect(standIn.records.get(issued!)!.review.history.filter((h) => h.decision === 'evidence_blocked')).toHaveLength(1)
+    expect(b.block(used!).body).toMatchObject({ already_consumed: true })
+    expect(code(b.block(waiting!))).toBe('invalid_state')
+    expect(code(b.block(used!, { reason: 'no' }))).toBe('reason_invalid')
+    standIn.advance(4 * 60)
+    expect(code(as().decide(soon!, approve()))).toBe('review_not_pending')
+  })
+
+  test('the queue holds 20 cases; the list pages and counts them', () => {
+    const { standIn, as } = client()
+    seedAll(standIn, Array(20).fill('waiting'))
+    const start = standIn.handle({
+      method: 'POST', path: '/v1/verifications', headers: { 'Idempotency-Key': 'q'.repeat(32) },
+      body: { phone_number: '+447700900123', methods: ['sms_otp'], purpose: 'transaction', audience: 'routekit', transaction: { id: 't', digest: 'B'.repeat(43) }, session_binding: 'A'.repeat(43), initiator_ref: 'demo_1', end_user_ip: '127.0.0.1', demo_scenario: 'manual_review' },
+    }).body as { verification_id: string }
+    const headers = { 'Idempotency-Key': 'r'.repeat(32), 'TG-Session-Binding': 'A'.repeat(43) }
+    standIn.handle({ method: 'POST', path: `/v1/verifications/${start.verification_id}/code`, headers, body: { channel: 'sms' } })
+    const value = standIn.records.get(start.verification_id)!.code!.value
+    const done = standIn.handle({ method: 'POST', path: `/v1/verifications/${start.verification_id}/otp`, headers: { ...headers, 'Idempotency-Key': 's'.repeat(32) }, body: { code: value, end_user_ip: '127.0.0.1' } })
+    expect(done.body).toMatchObject({ status: 'unavailable' })
+    const reviewer = as()
+    const first = reviewer.list({ limit: '8' }).body as { next_cursor: string; previous_cursor: null; pending_review_count: number }
+    expect(first).toMatchObject({ previous_cursor: null, pending_review_count: 20, pending_review_limit: 20 })
+    const second = reviewer.list({ limit: '8', cursor: first.next_cursor }).body as { previous_cursor: string }
+    expect(second.previous_cursor).not.toBeNull()
+  })
+})

@@ -1,9 +1,9 @@
 import { defineConfig, devices } from '@playwright/test'
-import { PORT_OFFSET } from './tests/fake/settings.ts'
+import { PORT_BASE } from './tests/fake/settings.ts'
 import { realService } from './tests/real/settings.ts'
 
 const { url, key } = realService()
-const port = 3320 + PORT_OFFSET
+const port = PORT_BASE + 4
 
 /**
  * The screens against the real phase 1 service. Run `pnpm build` first, with the service running.

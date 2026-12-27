@@ -48,6 +48,7 @@ type Service struct {
 	Issuer    string
 	Providers Providers
 	Timeouts  Timeouts
+	Rates     Rates
 	Log       *slog.Logger
 }
 
@@ -159,6 +160,8 @@ type verification struct {
 	Reasons                           []string
 	PolicyVersion                     int
 	SessionBinding, TxnID, TxnDigest  string
+	InitiatorRef                      string
+	AddressHMAC                       []byte // of end_user_ip as given at start
 	TxnExpires                        time.Time
 	OldestObserved                    *time.Time
 	PhoneMasked                       string
@@ -179,7 +182,7 @@ func load(ctx context.Context, tx pgx.Tx, tenant, id string, lock bool) (*verifi
 		possession, signals, network_check, system_decision, decision, decision_source, decision_reasons,
 		policy_version, session_binding, txn_id, txn_digest, txn_expires_at, oldest_observed_at, phone_masked,
 		phone_ciphertext, provider_mode, send_count, support_reference, created_at, expires_at, completed_at,
-		collect_by, evidence_blocked_at, restart_available_at
+		collect_by, evidence_blocked_at, restart_available_at, initiator_ref, end_user_ip_hmac
 		FROM tg.verifications WHERE tenant_id = $1 AND verification_id = $2`
 	if lock {
 		q += " FOR UPDATE"
@@ -189,7 +192,8 @@ func load(ctx context.Context, tx pgx.Tx, tenant, id string, lock bool) (*verifi
 		&v.Locale, &v.Method, &v.Methods, &v.Possession, &v.Signals, &v.Network, &v.SystemDecision, &v.Decision,
 		&v.Source, &v.Reasons, &v.PolicyVersion, &v.SessionBinding, &v.TxnID, &v.TxnDigest, &v.TxnExpires,
 		&v.OldestObserved, &v.PhoneMasked, &v.Phone, &v.Mode, &v.SendCount, &v.Reference, &v.Created, &v.Expires,
-		&v.Completed, &v.CollectBy, &v.BlockedAt, &v.RestartAt)
+		&v.Completed, &v.CollectBy, &v.BlockedAt, &v.RestartAt,
+		&v.InitiatorRef, &v.AddressHMAC)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, Fail(404, "not_found")
 	}
