@@ -5,7 +5,8 @@ code by SMS or voice, a SIM swap check, policy, operator review and signed, tran
 
 It is a demonstration. **All providers are simulated:** no real message is sent and nothing is paid for.
 
-The design is in `docs/`; there is no code yet. Start with `docs/architecture.md`. The API contract is
+The design is in `docs/`; start with `docs/architecture.md`. The service is in `services/`, and
+`services/README.md` says how to run it. The API contract is
 `docs/api/openapi.yaml`, and the other documents cover the evidence token, the database, open questions and what
 a real release would need.
 
@@ -15,5 +16,6 @@ a real release would need.
 |---|---|
 | `docs/` | Design documents, API contract and evidence examples |
 | `services/` | One Go module: the core and the adapters |
+| `demo-relying/` | The demo relying service, its own Go module (not yet created) |
 | `web/` | The Next.js app, owned by the ui and frontend bot |
 | `tests/` | Contract, end-to-end and security tests, owned by the qaqc bot |

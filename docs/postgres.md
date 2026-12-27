@@ -24,11 +24,23 @@ out of order. Spend locks the global budget row, then the tenant's, after any of
 
 ```sql
 -- TelcoGuard v1 schema, PostgreSQL 17. A superuser runs the roles; tg_owner owns every object.
-CREATE ROLE tg_owner  NOLOGIN;            -- migrations only; the service never connects as this
-CREATE ROLE tg_app    NOLOGIN;            -- API requests; row-level security applies
-CREATE ROLE tg_worker NOLOGIN BYPASSRLS;  -- dispatcher and sweeper, across tenants
-CREATE ROLE tg_archiver NOLOGIN BYPASSRLS; -- reads audit for export
-CREATE ROLE tg_admin  NOLOGIN BYPASSRLS;  -- administrator CLI only; no service holds it
+-- Roles are cluster-wide: a second database, or two migrations at once, must not fail on them.
+DO $$
+DECLARE r text[];
+BEGIN
+  FOREACH r SLICE 1 IN ARRAY ARRAY[
+    ['tg_owner',    'NOLOGIN'],            -- migrations only; the service never connects as this
+    ['tg_app',      'NOLOGIN'],            -- API requests; row-level security applies
+    ['tg_worker',   'NOLOGIN BYPASSRLS'],  -- dispatcher and sweeper, across tenants
+    ['tg_archiver', 'NOLOGIN BYPASSRLS'],  -- reads audit for export
+    ['tg_admin',    'NOLOGIN BYPASSRLS']]  -- administrator CLI only; no service holds it
+  LOOP
+    BEGIN
+      EXECUTE format('CREATE ROLE %I %s', r[1], r[2]);
+    EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;
+    END;
+  END LOOP;
+END $$;
 
 DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO tg_owner', current_database()); END $$;
 SET ROLE tg_owner;
@@ -36,6 +48,9 @@ SET ROLE tg_owner;
 CREATE SCHEMA tg;
 CREATE SCHEMA mock;  -- only deployed where providers are simulated
 SET search_path = tg;
+
+-- Every time limit reads this one function. Tests replace its body to control time; no service role can.
+CREATE FUNCTION clock() RETURNS timestamptz LANGUAGE sql VOLATILE AS $$ SELECT clock_timestamp() $$;
 
 CREATE FUNCTION current_tenant() RETURNS text LANGUAGE sql STABLE AS
   $$ SELECT nullif(current_setting('app.tenant_id', true), '') $$;
@@ -46,7 +61,7 @@ CREATE TABLE tenants (
   max_pending_reviews int NOT NULL DEFAULT 20 CHECK (max_pending_reviews >= 0),
   sim_swap_window_hours int NOT NULL DEFAULT 240 CHECK (sim_swap_window_hours BETWEEN 1 AND 2400),
   disabled_at    timestamptz,
-  created_at     timestamptz NOT NULL DEFAULT now()
+  created_at     timestamptz NOT NULL DEFAULT clock()
 );
 
 CREATE TABLE api_keys (
@@ -55,7 +70,7 @@ CREATE TABLE api_keys (
   secret_hmac bytea NOT NULL,
   scopes      text[] NOT NULL,
   audiences   text[] NOT NULL DEFAULT '{}',
-  created_at  timestamptz NOT NULL DEFAULT now(),
+  created_at  timestamptz NOT NULL DEFAULT clock(),
   revoked_at  timestamptz
 );
 
@@ -87,8 +102,8 @@ CREATE TABLE subscribers (
   sim_swap_observed_at   timestamptz,  -- latest detection, by the time the provider observed it
   sim_swap_cleared_at    timestamptz,  -- latest clean result covering the window, to order late results
   sim_swap_until         timestamptz,  -- coalesce(swapped_at, undated_since) + tenant window
-  created_at           timestamptz NOT NULL DEFAULT now(),
-  last_seen_at         timestamptz NOT NULL DEFAULT now(),
+  created_at           timestamptz NOT NULL DEFAULT clock(),
+  last_seen_at         timestamptz NOT NULL DEFAULT clock(),
   PRIMARY KEY (tenant_id, subscriber_id)
 );
 
@@ -119,6 +134,9 @@ CREATE TABLE verifications (
   status           text NOT NULL CHECK (status IN ('checking_network','code_available','code_sent','verified',
                      'approved','manual_review','denied','failed','expired','unavailable')),
   method           text CHECK (method IN ('number_verification','sms_otp','voice_otp')),
+  methods          text[] NOT NULL DEFAULT '{}',  -- what the start request allowed
+  locale           text NOT NULL DEFAULT 'en' CHECK (locale IN ('en','zh-Hant-TW')),
+  restart_available_at timestamptz,  -- set when this verification's own wrong guess started a cooldown
   possession       text NOT NULL DEFAULT 'pending' CHECK (possession IN ('pending','verified','not_verified')),
   sim_swap_state   text NOT NULL DEFAULT 'not_checked'
                      CHECK (sim_swap_state IN ('detected','not_detected','not_checked','unavailable')),
@@ -143,7 +161,7 @@ CREATE TABLE verifications (
   provider_mode    text NOT NULL CHECK (provider_mode IN ('mock','production')),
   send_count       smallint NOT NULL DEFAULT 0 CHECK (send_count BETWEEN 0 AND 3),
   support_reference text NOT NULL,
-  created_at       timestamptz NOT NULL DEFAULT now(),
+  created_at       timestamptz NOT NULL DEFAULT clock(),
   expires_at       timestamptz NOT NULL,
   completed_at     timestamptz,
   collect_by       timestamptz,
@@ -173,7 +191,7 @@ CREATE TABLE code_sends (
   code_ciphertext bytea,           -- only while state = 'pending'
   provider_ref    text,
   failed_attempts smallint NOT NULL DEFAULT 0 CHECK (failed_attempts BETWEEN 0 AND 5),
-  created_at      timestamptz NOT NULL DEFAULT now(),
+  created_at      timestamptz NOT NULL DEFAULT clock(),
   code_expires_at timestamptz NOT NULL,
   superseded_at   timestamptz,
   consumed_at     timestamptz,
@@ -182,8 +200,11 @@ CREATE TABLE code_sends (
   CHECK (code_model = 'provider' OR code_hmac IS NOT NULL),
   CHECK (state = 'pending' OR code_ciphertext IS NULL)
 );
+-- At most one usable code, and at most one send in flight. A send in flight does not yet replace the usable code.
 CREATE UNIQUE INDEX code_sends_one_live ON code_sends (tenant_id, verification_id)
-  WHERE superseded_at IS NULL AND consumed_at IS NULL AND state IN ('pending','sending','accepted','ambiguous');
+  WHERE superseded_at IS NULL AND consumed_at IS NULL AND state IN ('accepted','ambiguous');
+CREATE UNIQUE INDEX code_sends_one_in_flight ON code_sends (tenant_id, verification_id)
+  WHERE state IN ('pending','sending');
 
 CREATE TABLE evidence_issues (
   tenant_id       text NOT NULL,
@@ -266,8 +287,8 @@ CREATE TABLE operator_sessions (
   tenant_id    text NOT NULL,
   operator_id  text NOT NULL,
   auth_time    timestamptz NOT NULL,
-  created_at   timestamptz NOT NULL DEFAULT now(),
-  last_seen_at timestamptz NOT NULL DEFAULT now(),
+  created_at   timestamptz NOT NULL DEFAULT clock(),
+  last_seen_at timestamptz NOT NULL DEFAULT clock(),
   ends_at      timestamptz NOT NULL,
   revoked_at   timestamptz,
   FOREIGN KEY (tenant_id, operator_id) REFERENCES operators
@@ -278,7 +299,7 @@ CREATE TABLE oidc_states (
   nonce         text NOT NULL,
   pkce_verifier text NOT NULL,
   fresh_login   boolean NOT NULL DEFAULT false,
-  created_at    timestamptz NOT NULL DEFAULT now(),  -- a fresh login needs auth_time after this
+  created_at    timestamptz NOT NULL DEFAULT clock(),  -- a fresh login needs auth_time after this
   redirect_uri  text NOT NULL,
   expires_at    timestamptz NOT NULL
 );
@@ -293,7 +314,7 @@ CREATE TABLE review_cases (
                     CHECK (state IN ('pending','approved','rejected','expired','closed')),
   version         int NOT NULL DEFAULT 1,
   required_approvals smallint NOT NULL DEFAULT 1 CHECK (required_approvals BETWEEN 1 AND 2),
-  requested_at    timestamptz NOT NULL DEFAULT now(),
+  requested_at    timestamptz NOT NULL DEFAULT clock(),
   expires_at      timestamptz NOT NULL,
   decided_at      timestamptz,
   decided_by      text,
@@ -320,13 +341,13 @@ CREATE TABLE review_reasons (   -- operator free text, separate so it can be red
   verification_id text NOT NULL,
   reason          text CHECK (length(reason) BETWEEN 5 AND 200),
   redacted_at     timestamptz,
-  created_at      timestamptz NOT NULL DEFAULT now(),
+  created_at      timestamptz NOT NULL DEFAULT clock(),
   PRIMARY KEY (tenant_id, reason_id)
 );
 
 CREATE TABLE audit_events (
   event_id    bigint GENERATED ALWAYS AS IDENTITY,
-  occurred_at timestamptz NOT NULL DEFAULT now(),
+  occurred_at timestamptz NOT NULL DEFAULT clock(),
   tenant_id   text NOT NULL,
   actor_type  text NOT NULL CHECK (actor_type IN ('system','api_key','operator','admin')),
   actor_id    text NOT NULL,
@@ -352,11 +373,11 @@ CREATE TABLE outbox (
   tenant_id     text NOT NULL,
   kind          text NOT NULL CHECK (kind IN ('send_code','audit_export','review_event')),
   ref_id        text NOT NULL,     -- ids only; no number, no code
-  available_at  timestamptz NOT NULL DEFAULT now(),
+  available_at  timestamptz NOT NULL DEFAULT clock(),
   claimed_until timestamptz,
   attempts      int NOT NULL DEFAULT 0,
   done_at       timestamptz,
-  created_at    timestamptz NOT NULL DEFAULT now(),
+  created_at    timestamptz NOT NULL DEFAULT clock(),
   UNIQUE (tenant_id, kind, ref_id)
 );
 
@@ -368,8 +389,8 @@ CREATE TABLE idempotency (
   state       text NOT NULL DEFAULT 'in_progress' CHECK (state IN ('in_progress','done')),
   http_status smallint,
   body_ciphertext bytea,           -- may hold an evidence token
-  created_at  timestamptz NOT NULL DEFAULT now(),
-  expires_at  timestamptz NOT NULL DEFAULT now() + interval '24 hours',
+  created_at  timestamptz NOT NULL DEFAULT clock(),
+  expires_at  timestamptz NOT NULL DEFAULT clock() + interval '24 hours',
   PRIMARY KEY (tenant_id, operation, idem_key)
 );
 
@@ -378,7 +399,7 @@ CREATE TABLE limit_events (      -- exact sliding windows for number and source 
   tenant_id  text NOT NULL,
   scope      text NOT NULL,      -- number_wrong, number_send, source_wrong, source_send, number_simswap
   limit_key  bytea NOT NULL,     -- subscriber id bytes, or HMAC of a source or IP
-  at         timestamptz NOT NULL DEFAULT clock_timestamp()
+  at         timestamptz NOT NULL DEFAULT clock()
 );
 CREATE TABLE cooldowns (
   tenant_id text NOT NULL,
@@ -411,16 +432,23 @@ CREATE TABLE spend (
   country      text NOT NULL,
   amount_minor int NOT NULL,
   state        text NOT NULL DEFAULT 'reserved' CHECK (state IN ('reserved','spent','released')),
-  at           timestamptz NOT NULL DEFAULT now(),
+  at           timestamptz NOT NULL DEFAULT clock(),
   PRIMARY KEY (tenant_id, operation_id)
 );
 CREATE TABLE callback_events (
-  adapter_id text NOT NULL, event_id text NOT NULL, received_at timestamptz NOT NULL DEFAULT now(),
+  adapter_id text NOT NULL, event_id text NOT NULL, received_at timestamptz NOT NULL DEFAULT clock(),
   PRIMARY KEY (adapter_id, event_id)
 );
 CREATE TABLE mock.demo_messages (
   tenant_id text NOT NULL, verification_id text NOT NULL, channel text NOT NULL, code text NOT NULL,
-  sent_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL DEFAULT now() + interval '10 minutes'
+  sent_at timestamptz NOT NULL DEFAULT clock(), expires_at timestamptz NOT NULL DEFAULT clock() + interval '10 minutes'
+);
+
+-- demo_scenario of a verification: read by the simulation only, never present in production
+CREATE TABLE mock.scenarios (
+  tenant_id text NOT NULL, verification_id text NOT NULL, scenario text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT clock(),
+  PRIMARY KEY (tenant_id, verification_id)
 );
 
 -- Indexes; each serves a named query in this document
@@ -465,12 +493,16 @@ CREATE POLICY own_and_global ON budgets FOR SELECT TO tg_app USING (budget_id IN
 CREATE POLICY open_claims_update ON idempotency AS RESTRICTIVE FOR UPDATE TO tg_app
   USING (state = 'in_progress') WITH CHECK (true);
 CREATE POLICY open_claims_delete ON idempotency AS RESTRICTIVE FOR DELETE TO tg_app USING (state = 'in_progress');
+ALTER TABLE mock.scenarios ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_only ON mock.scenarios TO tg_app
+  USING (tenant_id = tg.current_tenant()) WITH CHECK (tenant_id = tg.current_tenant());
 ALTER TABLE mock.demo_messages ENABLE ROW LEVEL SECURITY;
 CREATE POLICY tenant_only ON mock.demo_messages TO tg_app
   USING (tenant_id = tg.current_tenant()) WITH CHECK (tenant_id = tg.current_tenant());
 
 GRANT USAGE ON SCHEMA mock TO tg_app, tg_worker;   -- mock deployments only
-GRANT SELECT, INSERT ON mock.demo_messages TO tg_app;
+GRANT SELECT, INSERT ON mock.demo_messages, mock.scenarios TO tg_app;
+GRANT SELECT, DELETE ON mock.scenarios TO tg_worker;
 GRANT SELECT, DELETE ON mock.demo_messages TO tg_worker;
 GRANT USAGE ON SCHEMA tg TO tg_app, tg_worker, tg_archiver, tg_admin;
 -- tg_app: every write it may make directly. Section 3.1 says why.
@@ -551,6 +583,7 @@ DECLARE
   k bytea;
   wrong int;
   lvl smallint;
+  until_at timestamptz;
 BEGIN
   SELECT * INTO v FROM verifications WHERE tenant_id = v_tenant AND verification_id = p_verification_id;
   IF NOT FOUND THEN RETURN 'not_found'; END IF;
@@ -558,19 +591,19 @@ BEGIN
   PERFORM 1 FROM subscribers WHERE tenant_id = v_tenant AND subscriber_id = v.subscriber_id FOR NO KEY UPDATE;
 
   IF EXISTS (SELECT 1 FROM cooldowns WHERE tenant_id = v_tenant AND scope = 'number_wrong'
-             AND limit_key = k AND blocked_until > clock_timestamp()) THEN
+             AND limit_key = k AND blocked_until > clock()) THEN
     RETURN 'rate_limited';
   END IF;
   SELECT * INTO v FROM verifications WHERE tenant_id = v_tenant AND verification_id = p_verification_id FOR UPDATE;
-  IF v.expires_at <= clock_timestamp() THEN RETURN 'verification_expired'; END IF;
+  IF v.expires_at <= clock() THEN RETURN 'verification_expired'; END IF;
   IF v.status <> 'code_sent' THEN RETURN 'invalid_state'; END IF;
 
   SELECT * INTO s FROM code_sends WHERE tenant_id = v_tenant AND verification_id = p_verification_id
     AND superseded_at IS NULL AND consumed_at IS NULL AND state IN ('accepted','ambiguous') FOR UPDATE;
-  IF NOT FOUND OR s.code_expires_at <= clock_timestamp() THEN RETURN 'code_expired'; END IF;
+  IF NOT FOUND OR s.code_expires_at <= clock() THEN RETURN 'code_expired'; END IF;
 
   IF s.code_hmac = p_code_hmac THEN   -- HMAC values, so comparison timing does not reveal the code
-    UPDATE code_sends SET consumed_at = clock_timestamp()
+    UPDATE code_sends SET consumed_at = clock()
       WHERE tenant_id = v_tenant AND operation_id = s.operation_id;
     RETURN 'correct';                 -- caller applies policy in this same transaction
   END IF;
@@ -579,19 +612,19 @@ BEGIN
   UPDATE code_sends SET failed_attempts = least(failed_attempts + 1, 5)
     WHERE tenant_id = v_tenant AND operation_id = s.operation_id;
   SELECT count(*) INTO wrong FROM limit_events WHERE tenant_id = v_tenant AND scope = 'number_wrong'
-    AND limit_key = k AND at > clock_timestamp() - interval '15 minutes';
+    AND limit_key = k AND at > clock() - interval '15 minutes';
   IF wrong < max_wrong THEN RETURN 'code_incorrect'; END IF;
 
   SELECT level INTO lvl FROM cooldowns WHERE tenant_id = v_tenant AND scope = 'number_wrong' AND limit_key = k
-    AND blocked_until > clock_timestamp() - interval '24 hours';
+    AND blocked_until > clock() - interval '24 hours';
+  until_at := clock() + CASE WHEN lvl IS NULL THEN interval '15 minutes' ELSE interval '1 hour' END;
   INSERT INTO cooldowns (tenant_id, scope, limit_key, blocked_until, level)
-    VALUES (v_tenant, 'number_wrong', k,
-            clock_timestamp() + CASE WHEN lvl IS NULL THEN interval '15 minutes' ELSE interval '1 hour' END,
+    VALUES (v_tenant, 'number_wrong', k, until_at,
             CASE WHEN lvl IS NULL THEN 1 ELSE 2 END)
     ON CONFLICT (tenant_id, scope, limit_key)
     DO UPDATE SET blocked_until = excluded.blocked_until, level = excluded.level;
-  UPDATE verifications SET status = 'failed', possession = 'not_verified', completed_at = clock_timestamp(),
-    phone_ciphertext = NULL WHERE tenant_id = v_tenant AND verification_id = p_verification_id;
+  UPDATE verifications SET status = 'failed', possession = 'not_verified', completed_at = clock(),
+    restart_available_at = until_at, phone_ciphertext = NULL WHERE tenant_id = v_tenant AND verification_id = p_verification_id;
   RETURN 'attempts_exhausted';
 END $$;
 
@@ -600,7 +633,7 @@ GRANT EXECUTE ON FUNCTION bump_counter(text, bytea, timestamptz, int), submit_co
 
 -- Does a remembered detection decide this verification? Its own clean answer outranks the memory only if it
 -- covers the tenant's window and was observed after the detection; equal times go to the detection.
-CREATE FUNCTION remembered_swap_applies(p_verification_id text, p_at timestamptz DEFAULT clock_timestamp())
+CREATE FUNCTION remembered_swap_applies(p_verification_id text, p_at timestamptz DEFAULT clock())
 RETURNS boolean LANGUAGE sql VOLATILE SET search_path = tg, pg_temp AS $$
   SELECT coalesce((
     SELECT m.sim_swap_until >= p_at AND NOT coalesce(
@@ -638,7 +671,7 @@ BEGIN
   IF NOT FOUND THEN RETURN 'not_found'; END IF;
   IF o.tenant_user_ref IN (v.initiator_ref, v.end_user_ref) THEN RETURN 'self_review_forbidden'; END IF;
   IF c.state IN ('approved','rejected') THEN RETURN 'review_already_decided'; END IF;
-  IF c.state <> 'pending' OR c.expires_at <= clock_timestamp() THEN RETURN 'review_not_pending'; END IF;
+  IF c.state <> 'pending' OR c.expires_at <= clock() THEN RETURN 'review_not_pending'; END IF;
   IF c.version <> p_version THEN RETURN 'review_version_conflict'; END IF;
   IF p_approve AND (c.possession <> 'verified' OR v.possession <> 'verified') THEN
     RETURN 'possession_not_proven';
@@ -650,12 +683,12 @@ BEGIN
   IF p_approve AND v.oldest_observed_at IS NULL THEN RETURN 'observation_missing'; END IF;
 
   UPDATE review_cases SET state = CASE WHEN p_approve THEN 'approved' ELSE 'rejected' END, version = version + 1,
-    decided_at = clock_timestamp(), decided_by = p_operator
+    decided_at = clock(), decided_by = p_operator
     WHERE tenant_id = v_tenant AND verification_id = p_verification_id;
   UPDATE verifications SET status = CASE WHEN p_approve THEN 'approved' ELSE 'denied' END,
     decision = CASE WHEN p_approve THEN 'allow' ELSE 'deny' END, decision_source = 'manual_review',
     decision_reasons = decision_reasons || CASE WHEN p_approve THEN 'review_approved' ELSE 'review_rejected' END,
-    completed_at = clock_timestamp(),
+    completed_at = clock(),
     collect_by = CASE WHEN p_approve THEN least(txn_expires_at, oldest_observed_at + interval '30 minutes') END
     WHERE tenant_id = v_tenant AND verification_id = p_verification_id;
   INSERT INTO review_reasons (tenant_id, verification_id, reason)
@@ -671,7 +704,7 @@ REVOKE ALL ON FUNCTION decide_review(text, text, boolean, int, text) FROM PUBLIC
 GRANT EXECUTE ON FUNCTION decide_review(text, text, boolean, int, text) TO tg_app;
 
 -- Queue a case, or end the verification without one. Called in the transaction that completes policy.
-CREATE FUNCTION queue_review(p_verification_id text)
+CREATE FUNCTION queue_review(p_verification_id text, p_max_wait interval DEFAULT interval '20 minutes')
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
 DECLARE
   v_tenant text := current_tenant();
@@ -679,7 +712,7 @@ DECLARE
   cap int;
   waiting int; by_initiator int; by_session int; by_address int;
   until_at timestamptz;
-  t timestamptz := clock_timestamp();
+  t timestamptz := clock();
 BEGIN
   SELECT * INTO v FROM verifications WHERE tenant_id = v_tenant AND verification_id = p_verification_id;
   IF NOT FOUND THEN RETURN 'not_found'; END IF;
@@ -693,17 +726,17 @@ BEGIN
   IF v.sim_swap_state = 'detected' OR remembered_swap_applies(p_verification_id) THEN
     UPDATE verifications SET status = 'denied', decision = 'deny', system_decision = 'deny', decision_source = 'policy',
       decision_reasons = decision_reasons || 'sim_swap_detected'::text,
-      completed_at = clock_timestamp(), phone_ciphertext = NULL
+      completed_at = clock(), phone_ciphertext = NULL
       WHERE tenant_id = v_tenant AND verification_id = p_verification_id;
     RETURN 'denied';
   END IF;
-  until_at := least(t + interval '20 minutes',
+  until_at := least(t + least(coalesce(p_max_wait, interval '20 minutes'), interval '20 minutes'),
                     v.oldest_observed_at + interval '25 minutes',
                     v.txn_expires_at - interval '5 minutes');
   IF until_at <= t THEN
     UPDATE verifications SET status = 'expired', decision = 'deny', system_decision = 'manual_review',
       decision_source = 'review_timeout',
-      completed_at = clock_timestamp(), phone_ciphertext = NULL
+      completed_at = clock(), phone_ciphertext = NULL
       WHERE tenant_id = v_tenant AND verification_id = p_verification_id;
     RETURN 'expired';
   END IF;
@@ -715,10 +748,10 @@ BEGIN
          count(*) FILTER (WHERE w.end_user_ip_hmac = v.end_user_ip_hmac)
     INTO waiting, by_initiator, by_session, by_address
     FROM review_cases r JOIN verifications w USING (tenant_id, verification_id)
-   WHERE r.tenant_id = v_tenant AND r.state = 'pending' AND r.expires_at > clock_timestamp();
+   WHERE r.tenant_id = v_tenant AND r.state = 'pending' AND r.expires_at > clock();
   IF waiting >= cap OR (v.initiator_ref NOT LIKE 'svc:%' AND by_initiator >= 4)
      OR by_session >= 4 OR by_address >= 10 THEN
-    UPDATE verifications SET status = 'unavailable', completed_at = clock_timestamp(), phone_ciphertext = NULL,
+    UPDATE verifications SET status = 'unavailable', completed_at = clock(), phone_ciphertext = NULL,
       decision_reasons = decision_reasons || 'review_queue_full'::text
       WHERE tenant_id = v_tenant AND verification_id = p_verification_id;
     RETURN 'queue_full';
@@ -731,8 +764,8 @@ BEGIN
   INSERT INTO outbox (tenant_id, kind, ref_id) VALUES (v_tenant, 'review_event', p_verification_id || ':1');
   RETURN 'queued';
 END $$;
-REVOKE ALL ON FUNCTION queue_review(text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION queue_review(text) TO tg_app;
+REVOKE ALL ON FUNCTION queue_review(text, interval) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION queue_review(text, interval) TO tg_app;
 
 -- Sweeper: one case per transaction, same lock order as every other writer.
 CREATE FUNCTION expire_review(p_tenant text, p_verification_id text) RETURNS boolean
@@ -744,13 +777,13 @@ BEGIN
   SELECT subscriber_id INTO sid FROM verifications WHERE tenant_id = p_tenant AND verification_id = p_verification_id;
   PERFORM 1 FROM subscribers WHERE tenant_id = p_tenant AND subscriber_id = sid FOR NO KEY UPDATE;
   PERFORM 1 FROM verifications WHERE tenant_id = p_tenant AND verification_id = p_verification_id FOR UPDATE;
-  UPDATE review_cases SET state = 'expired', version = version + 1, decided_at = clock_timestamp()
+  UPDATE review_cases SET state = 'expired', version = version + 1, decided_at = clock()
     WHERE tenant_id = p_tenant AND verification_id = p_verification_id AND state = 'pending'
-      AND expires_at <= clock_timestamp()
+      AND expires_at <= clock()
     RETURNING version INTO ver;
   IF NOT FOUND THEN RETURN false; END IF;
   UPDATE verifications SET status = 'expired', decision = 'deny', decision_source = 'review_timeout',
-    decision_reasons = decision_reasons || 'review_expired'::text, completed_at = clock_timestamp()
+    decision_reasons = decision_reasons || 'review_expired'::text, completed_at = clock()
     WHERE tenant_id = p_tenant AND verification_id = p_verification_id;
   INSERT INTO audit_events (tenant_id, actor_type, actor_id, action, target_id, case_version)
     VALUES (p_tenant, 'system', 'sweeper', 'review.expired', p_verification_id, ver);
@@ -779,10 +812,10 @@ BEGIN
   SELECT * INTO m FROM subscribers WHERE tenant_id = v_tenant AND subscriber_id = p_subscriber FOR NO KEY UPDATE;
   IF NOT FOUND THEN RETURN 0; END IF;
   SELECT make_interval(hours => sim_swap_window_hours) INTO span FROM tenants WHERE tenant_id = v_tenant;
-  o := least(coalesce(p_observed_at, clock_timestamp()), clock_timestamp());
+  o := least(coalesce(p_observed_at, clock()), clock());
   d := CASE WHEN p_swapped_at IS NOT NULL THEN least(p_swapped_at, o) END;
   IF o < m.sim_swap_cleared_at THEN RETURN 0; END IF;       -- a later clean result already answered it
-  IF d + span < clock_timestamp() THEN RETURN 0; END IF;    -- outside the window: changes and closes nothing
+  IF d + span < clock() THEN RETURN 0; END IF;    -- outside the window: changes and closes nothing
   IF o <= m.sim_swap_until OR m.sim_swap_until IS NULL THEN  -- otherwise the old window ended: start afresh
     swapped := m.sim_swap_swapped_at;
     undated := m.sim_swap_undated_since;
@@ -799,7 +832,7 @@ BEGIN
   PERFORM 1 FROM verifications WHERE tenant_id = v_tenant AND subscriber_id = p_subscriber
     ORDER BY verification_id FOR UPDATE;
   WITH closed AS (
-    UPDATE review_cases c SET state = 'closed', version = c.version + 1, decided_at = clock_timestamp()
+    UPDATE review_cases c SET state = 'closed', version = c.version + 1, decided_at = clock()
     FROM verifications v
     WHERE c.tenant_id = v_tenant AND c.state = 'pending' AND v.tenant_id = c.tenant_id
       AND v.verification_id = c.verification_id AND v.subscriber_id = p_subscriber
@@ -809,9 +842,9 @@ BEGIN
     SELECT v_tenant, 'system', 'policy', 'review.closed_sim_swap', verification_id, version FROM closed)
   SELECT coalesce(array_agg(verification_id), '{}') INTO ids FROM closed;
   UPDATE verifications SET status = 'denied', decision = 'deny', decision_source = 'policy',
-    completed_at = clock_timestamp(), collect_by = NULL
+    completed_at = clock(), collect_by = NULL
     WHERE tenant_id = v_tenant AND verification_id = ANY (ids);
-  UPDATE verifications v SET evidence_blocked_at = coalesce(evidence_blocked_at, clock_timestamp()), collect_by = NULL
+  UPDATE verifications v SET evidence_blocked_at = coalesce(evidence_blocked_at, clock()), collect_by = NULL
     WHERE v.tenant_id = v_tenant AND v.subscriber_id = p_subscriber AND v.decision = 'allow'
       AND NOT EXISTS (SELECT 1 FROM evidence_issues e WHERE e.tenant_id = v.tenant_id
                       AND e.verification_id = v.verification_id AND e.consumed_at IS NOT NULL);
@@ -835,7 +868,7 @@ BEGIN
   IF NOT FOUND THEN RETURN false; END IF;
   SELECT sim_swap_window_hours INTO hours FROM tenants WHERE tenant_id = v_tenant;
   IF p_window_hours IS NULL OR p_window_hours < hours THEN RETURN false; END IF;  -- narrower: no answer
-  o := least(coalesce(p_observed_at, clock_timestamp()), clock_timestamp());
+  o := least(coalesce(p_observed_at, clock()), clock());
   IF m.sim_swap_observed_at IS NULL OR o > m.sim_swap_observed_at THEN
     UPDATE subscribers SET sim_swap_swapped_at = NULL, sim_swap_undated_since = NULL, sim_swap_observed_at = NULL,
         sim_swap_dated_at = NULL, sim_swap_until = NULL, sim_swap_cleared_at = greatest(sim_swap_cleared_at, o)
@@ -870,7 +903,7 @@ BEGIN
   IF NOT FOUND OR g.kill_switch THEN RETURN 'kill_switch'; END IF;
   SELECT * INTO b FROM budgets WHERE budget_id = v_tenant FOR UPDATE;
   IF NOT FOUND OR b.kill_switch THEN RETURN 'kill_switch'; END IF;
-  t := clock_timestamp();   -- taken after the locks, so windows include every earlier reservation
+  t := clock();   -- taken after the locks, so windows include every earlier reservation
   IF (SELECT coalesce(sum(amount_minor), 0) FROM spend WHERE tenant_id = v_tenant AND state <> 'released'
       AND at > t - interval '24 hours') + p_amount > b.daily_cap_minor
    OR (SELECT coalesce(sum(amount_minor), 0) FROM spend WHERE tenant_id = v_tenant AND state <> 'released'
@@ -1014,10 +1047,10 @@ older than 30 s are refused as stale).
 -- q_swap_purge
 UPDATE tg.subscribers SET sim_swap_swapped_at = NULL, sim_swap_undated_since = NULL,
        sim_swap_dated_at = NULL, sim_swap_observed_at = NULL, sim_swap_until = NULL
- WHERE sim_swap_until < clock_timestamp();
+ WHERE sim_swap_until < tg.clock();
 -- q_cleared_purge
 UPDATE tg.subscribers SET sim_swap_cleared_at = NULL
- WHERE sim_swap_cleared_at < clock_timestamp() - interval '1 hour';
+ WHERE sim_swap_cleared_at < tg.clock() - interval '1 hour';
 ```
 
 ### 5.4 Spend (`reserve_spend`)
@@ -1040,7 +1073,7 @@ SELECT 1 FROM tg.verifications WHERE tenant_id = $1 AND verification_id = $2 FOR
 -- q_issue_insert ($3 jti). No row: refused. The application reads the row to pick the error code.
 INSERT INTO tg.evidence_issues (tenant_id, jti, verification_id, issued_at, expires_at)
 SELECT v.tenant_id, $3, v.verification_id, t.now, t.now + interval '120 seconds'
-  FROM tg.verifications v, (SELECT clock_timestamp() AS now) t
+  FROM tg.verifications v, (SELECT tg.clock() AS now) t
  WHERE v.tenant_id = $1 AND v.verification_id = $2 AND v.decision = 'allow' AND v.possession = 'verified'
    AND v.evidence_blocked_at IS NULL AND v.collect_by > t.now AND v.txn_expires_at > t.now
    AND v.oldest_observed_at > t.now - interval '30 minutes'
@@ -1050,12 +1083,12 @@ SELECT v.tenant_id, $3, v.verification_id, t.now, t.now + interval '120 seconds'
          WHERE e.tenant_id = $1 AND e.verification_id = $2 AND e.consumed_at IS NOT NULL)
 RETURNING jti;
 -- q_issue_supersede, only after a row was inserted
-UPDATE tg.evidence_issues SET superseded_at = clock_timestamp()
+UPDATE tg.evidence_issues SET superseded_at = tg.clock()
  WHERE tenant_id = $1 AND verification_id = $2 AND jti <> $3 AND superseded_at IS NULL;
 
 -- q_block_evidence ($3 operator). A repeat changes nothing, so it writes no history.
 WITH b AS (
-  UPDATE tg.verifications SET evidence_blocked_at = clock_timestamp(), collect_by = NULL
+  UPDATE tg.verifications SET evidence_blocked_at = tg.clock(), collect_by = NULL
    WHERE tenant_id = $1 AND verification_id = $2 AND decision_source = 'manual_review' AND decision = 'allow'
      AND evidence_blocked_at IS NULL
   RETURNING tenant_id, verification_id, evidence_blocked_at),
@@ -1071,9 +1104,9 @@ SELECT v.evidence_blocked_at, EXISTS (SELECT 1 FROM tg.evidence_issues e WHERE e
 -- q_consume_lock, after signatures and bindings pass
 SELECT 1 FROM tg.verifications WHERE tenant_id = $1 AND verification_id = $2 FOR SHARE;
 -- q_consume ($2 jti). One row: valid. None: replayed, superseded, blocked or expired.
-UPDATE tg.evidence_issues e SET consumed_at = clock_timestamp()
+UPDATE tg.evidence_issues e SET consumed_at = tg.clock()
  WHERE e.tenant_id = $1 AND e.jti = $2 AND e.consumed_at IS NULL AND e.superseded_at IS NULL
-   AND e.expires_at > clock_timestamp()
+   AND e.expires_at > tg.clock()
    AND NOT EXISTS (SELECT 1 FROM tg.verifications v WHERE v.tenant_id = e.tenant_id
                    AND v.verification_id = e.verification_id AND v.evidence_blocked_at IS NOT NULL)
 RETURNING e.jti;
@@ -1103,9 +1136,9 @@ The outbox is the only durable queue. It holds ids, never numbers or codes. A `r
 
 ```sql
 -- q_outbox_claim
-UPDATE tg.outbox SET claimed_until = now() + interval '30 seconds', attempts = attempts + 1
+UPDATE tg.outbox SET claimed_until = tg.clock() + interval '30 seconds', attempts = attempts + 1
  WHERE outbox_id IN (SELECT outbox_id FROM tg.outbox
-   WHERE done_at IS NULL AND available_at <= now() AND (claimed_until IS NULL OR claimed_until < now())
+   WHERE done_at IS NULL AND available_at <= tg.clock() AND (claimed_until IS NULL OR claimed_until < tg.clock())
    ORDER BY available_at, outbox_id FOR UPDATE SKIP LOCKED LIMIT 10)
 RETURNING *;
 ```
@@ -1122,22 +1155,22 @@ circuit state are in memory in each replica; they are not authoritative and rese
 | Index | Query |
 |---|---|
 | `q_latest_verification` | Operator list, newest first: `WHERE tenant_id=$1 AND (created_at, verification_id) < ($2,$3) ORDER BY created_at DESC, verification_id LIMIT $4` |
-| `q_review_queue` | Queue, longest waiting: `FROM review_cases WHERE tenant_id=$1 AND state='pending' ORDER BY requested_at`; also the pending count and the shares (`expires_at > now()`) |
+| `q_review_queue` | Queue, longest waiting: `FROM review_cases WHERE tenant_id=$1 AND state='pending' ORDER BY requested_at`; also the pending count and the shares (`expires_at > tg.clock()`) |
 | `q_by_subscriber` | `record_sim_swap`: all verifications of one number |
 | `q_live_by_subscriber` | Live verifications of one number: `WHERE tenant_id=$1 AND subscriber_id=$2 AND purpose=$3 AND audience=$4 AND status IN (...)` |
-| `q_expire_flows` | Sweeper: `WHERE status IN (...) AND expires_at <= now()` |
-| `q_purge_numbers` | `UPDATE verifications SET phone_ciphertext=NULL WHERE phone_ciphertext IS NOT NULL AND expires_at <= now()` |
-| `q_review_expiry` | `SELECT tenant_id, verification_id FROM review_cases WHERE state='pending' AND expires_at <= now() LIMIT $1`, then `expire_review` for each |
+| `q_expire_flows` | Sweeper: `WHERE status IN (...) AND expires_at <= tg.clock()` |
+| `q_purge_numbers` | `UPDATE verifications SET phone_ciphertext=NULL WHERE phone_ciphertext IS NOT NULL AND expires_at <= tg.clock()` |
+| `q_review_expiry` | `SELECT tenant_id, verification_id FROM review_cases WHERE state='pending' AND expires_at <= tg.clock() LIMIT $1`, then `expire_review` for each |
 | `q_swap_purge`, `q_cleared_purge` | Section 5.3 |
 | `q_evidence_by_vrf` | Evidence metadata, supersede and the three-issue cap |
 | `q_history` | `FROM audit_events WHERE tenant_id=$1 AND target_id=$2 ORDER BY occurred_at DESC` |
 | `q_outbox_claim` | Section 6 |
-| `q_stuck_sends` | `FROM code_sends WHERE state IN ('pending','sending','ambiguous') AND created_at < now() - $1` |
-| `q_limit_window` | `SELECT count(*), min(at) FROM limit_events WHERE tenant_id=$1 AND scope=$2 AND limit_key=$3 AND at > now() - $4` |
+| `q_stuck_sends` | `FROM code_sends WHERE state IN ('pending','sending','ambiguous') AND created_at < tg.clock() - $1` |
+| `q_limit_window` | `SELECT count(*), min(at) FROM limit_events WHERE tenant_id=$1 AND scope=$2 AND limit_key=$3 AND at > tg.clock() - $4` |
 | `q_spend_window`, `q_spend_global` | `reserve_spend` |
-| `q_idem_purge` | `DELETE FROM idempotency WHERE expires_at <= now()` |
+| `q_idem_purge` | `DELETE FROM idempotency WHERE expires_at <= tg.clock()` |
 | `q_subscriber_purge` | Retention: idle subscribers |
-| `q_demo_inbox`, `q_demo_purge` | `FROM mock.demo_messages WHERE tenant_id=$1 AND verification_id=$2 AND expires_at > now() ORDER BY sent_at DESC`; purge of expired rows |
+| `q_demo_inbox`, `q_demo_purge` | `FROM mock.demo_messages WHERE tenant_id=$1 AND verification_id=$2 AND expires_at > tg.clock() ORDER BY sent_at DESC`; purge of expired rows |
 | primary and unique keys | Lookup by HMAC, verification, jti, session token, idempotency key, cooldown |
 
 Only the outbox plan was inspected. Check the others with `EXPLAIN (ANALYZE, BUFFERS)` on realistic data in P2.
@@ -1165,7 +1198,7 @@ All periods are proposals for the owner (`docs/open-questions.md`).
 | Idempotency | 24 h | batch delete |
 | Limit events and counters | 25 h | batch delete |
 | Verifications, sends, evidence records, review cases | 90 days | batch delete, children first |
-| Operator reason text | 90 days | `reason = NULL, redacted_at = now()`; the audit row keeps only the reason id |
+| Operator reason text | 90 days | `reason = NULL, redacted_at = tg.clock()`; the audit row keeps only the reason id |
 | Subscribers and pairwise subjects | 13 months idle, never before `sim_swap_until` | batch delete; afterwards the person gets a new `sub` |
 | SIM swap memory | until `sim_swap_until`; clean result time 1 h | set NULL (§5.3) |
 | Subscribers with no verification (standalone checks only) | 25 h after last seen, if no memory is held | batch delete |
