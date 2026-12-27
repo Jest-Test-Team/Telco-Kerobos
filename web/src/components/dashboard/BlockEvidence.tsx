@@ -1,15 +1,21 @@
 'use client'
 
 import { useTranslations } from 'next-intl'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { newId } from '@/lib/api'
 import { reasonProblem, type Case, type ReasonProblem } from '@/shared/operator'
 import { ErrorText, Live, Masked } from '../ui'
 import { useDash } from './context'
-import { Dialog, Icon, useTimes } from './parts'
+import { Dialog, Icon, unknownKey, useTimes } from './parts'
 
 /** For a wrong approval. It is not an undo, so it sits apart from approve and reject. */
-export function BlockEvidence({ found, load }: { found: Case; load: () => Promise<boolean> }) {
+export function BlockEvidence({ found, load, reading, unread }: {
+  found: Case
+  load: () => Promise<boolean>
+  /** The case is being read, or the last read failed: what is on screen may be out of date. */
+  reading: boolean
+  unread: boolean
+}) {
   const t = useTranslations()
   const { at } = useTimes()
   const { session, serverNow, call, signInAgain } = useDash()
@@ -21,6 +27,11 @@ export function BlockEvidence({ found, load }: { found: Case; load: () => Promis
   const [message, setMessage] = useState<{ text: string; warn: boolean }>()
   const sending = useRef(false)
   const press = useRef<{ of: string; id: string }>(undefined)
+  const messageLine = useRef<HTMLParagraphElement>(null)
+  const unknown = message?.text === 'unknown'
+  useEffect(() => {
+    if (unknown && !saving && !reading && document.activeElement === document.body) messageLine.current?.focus()
+  }, [unknown, saving, reading])
 
   const c = found
   const available =
@@ -78,17 +89,18 @@ export function BlockEvidence({ found, load }: { found: Case; load: () => Promis
     if (message.text === 'usedAlready') {
       return t('dash.block.usedAlready', { time: c.evidence.consumed_at ? at(c.evidence.consumed_at) : '—' })
     }
+    if (message.text === 'unknown') return t(unknownKey(reading, unread))
     return t(message.text === 'neverApproved' ? 'dash.block.neverApproved' : `dash.decision.${message.text}`)
   }
 
   return (
     <div className="space-y-2" data-testid="block">
-      <Live>{message && <p className={message.warn ? 'warning' : 'notice'}><Icon>{message.warn ? '⚠' : '✓'}</Icon>{text()}</p>}</Live>
+      <Live>{message && <p className={message.warn ? 'warning' : 'notice'} ref={messageLine} tabIndex={-1}><Icon>{message.warn ? '⚠' : '✓'}</Icon>{text()}</p>}</Live>
       {refused && <p role="alert" className="warning"><Icon>⚠</Icon>{t('dash.decision.lapsed')}</p>}
       {available && (stale ? (
         <button type="button" className="btn-secondary" onClick={signInAgain}>{t('dash.block.signInAgain')}</button>
       ) : (
-        <button type="button" className="btn-secondary" onClick={() => { setMessage(undefined); setFieldError(undefined); setAsking(true) }}>
+        <button type="button" className="btn-secondary" disabled={reading || unread} onClick={() => { setMessage(undefined); setFieldError(undefined); setAsking(true) }}>
           {t('dash.block.open')}
         </button>
       ))}
@@ -114,6 +126,7 @@ export function BlockEvidence({ found, load }: { found: Case; load: () => Promis
             <p id="block-hint" className="text-sm">{t('dash.decision.hint')}</p>
             {fieldError && <div role="alert"><ErrorText id="block-error">{t(`dash.decision.field.${fieldError}`)}</ErrorText></div>}
           </div>
+          <Live>{saving && unknown && <p className="warning"><Icon>⚠</Icon>{t('dash.decision.unknownReading')}</p>}</Live>
           <div className="flex flex-wrap gap-3">
             <button type="button" className="btn-secondary" disabled={saving} onClick={() => { setAsking(false); setReason('') }}>{t('dash.confirm.back')}</button>
             <button type="button" className="btn-primary" disabled={saving} aria-busy={saving} onClick={() => void block()}>
