@@ -25,8 +25,8 @@ TELCOGUARD_BACKEND=standin pnpm dev     # http://127.0.0.1:3000
 
 | `TELCOGUARD_PUBLIC_ORIGIN` | The address operators reach the dashboard at, for the sign-in return. Default: the request's own host, which the sign-in service must have registered exactly. |
 
-The operator routes use `TELCOGUARD_API_URL` with the operator's own session and never the API key. The real
-service answers them `501` today, and the dashboard then says so.
+The operator routes use `TELCOGUARD_API_URL` with the operator's own session and never the API key. The phase 3
+service answers them; from a service that does not (`501`), the dashboard says so.
 
 `standin` refuses to run when `TELCOGUARD_API_URL` or `TELCOGUARD_API_KEY` is set, and a configured service
 that fails is never replaced by the stand-in.

@@ -34,8 +34,9 @@ export function BlockEvidence({ found, load, reading, unread }: {
   }, [unknown, saving, reading])
 
   const c = found
+  // Never without the decision history: whoever blocks has to see who approved, and whether it is blocked already.
   const available =
-    c.review.allowed_actions.includes('block_evidence') && c.evidence.state !== 'blocked' &&
+    !!c.review.history && c.review.allowed_actions.includes('block_evidence') && c.evidence.state !== 'blocked' &&
     session.operator.permissions.includes('review_verifications')
   const stale = refused || serverNow >= Date.parse(session.decision_auth_expires_at)
   const winner = c.review.history?.find((h) => h.decision === 'approved')

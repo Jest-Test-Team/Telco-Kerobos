@@ -3,7 +3,8 @@
  * simulated sign-in service. Everything here is made up and held in memory.
  */
 import { createHash, randomBytes } from 'node:crypto'
-import { reasonProblem, type Gap, type Permission } from '../../shared/operator.ts'
+import { GAPS, reasonProblem, type Gap, type Permission } from '../../shared/operator.ts'
+import { STATUSES } from '../../shared/types.ts'
 import type { UpstreamRequest, UpstreamResponse } from '../upstream.ts'
 import { TENANT, gapsFor, iso, problem, type Record_, type StandIn } from './core.ts'
 
@@ -48,6 +49,8 @@ function reasonAnswer(reason: unknown): UpstreamResponse | null {
   const wrong = reasonProblem(reason)
   return wrong ? problem(422, wrong === 'reason_required' ? 'reason_required' : 'reason_invalid') : null
 }
+
+const unknownFields = (body: Dict, known: string[]) => Object.keys(body).some((k) => !known.includes(k))
 
 const hash = (value: string) => createHash('sha256').update(value).digest('base64url')
 const secret = () => randomBytes(32).toString('base64url')
@@ -110,7 +113,7 @@ export class OperatorStandIn {
       return problem(401, 'unauthorized')
     }
     if (method !== 'GET' && request.headers?.['TG-CSRF-Token'] !== session.csrf) return problem(403, 'csrf_failed')
-    if (request.headers?.['TG-Background-Refresh'] !== 'true') session.usedAt = now
+    if (method !== 'GET' || request.headers?.['TG-Background-Refresh'] !== 'true') session.usedAt = now
     const operator = session.operator === 'stranger' ? undefined : this.accounts[session.operator]
     if (!operator) return problem(403, 'forbidden')
 
@@ -122,30 +125,36 @@ export class OperatorStandIn {
     if (!operator.permissions.includes('view_verifications')) return problem(403, 'forbidden')
     if (method === 'GET' && path === '/v1/operator/verifications') return this.list(operator, request.query ?? {})
 
-    const match = /^\/v1\/operator\/verifications\/(vrf_[0-9a-f]{32})(?:\/(decision|block-evidence))?$/.exec(path)
-    if (!match) return problem(404, 'not_found')
+    const match = /^\/v1\/operator\/verifications\/([^/]+)(?:\/(decision|block-evidence))?$/.exec(path)
+    if (!match || (method === 'GET') !== !match[2]) return problem(404, 'not_found')
     const [, id, action] = match
-    const record = this.standIn.records.get(id!)
-    // Another tenant's case does not exist for this operator.
-    if (record) this.standIn.expire(record)
-    const own = record && record.tenant === TENANT ? record : undefined
-    if (method === 'GET') {
-      return !action && own ? { status: 200, body: this.view(own, operator, true) } : problem(404, 'not_found')
+    // A decision or a block: role, then the age of the sign-in, then the key, and only then the case.
+    if (action) {
+      if (!operator.permissions.includes('review_verifications')) return problem(403, 'forbidden')
+      if (now >= session.authAt + FRESH_MS) return problem(401, 'reauth_required')
     }
-    if (!action) return problem(404, 'not_found')
-    if (!operator.permissions.includes('review_verifications')) return problem(403, 'forbidden')
-    if (!own) return problem(404, 'not_found')
-    if (now >= session.authAt + FRESH_MS) return problem(401, 'reauth_required')
-
+    const record = this.standIn.records.get(id!)
+    if (record) this.standIn.expire(record)
     const key = request.headers?.['Idempotency-Key']
-    if (!key || !/^[A-Za-z0-9_-]{16,128}$/.test(key)) return problem(400, 'invalid_request')
-    const scope = `${TENANT}\n${path}\n${key}`
-    const digest = hash(JSON.stringify(request.body))
+    if (action && /^vrf_[0-9a-f]{32}$/.test(id!) && (!key || !/^[A-Za-z0-9_-]{16,128}$/.test(key))) {
+      return problem(400, 'invalid_request')
+    }
+    // Another tenant's case does not exist for this operator.
+    if (!record || record.tenant !== TENANT) return problem(404, 'not_found')
+    if (!action) return { status: 200, body: this.view(record, operator, true) }
+
+    // Keys belong to the tenant and the operation; what was asked includes the case and the operator.
+    const scope = `${TENANT}\n${action}\n${key}`
+    const digest = hash(JSON.stringify([path, operator.id, request.body]))
     const stored = this.standIn.replies.get(scope)
-    if (stored) return stored.hash === digest ? structuredClone(stored.reply) : problem(422, 'idempotency_mismatch')
+    if (stored) {
+      if (stored.hash !== digest) return problem(422, 'idempotency_mismatch')
+      const replay = structuredClone(stored.reply)
+      return { ...replay, headers: { ...replay.headers, 'idempotent-replayed': 'true' } }
+    }
     const body = (request.body ?? {}) as Dict
-    const reply = action === 'decision' ? this.decide(own, operator, body) : this.block(own, operator, body)
-    if (reply.status < 500 && reply.status !== 429) {
+    const reply = action === 'decision' ? this.decide(record, operator, body) : this.block(record, operator, body)
+    if (reply.status < 500 && ![401, 403, 404, 429].includes(reply.status)) {
       this.standIn.replies.set(scope, { hash: digest, reply: structuredClone(reply) })
     }
     return reply
@@ -154,27 +163,35 @@ export class OperatorStandIn {
   private authorize(input: unknown): UpstreamResponse {
     const body = (input ?? {}) as Dict
     const uri = body['redirect_uri']
-    if (typeof uri !== 'string' || Object.keys(body).some((k) => k !== 'redirect_uri' && k !== 'fresh_login')) {
+    const fresh = body['fresh_login'] ?? false
+    if (typeof uri !== 'string' || typeof fresh !== 'boolean' || unknownFields(body, ['redirect_uri', 'fresh_login'])) {
       return problem(400, 'invalid_request')
     }
     // "Registered exactly": the stand-in registers the dashboard's own return path, on any loopback port.
     const url = URL.canParse(uri) ? new URL(uri) : null
     if (!url || url.pathname !== '/api/operator/callback' || url.search) return problem(400, 'invalid_request')
     const state = secret()
-    this.states.set(state, { redirectUri: uri, fresh: body['fresh_login'] === true, at: this.standIn.now() })
+    this.states.set(state, { redirectUri: uri, fresh, at: this.standIn.now() })
     const authorization = new URL(this.idpUrl(uri))
     authorization.searchParams.set('state', state)
+    if (fresh) {
+      authorization.searchParams.set('prompt', 'login')
+      authorization.searchParams.set('max_age', '0')
+    }
     return { status: 200, body: { authorization_url: authorization.href, state } }
   }
 
   private createSession(input: unknown): UpstreamResponse {
     const body = (input ?? {}) as Dict
     const { state, code } = body
-    if (typeof state !== 'string' || typeof code !== 'string') return problem(400, 'invalid_request')
-    const started = this.states.get(state)
-    const signedIn = this.codes.get(code)
-    this.states.delete(state)
-    this.codes.delete(code)
+    const given = (value: unknown, max: number) => typeof value === 'string' && value.length > 0 && value.length <= max
+    if (!given(state, 128) || !given(code, 2048) || unknownFields(body, ['state', 'code'])) {
+      return problem(400, 'invalid_request')
+    }
+    const started = this.states.get(state as string)
+    const signedIn = this.codes.get(code as string)
+    this.states.delete(state as string)
+    this.codes.delete(code as string)
     const now = this.standIn.now()
     if (!started || !signedIn || signedIn.state !== state || now >= started.at + STATE_MS) {
       return problem(401, 'unauthorized')
@@ -212,7 +229,8 @@ export class OperatorStandIn {
     const offset = cursor === undefined ? 0 : Number(Buffer.from(cursor, 'base64url').toString())
     if (
       !Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(offset) || offset < 0 ||
-      !['newest', 'longest_waiting'].includes(sort) || (reviewState !== undefined && reviewState !== 'pending')
+      !['newest', 'longest_waiting'].includes(sort) || (reviewState !== undefined && reviewState !== 'pending') ||
+      (status !== undefined && !STATUSES.some((s) => s === status))
     ) {
       return problem(400, 'invalid_request')
     }
@@ -221,9 +239,11 @@ export class OperatorStandIn {
       .filter((r) => r.tenant === TENANT)
       .filter((r) => (status ? r.status === status : true))
       .filter((r) => (reviewState ? r.status === 'manual_review' : true))
-      .sort((a, b) =>
-        sort === 'newest' ? b.createdAt - a.createdAt : (a.review.requestedAt ?? Infinity) - (b.review.requestedAt ?? Infinity),
-      )
+      // Longest waiting: the cases still waiting, oldest first, then everything else newest first.
+      .sort((a, b) => {
+        const since = (r: Record_) => (sort === 'longest_waiting' && r.status === 'manual_review' ? r.review.requestedAt! : Infinity)
+        return since(a) === since(b) ? b.createdAt - a.createdAt : since(a) - since(b)
+      })
     const at = (n: number) => Buffer.from(String(n)).toString('base64url')
     return {
       status: 200,
@@ -253,8 +273,15 @@ export class OperatorStandIn {
         }
       : {}
     const consumed = e.consumedAt ? { consumed_at: iso(e.consumedAt) } : {}
+    // Shown for as long as evidence may still be asked for, also once one has been issued.
+    const collect =
+      record.decision === 'allow' && !e.consumedAt && e.collectBy && this.standIn.now() < e.collectBy
+        ? { collect_by: iso(e.collectBy) }
+        : {}
     if (e.blockedAt) return { state: 'blocked', ...issued, ...consumed, blocked_at: iso(e.blockedAt) }
-    if (e.issuedAt) return { state: this.standIn.now() < e.expiresAt! ? 'valid' : 'expired', ...issued, ...consumed }
+    if (e.issuedAt) {
+      return { state: this.standIn.now() < e.expiresAt! ? 'valid' : 'expired', ...issued, ...consumed, ...collect }
+    }
     const reason = ['code_available', 'code_sent', 'checking_network'].includes(record.status)
       ? 'in_progress'
       : record.status === 'manual_review'
@@ -264,8 +291,7 @@ export class OperatorStandIn {
           : record.status === 'verified' || record.status === 'approved'
             ? 'not_requested'
             : 'decision_not_allow'
-    const collect = reason === 'not_requested' && e.collectBy && this.standIn.now() < e.collectBy
-    return { state: 'not_issued', not_issued_reason: reason, ...(collect ? { collect_by: iso(e.collectBy!) } : {}) }
+    return { state: 'not_issued', not_issued_reason: reason, ...collect }
   }
 
   view(record: Record_, operator: Operator, detail: boolean): Dict {
@@ -285,9 +311,8 @@ export class OperatorStandIn {
       audience: 'routekit',
       phone_masked: record.masked,
       method: record.method,
-      possession: record.proven
-        ? 'verified'
-        : ['code_available', 'code_sent'].includes(record.status) ? 'pending' : 'not_verified',
+      // `not_verified` only once the code attempts are used up; until then it is simply not proven yet.
+      possession: record.proven ? 'verified' : record.status === 'failed' ? 'not_verified' : 'pending',
       system_decision: record.systemDecision,
       decision: record.decision,
       decision_reasons: [...record.reasons],
@@ -304,14 +329,14 @@ export class OperatorStandIn {
         : {}),
       review: {
         state: review.state,
-        version: review.version,
+        // Without a review case there is no version, time, approval count or history.
+        ...(review.state === 'not_required' ? {} : { version: review.version, required_approvals: 1 }),
         ...(review.requestedAt ? { requested_at: iso(review.requestedAt) } : {}),
         ...(review.expiresAt ? { expires_at: iso(review.expiresAt) } : {}),
-        required_approvals: 1,
         allowed_actions: allowed,
         ...(unavailable && !allowed.length ? { unavailable_reason: unavailable } : {}),
-        ...(pending ? { required_gaps: gapsFor(record) } : {}),
-        ...(detail ? { history: structuredClone(review.history) } : {}),
+        ...(pending && gapsFor(record).length ? { required_gaps: gapsFor(record) } : {}),
+        ...(detail && review.state !== 'not_required' ? { history: structuredClone(review.history) } : {}),
       },
     }
   }
@@ -325,7 +350,11 @@ export class OperatorStandIn {
     // Only the effective decision changes: the system decision, signals and possession stay as they were.
     record.decision = decision === 'approve' ? 'allow' : 'deny'
     record.reasons.push(decision === 'approve' ? 'review_approved' : 'review_rejected')
-    if (decision === 'approve') record.evidence.collectBy = this.standIn.now() + 30 * 60_000
+    if (decision === 'approve') {
+      // 30 minutes from the oldest observation used, not from the decision.
+      const seen = Object.values(record.signals ?? {}).flatMap((s) => (s.observed_at ? [Date.parse(s.observed_at)] : []))
+      record.evidence.collectBy = Math.min(this.standIn.now(), ...seen) + 30 * 60_000
+    }
     this.standIn.finish(record, decision === 'approve' ? 'approved' : 'denied', decision === 'approve' ? [] : ['restart'])
     this.standIn.log(record, {
       actor: { type: 'operator', id: operator.id, display_name: operator.name },
@@ -336,19 +365,26 @@ export class OperatorStandIn {
   }
 
   private decide(record: Record_, operator: Operator, body: Dict): UpstreamResponse {
-    const { decision, reason, review_version: version, acknowledged_gaps: gaps = [], ...rest } = body
-    const wrongReason = reasonAnswer(reason)
+    const { decision, reason, review_version: version, acknowledged_gaps: given, ...rest } = body
+    const gaps = given ?? []
+    // The request itself is judged first, its reason included, and only then the case.
     if (
-      wrongReason?.status === 400 ||
       Object.keys(rest).length || (decision !== 'approve' && decision !== 'reject') ||
-      !Number.isInteger(version) || !Array.isArray(gaps)
+      !Number.isInteger(version) || (version as number) < 1 || (version as number) > 2 ** 30 ||
+      !Array.isArray(gaps) || new Set(gaps).size !== gaps.length || gaps.some((g) => !GAPS.some((known) => known === g))
     ) {
       return problem(400, 'invalid_request')
     }
+    const wrongReason = reasonAnswer(reason)
+    if (wrongReason) return wrongReason
     if (record.initiatorRef === operator.userRef || record.endUserRef === operator.userRef) {
       return problem(403, 'self_review_forbidden')
     }
     const state = record.review.state
+    // Never queued, so there is nothing to decide. Someone's own verification is refused before that.
+    if (state === 'not_required') {
+      return problem(409, decision === 'approve' && !record.proven ? 'possession_not_proven' : 'review_not_pending')
+    }
     if (state === 'approved' || state === 'rejected') {
       const winner = record.review.history.find((h) => h.decision === 'approved' || h.decision === 'rejected')!
       return problem(409, 'review_already_decided', {
@@ -359,9 +395,8 @@ export class OperatorStandIn {
         },
       })
     }
-    if (state !== 'pending') return problem(409, record.proven ? 'review_not_pending' : 'possession_not_proven')
+    if (state !== 'pending') return problem(409, 'review_not_pending')
     if (version !== record.review.version) return problem(409, 'review_version_conflict')
-    if (wrongReason) return wrongReason
     if (decision === 'approve') {
       if (!record.proven) return problem(409, 'possession_not_proven')
       if (record.signals?.sim_swap.state === 'detected') return problem(409, 'review_not_pending')
@@ -378,11 +413,12 @@ export class OperatorStandIn {
   private block(record: Record_, operator: Operator, body: Dict): UpstreamResponse {
     const { reason, ...rest } = body
     const wrongReason = reasonAnswer(reason)
-    if (Object.keys(rest).length || wrongReason?.status === 400) return problem(400, 'invalid_request')
-    if (record.status !== 'approved') return problem(409, 'invalid_state')
+    if (Object.keys(rest).length) return problem(400, 'invalid_request')
     if (wrongReason) return wrongReason
+    if (record.status !== 'approved') return problem(409, 'invalid_state')
     if (!record.evidence.blockedAt) {
       record.evidence.blockedAt = this.standIn.now()
+      delete record.evidence.collectBy
       this.standIn.log(record, {
         actor: { type: 'operator', id: operator.id, display_name: operator.name },
         decision: 'evidence_blocked',

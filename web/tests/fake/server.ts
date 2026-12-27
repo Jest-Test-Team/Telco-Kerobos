@@ -64,9 +64,16 @@ createServer(async (request, response) => {
     response.writeHead(result.status, { 'Content-Type': 'text/html; charset=utf-8' })
     return response.end(result.html)
   }
-  const body = raw ? JSON.parse(raw) : undefined
+  // What is not JSON goes on as text, so that the stand-in refuses it (400) as the service does.
+  let body: any
+  try {
+    body = raw ? JSON.parse(raw) : undefined
+  } catch {
+    body = raw
+  }
   const send = (status: number, payload: unknown, headers: Record<string, string> = {}) => {
-    response.writeHead(status, { 'Content-Type': 'application/json', ...headers })
+    const type = status < 400 ? 'application/json' : 'application/problem+json'
+    response.writeHead(status, { 'Content-Type': type, ...headers })
     response.end(JSON.stringify(payload))
   }
 
