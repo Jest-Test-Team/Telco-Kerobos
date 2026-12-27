@@ -87,7 +87,7 @@ func Run(ctx context.Context, admin *pgxpool.Config, ring *keys.Ring, names ...s
 			if err := exec(`UPDATE tg.api_keys SET revoked_at = tg.clock() WHERE tenant_id=$1 AND revoked_at IS NULL`, t.TenantID); err != nil {
 				return err
 			}
-			for _, k := range []Key{{Name: "full", Scopes: Scopes}, {Name: "no-results", Scopes: without(Scopes, "results:read")}} {
+			for _, k := range keysOfATenant() {
 				id, secret := make([]byte, 6), make([]byte, 32)
 				rand.Read(id)
 				rand.Read(secret)
@@ -128,6 +128,17 @@ func Run(ctx context.Context, admin *pgxpool.Config, ring *keys.Ring, names ...s
 		return nil
 	})
 	return out, err
+}
+
+// keysOfATenant are the demo keys. "web" is the web app's and "relying" the demo relying service's, each with only
+// what that one does (architecture §4.4). "full" and "no-results" are for tests.
+func keysOfATenant() []Key {
+	return []Key{
+		{Name: "full", Scopes: Scopes},
+		{Name: "no-results", Scopes: without(Scopes, "results:read")},
+		{Name: "relying", Scopes: []string{"results:read", "evidence:issue", "evidence:verify"}},
+		{Name: "web", Scopes: []string{"verifications:write", "verifications:read", "demo:inbox"}},
+	}
 }
 
 func without(list []string, x string) (out []string) {

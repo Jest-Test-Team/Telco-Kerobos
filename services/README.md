@@ -20,8 +20,9 @@ scripts/pg-stop.sh                       # when done; deletes the data (--keep k
 
 - The API listens on `127.0.0.1:8080`.
 - `demo-seed` writes `.local/demo-keys.json` (mode 0600, ignored by git): tenants `demo-a` and `demo-b`, each with a
-  key `full` (every tenant scope) and a key `no-results` (the same without `results:read`), for the audiences
-  `routekit` and `demo-shop`. Running it again replaces the keys and the file. It takes `--config` too, and
+  four keys for the audiences `routekit` and `demo-shop`: `web` for the web app (`verifications:write`,
+  `verifications:read`, `demo:inbox`), `relying` for the demo relying service (`results:read`, `evidence:issue`,
+  `evidence:verify`), and for the tests `full` (every tenant scope) and `no-results` (all but `results:read`). Running it again replaces the keys and the file. It takes `--config` too, and
   `base_url` follows `listen` there.
 - `.local/keys/` holds the generated master and signing keys. Delete `.local/` only together with the database.
 - `TELCOGUARD_DATABASE_URL` is the administrator URL, used by `migrate` and `demo-seed`. `serve` derives two
