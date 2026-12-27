@@ -156,8 +156,9 @@ order, stopping at the first failure in steps 1 to 6:
 3. **Keys.** Look up `tg_ks` in the cached set from the **configured** issuer. Its `es256_kid` and
    `mldsa65_kid` must equal the two headers' `kid`s. The algorithm comes from the key, and must equal `alg`.
    Else `unknown_key`.
-4. **Key status.** `active` or `retired`, not `revoked` or `next`; the status information is at most 60 s old.
-   Else `key_revoked` or `unknown_key`. The key set's `not_before`..`not_after` window needs `iat`, so it is
+4. **Key status.** `active` or `retired`, not `revoked` or `next`. Else `key_revoked` or `unknown_key`. The
+   status information is at most 60 s old; if it is older and cannot be refreshed, the check is not completed,
+   which is neither a pass nor a refusal (§4.3). The key set's `not_before`..`not_after` window needs `iat`, so it is
    checked after step 6, once the payload is decoded; outside it: `unknown_key`.
 5. **Both signatures** over their exact signing inputs. Else `signature_invalid`.
 6. **Decode the payload** and check it against the `EvidenceClaims` schema, rejecting unknown claims. Else
@@ -212,6 +213,22 @@ verify, that token is spent and no further evidence is issued for the verificati
 again. Blocking and consumption are ordered: whichever commits first wins, and a block after consumption
 reports `already_consumed: true`.
 
+### 4.3 When a relying service uses both checks
+
+1. The offline check comes first. Online verify is called only after it has passed.
+2. **A definite refusal offline** (malformed, unknown profile, wrong signature set, unknown or revoked key after a
+   fresh fetch (§6), wrong signature, any binding or environment mismatch, issued in the future, expired): stop,
+   do not call online verify, do nothing with the evidence. The online call can use up evidence that will never
+   be acted on, and its answer could not change the outcome.
+3. **An offline check that could not be completed** (key document unreachable, or key status older than 60 s and
+   not refreshable): this is no answer, neither pass nor refusal. Do not call online verify and do not act. Retry
+   the key fetch a few times while the evidence is still valid. After that, keep the action pending and ask for
+   new evidence later, within the limit of issues and `collect_by`. Verify consumes the evidence, and if the keys
+   stay away the action could still not go ahead.
+4. **Offline passed, online gives no answer:** do not act. The evidence may have been consumed, so request new
+   evidence; if it was consumed, that request answers `409 evidence_not_available` and the person verifies again.
+5. A service that by choice uses only online verify makes no offline check, and rules 1 to 3 do not apply to it.
+
 ## 5. Downgrade prevention
 
 - The verifier's allow-list of profiles is local configuration. A token cannot choose what is acceptable.
@@ -234,11 +251,12 @@ plus `tg_key_sets`.
 | `revoked` | Verifiers reject everything signed by it. Stays listed. |
 
 - Rotate both keys of a set together, every 90 days (proposed), and immediately on suspicion.
-- Verifiers cache at most 60 s. If status is older than that and cannot be refreshed, reject. So revocation
+- Verifiers cache at most 60 s. If status is older than that and cannot be refreshed, do not act (§4.3). So revocation
   reaches every verifier within 60 s, including during an outage of the key endpoint; the price is that the key
   endpoint's availability limits verification. It should therefore be served as static content apart from the
   API (architecture §7), never cached anywhere for more than 60 s.
-- On an unknown `tg_ks`, refetch at most once per 10 s.
+- On an unknown `tg_ks` or `kid`, fetch the document once more before calling it `unknown_key`; make at most one
+  such fetch per 10 s, and a document fetched within those 10 s counts as that fetch.
 - The signer is the only workload that can use the private keys. Production keys must be non-exportable. Whether
   an available key service or HSM can hold ML-DSA-65 keys this way was **not verified**; until one is chosen,
   production signing is blocked. Mock deployments use file keys.

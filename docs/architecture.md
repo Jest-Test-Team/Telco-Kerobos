@@ -213,33 +213,42 @@ sequenceDiagram
   R->>R: store a fresh nonce on the action
   R->>C: issue evidence (nonce, transaction)
   R->>R: offline check with published keys (both signatures)
-  R->>R: begin transaction, lock the pending action
-  R->>C: online verify (accepted_environments: mock)
-  alt both checks pass
-    R->>R: use nonce once, record jti, do the pretend action, commit
-  else either fails or cannot be answered
-    R->>R: roll back, do nothing
+  alt offline check passed
+    R->>R: begin transaction, lock the pending action
+    R->>C: online verify (accepted_environments: mock)
+    alt online verify passed
+      R->>R: use nonce once, record jti, do the pretend action, commit
+    else refused or no answer
+      R->>R: roll back, do nothing
+    end
+  else refused, or the check could not be completed
+    Note over R,C: online verify is not called
   end
-  R-->>W: offline result, online result, action done or not
+  R-->>W: offline result, online result or "not asked", action done or not
 ```
 
 The relying service stores the `verification_id` with its own pending action when the verification is created,
 and accepts no other for that action: a result does not say which transaction it belongs to, and no field is
 added for that. Issue also refuses a wrong transaction with `422 transaction_mismatch`.
 
-A relying service whose offline check fails stops there; it need not call online verify, and doing so would spend
-a token it has already refused. The demo calls both only to show both results.
+The offline check comes first, and online verify is called only after it has passed (evidence spec §4.3). When the
+offline check refuses the evidence or cannot be completed, the online result is shown as "not asked". A relying
+service that by choice uses only online verify makes no offline check.
 
 It shows both results side by side. The offline check proves what was signed and for which action; only the
 online check sees `superseded` and `evidence_blocked`; only the local transaction makes the action happen once
 (evidence spec §4.2 lists each guarantee and what offline-only loses). The online call has a 2 s timeout and no
-answer means no action. Accepting `mock` is explicit configuration; a production verifier would reject this
+answer means no action; the evidence may have been consumed, so the service asks for new evidence (and if it was
+consumed, that request answers `409 evidence_not_available`, see the table). Accepting `mock` is explicit configuration; a production verifier would reject this
 evidence. If the local commit fails after the online check consumed the token, the person verifies again.
 
 | Outcome | What the service does |
 |---|---|
 | `manual_review` | waits and polls the result; issues nothing |
 | `denied`, `failed`, `expired`, `unavailable` | drops the pending action |
+| offline check refuses: malformed, unknown profile, wrong signature set, unknown (after a fresh fetch) or revoked key, wrong signature, any binding or environment mismatch, issued in the future, expired | stops: does not call online verify, does nothing with the evidence |
+| offline check cannot be completed: key document unreachable, or key status older than 60 s and not refreshable | no answer, neither pass nor refusal: does not call online verify and does not act; retries the key fetch a few times while the evidence is valid, then keeps the action pending and asks for new evidence later, within the 3 issues and `collect_by` |
+| offline passed, online verify gives no answer | does not act; asks for new evidence, since this one may have been consumed |
 | issue answers `503` | a few quick tries, then keeps the action pending and lets the caller come back until `collect_by` |
 | `evidence_blocked`, `observations_stale`, `transaction_expired` | drops the action and asks the person to start again |
 | issue answers `409 evidence_not_available`: a fourth issue for the verification, or one after its evidence was consumed | drops the action and asks the person to start again |
