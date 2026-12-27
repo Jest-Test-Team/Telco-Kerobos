@@ -172,8 +172,11 @@ order, stopping at the first failure in steps 1 to 6:
    A relying service gets its issuer and tenant id out of band when it is onboarded, and never takes them from a
    token or from the key document. It should also compare `verification_id` with the one stored with its pending
    action: a recommended extra check of its own, since online verify takes no such input.
-8. **Environment.** A production verifier accepts only `env: production`, and every `environment` inside
-   `possession_check` and `signals` must also be `production`. Mock evidence is rejected.
+8. **Environment.** The verifier has a configured list of accepted environments, the same list it sends to
+   online verify as `accepted_environments`. The top-level `env`, `possession_check.environment` and the
+   `environment` of each signal that has one must all be in it, else `environment_not_accepted`. A production
+   verifier's list is only `production`, so mock evidence is rejected. A mock-mode verifier's list is only
+   `mock`, so production evidence, and mixed evidence with a nested `production` value, is rejected.
 9. **Time.** `exp - iat <= 120`; `iat <= now + 10 s`; `now < exp + 10 s`.
 10. **Policy.** `possession == verified` and `decision == allow`; apply any stricter local rule, for example
     refusing `decision_source: manual_review` or requiring a signal to be `not_detected`. A valid signature is

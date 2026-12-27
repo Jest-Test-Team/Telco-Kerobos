@@ -181,3 +181,32 @@ func TestDualSignatureAndContextNegatives(t *testing.T) {
 		t.Error("retired key must still verify")
 	}
 }
+
+// Step 8: every environment in the evidence must be one the verifier accepts, the nested ones too.
+func TestEveryEnvironmentMustBeAccepted(t *testing.T) {
+	ring, err := keys.New(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*evidence.Claims){
+		"env":              func(c *evidence.Claims) { c.Env = "production" },
+		"possession_check": func(c *evidence.Claims) { c.PossessionCheck.Environment = "production" },
+		"sim_swap":         func(c *evidence.Claims) { c.Signals.SimSwap.Environment = "production" },
+		"network_number_mismatch": func(c *evidence.Claims) {
+			c.Signals.Mismatch = c.Signals.SimSwap
+			c.Signals.Mismatch.Environment = "production"
+		},
+	} {
+		c := sample()
+		change(&c)
+		tok, err := ring.Sign(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(tok)
+		want := expectFor(c) // accepts mock only
+		if got := evidence.Verify(raw, ring.Published(), want); !slices.Equal(got.Reasons, []string{"environment_not_accepted"}) {
+			t.Errorf("production %s, mock verifier: %v", name, got.Reasons)
+		}
+	}
+}
