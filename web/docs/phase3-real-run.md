@@ -1,5 +1,39 @@
 # Phase 3 dashboard against the real operator service
 
+## Run on the joined branch (2026-12-28)
+
+This section is newer than the rest of the report, which is left as it was.
+
+Commit `4b6f2334668bbfbb912f46bcb1c7afed678ebbbf532031bf8790a6a46f09937b` on `killinger-dev/telcoguard-phase3`:
+service, screens and these tests together, with a new database. Loopback ports: Postgres 56435, service 18080,
+test sign-in provider 18081, web app 18300, checking pass-through 18302. As before, `velocity_rise_floor` and
+`velocity_min_sends` were raised in the throwaway database so that the run does not block itself.
+
+| Run | Passed | Failed | Skipped |
+| --- | --- | --- | --- |
+| Direct calls, `tests/real/operator.test.ts` | 52 | 0 | 0 |
+| `tests/real/contract.test.ts` | 20 | 0 | 0 |
+| Browser, `dashboard.spec.ts` and `screens.spec.ts` (`pnpm test:real`) | 143 | 0 | 0 |
+| Unit tests (no service) | 159 | 0 | 0 |
+| Browser with the fake service (`pnpm test`), repeated whole | 471 | 0 | 0 |
+
+The first `pnpm test` had 470 passed and 1 failed: `results.spec.ts:231` (`en`, "verification timed out") did not
+show the heading within 5 seconds. It passed alone in both languages and in the repeated whole run.
+
+`telcoguard audit-verify` agreed afterwards. The service logged one error: the `503` of the decision request that
+the "lost answer" test aborts on purpose.
+
+Of the differences listed below:
+
+1. Fixed: a case that needed no review no longer reports a history error.
+2. Fixed: such a decision now answers `409`, and the contract says so.
+3. Unchanged in the screens. The contract now says that a repeat passes the same checks as a first request.
+4. Fixed.
+
+Of the notes on `services/README.md`, 1 to 3 are now covered there, and so is the shared request rate.
+
+## The first run
+
 Run on 2026-12-27. Test task: no screen was changed.
 
 | | |
