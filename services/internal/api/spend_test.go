@@ -299,6 +299,45 @@ func TestT07_ARejectedNumberLooksLikeASend(t *testing.T) {
 	want(t, submitAs(e, vid, a, code), 422, "code", "code_incorrect", "attempts_remaining", "4")
 }
 
+// counted records how often a provider was asked.
+type counted struct {
+	provider.CodeSender
+	asked int
+}
+
+func (c *counted) Send(ctx context.Context, op provider.SendOp) provider.SendOutcome {
+	c.asked++
+	return c.CodeSender.Send(ctx, op)
+}
+
+// A provider that refuses this number is not worked around with another one, and the caller sees a normal send
+// (contract, "Anti-enumeration and SMS pumping"). Only a definite non-send fails over.
+func TestT07_ARejectionDoesNotFailOver(t *testing.T) {
+	e := env(t)
+	for n, c := range []struct {
+		first provider.SendOutcome
+		asked int
+	}{{provider.Rejected, 0}, {provider.Ambiguous, 0}, {provider.NotSent, 1}} {
+		second := &counted{CodeSender: &sender{provider.Accepted}}
+		e.Svc.Providers.Senders["sms"] = []provider.CodeSender{&sender{c.first}, second}
+		a := someone(40 + n)
+		vid := open(e, 40+n, a)
+		r := sendAs(e, vid, a)
+		want(t, r, 200, "status", "code_sent")
+		delivery := map[provider.SendOutcome]string{provider.Rejected: "accepted", provider.Ambiguous: "unknown",
+			provider.NotSent: "accepted"}[c.first]
+		if code, _ := r.Body["code"].(map[string]any); code["delivery"] != delivery {
+			t.Errorf("%s: %s", c.first, r.Raw)
+		}
+		if second.asked != c.asked {
+			t.Errorf("after %s the second provider was asked %d times, want %d", c.first, second.asked, c.asked)
+		}
+		if got := testenv.One[int](e, "SELECT count(*) FROM tg.code_sends WHERE verification_id=$1", vid); got != 1 {
+			t.Errorf("%s: %d sends", c.first, got)
+		}
+	}
+}
+
 type capture struct {
 	provider.CodeSender
 	code *string

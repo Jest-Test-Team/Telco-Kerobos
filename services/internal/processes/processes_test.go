@@ -477,3 +477,46 @@ func TestTwoProcessesShareEveryLimit(t *testing.T) {
 		t.Errorf("%s messages after the outage", n)
 	}
 }
+
+// An operator revokes a signing key set by editing the key file and restarting the service, which reads it at start.
+func TestProcessRevokedKeyInTheKeyFile(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	p := c.start("")
+	vid := p.Do(startRequest("prepare_start_0001")).String("verification_id")
+	p.Do(sendRequest(vid, "prepare_send_00001"))
+	if r := p.Do(submitRequest(vid, c.code(vid), "prepare_submit_001")); r.String("status") != "verified" {
+		t.Fatal(string(r.Raw))
+	}
+	issued := p.Issue(vid, testenv.Nonce) // not yet consumed when the key is revoked
+	if issued.Status != 201 {
+		t.Fatal(string(issued.Raw))
+	}
+	p.stop()
+
+	file := filepath.Join(filepath.Dir(c.config), "keys", "keys.json")
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoked := bytes.Replace(raw, []byte(`"status":"active"`), []byte(`"status":"revoked"`), 1)
+	if bytes.Equal(raw, revoked) {
+		t.Fatal("no active key set in the file")
+	}
+	if err := os.WriteFile(file, revoked, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	p = c.start("")
+	r := p.Verify(testenv.VerifyBody(issued.Body["evidence"]))
+	if reasons, _ := r.Body["reasons"].([]any); r.Body["valid"] != false || len(reasons) == 0 || reasons[0] != "key_revoked" {
+		t.Errorf("verify: %s", r.Raw)
+	}
+	if r := p.Issue(vid, testenv.Nonce); r.Status != 503 {
+		t.Errorf("a revoked key set signed: %d %s", r.Status, r.Raw)
+	}
+	published := p.Do(testenv.Request{Method: "GET", Path: "/.well-known/telcoguard/jwks.json", Key: "-"})
+	if sets, _ := published.Body["tg_key_sets"].([]any); len(sets) != 1 || sets[0].(map[string]any)["status"] != "revoked" {
+		t.Errorf("published: %s", published.Raw)
+	}
+}

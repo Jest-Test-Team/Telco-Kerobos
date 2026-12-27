@@ -156,6 +156,9 @@ type Env struct {
 	Logs    *Buffer
 	URL     string
 
+	database *pgxpool.Config
+	stop     func()
+
 	mu  sync.Mutex
 	now time.Time
 }
@@ -213,11 +216,6 @@ func New(t testing.TB) *Env {
 	e := &Env{T: t, Admin: admin, Logs: &Buffer{}}
 	e.Exec("INSERT INTO tgtest.clock VALUES ($1)", Epoch)
 	e.now = Epoch
-	pools, err := db.Open(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pools.Close)
 	if e.Cfg, err = config.Load("../../config/demo.yaml", func(string) string { return "" }); err != nil {
 		t.Fatal(err)
 	}
@@ -231,11 +229,34 @@ func New(t testing.TB) *Env {
 	e.Exec(`INSERT INTO tg.prices (adapter_id, channel, country, max_cost_minor)
 		SELECT a, c, k, 5 FROM unnest(ARRAY['mock-second','mock-hang']) a, unnest(ARRAY['sms','voice']) c,
 		unnest(ARRAY['GB','TW']) k ON CONFLICT DO NOTHING`)
+	e.database = cfg
+	e.serve()
+	t.Cleanup(func() { e.stop() })
+	return e
+}
+
+// serve starts a service and its API on the environment's database.
+func (e *Env) serve() {
+	e.T.Helper()
+	pools, err := db.Open(context.Background(), e.database)
+	if err != nil {
+		e.T.Fatal(err)
+	}
 	log := slog.New(slog.NewJSONHandler(e.Logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	e.Svc = &core.Service{DB: pools, Keys: e.Ring, Signer: e.Ring, Issuer: e.Cfg.Issuer,
 		Providers: app.Providers(e.Cfg, mock.Inbox(pools.App), e.Now), Timeouts: core.DefaultTimeouts(), Rates: core.DefaultRates(), Log: log}
 	server := httptest.NewServer((&api.API{Core: e.Svc, Log: log}).Handler()) // binds 127.0.0.1
-	t.Cleanup(server.Close)
 	e.URL = server.URL
-	return e
+	e.stop = func() {
+		server.Close()
+		pools.Close()
+	}
+}
+
+// Restart replaces the service with a new one on the same database and keys: whatever the old one held in memory is
+// gone.
+func (e *Env) Restart() {
+	e.T.Helper()
+	e.stop()
+	e.serve()
 }
