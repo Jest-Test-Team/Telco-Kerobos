@@ -75,6 +75,16 @@ Each test has the number in its name (`internal/api/operator_test.go`, `internal
 | T16 | A decision whose audit event cannot be written does not happen. The archive login and the service's database roles cannot change what is written; after an archive outage each event is archived once; altered, removed and slipped-in rows raise an alarm (`internal/api/audit_test.go`, with the limits below as a test too). |
 | T17 | A number never proven has no case and cannot be approved; a case that expired, changed or had a SIM swap detected since cannot either. An unknown signal stays unknown after approval or rejection. |
 
+### Other ports, and the web app
+
+To use other ports, copy `config/demo.yaml`, change the copy, and pass `--config <copy>` to **every** command,
+`migrate` included.
+
+For the dashboard and the verification screens (`../web/README.md`), start the web app with
+`TELCOGUARD_BACKEND=api`, `TELCOGUARD_API_URL=http://127.0.0.1:8080` and `TELCOGUARD_API_KEY` set to the key `web`
+of tenant `demo-a` in `.local/demo-keys.json`. Its address, followed by `/api/operator/callback`, must be one of
+`operator_sign_in.redirect_uris` (port 3000 is listed).
+
 ## Test it
 
 ```sh
@@ -129,6 +139,11 @@ later verifications of the number are denied too. Use a fresh number, or a fresh
 | `send_ambiguous` | the send outcome is unknown |
 | `review_queue_full` | no SIM swap answer, and the review queue is full: `unavailable` |
 
+**A test run can block itself.** All the fictional numbers are one destination range, and more than 100 sends to it
+in 10 minutes (or 50 codes of which fewer than 1 in 10 were used) start a one-hour cooldown for that destination. To
+start over, recreate the database, or as its administrator delete the `destination` rows of `tg.cooldowns` and the
+`dest_send` rows of `tg.limit_events`.
+
 Only four cases per `initiator_ref` or `session_binding`, and ten per end-user address, may wait for review at
 once. The next one ends `unavailable` with `review_queue_full`. Cases leave the queue when they expire, so vary
 those values when you make many.
@@ -170,7 +185,7 @@ written, the answer is 503 and nothing is sent. An IPv4 address counts by itself
 for the caller and for `end_user_ip`.
 
 - The caller address is the TCP peer. A trusted proxy's forwarded address is not read, so behind a proxy all
-  callers count as one.
+  callers count as one. In particular every operator behind one web server shares that address's request rate.
 - Caps, prices and the kill switch are rows in `tg.budgets` and `tg.prices`; `demo-seed` sets them. The kill switch
   is `UPDATE tg.budgets SET kill_switch = true WHERE budget_id = '*'` (or a tenant id); it answers 503.
 - Values the contract leaves open, chosen here: each country may use 50% of a tenant's 24 h cap (over it: 429,

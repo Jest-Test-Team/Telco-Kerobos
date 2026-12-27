@@ -140,7 +140,10 @@ func operatorView(ctx context.Context, tx pgx.Tx, o *Operator, id string, detail
 	}
 	if detail {
 		out.NetworkCheck = &NetworkCheckView{v.Network.Result, v.Network.Reason}
-		out.Signals = &v.Signals
+		// A case that no risk check ran for has no signals member at all.
+		if v.Signals.SimSwap.State != "" {
+			out.Signals = &v.Signals
+		}
 		if r.State != "not_required" {
 			h, err := history(ctx, tx, o.TenantID, id)
 			if err != nil {

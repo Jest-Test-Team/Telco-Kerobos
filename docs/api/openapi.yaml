@@ -7,7 +7,7 @@ info:
     name: Not yet chosen
     identifier: LicenseRef-undecided
   description: |
-    **Status: draft contract. Phase 1, the core on simulated providers, is built in `services/`; the operator endpoints and most limits are not yet.** The owner-confirmed v1 scope is a verification API, signed
+    **Status: draft contract. Phase 1, the core on simulated providers, is built in `services/`; so are the operator endpoints, sign-in against a test provider only.** The owner-confirmed v1 scope is a verification API, signed
     evidence, simulated providers behind many adapters (SMS, voice, network, SIM swap, number lookup) and an
     operator review queue. It is a demonstration and claims no NIST assurance level:
     SP 800-63B-4 restricts SMS over the telephone network and requires an alternative authenticator, which v1
@@ -296,7 +296,9 @@ info:
     (`Idempotent-Replayed: true`) without sending anything, counting an attempt or calling a provider again.
     Same key, different body: `422 idempotency_mismatch`. First request still running: `409
     idempotency_in_progress`. 401, 403, 404, 429 and 5xx answers are not stored: the session or key, the role and
-    the object are checked before the idempotency key is looked at, so such a request does not use the key up. Follows
+    the object are checked before the idempotency key is looked at, so such a request does not use the key up. A repeat with the same key
+    passes the same checks as a first request, so a decision or block repeated more than 5 minutes after the sign-in
+    answers `401 reauth_required`, and replays after a fresh sign-in. Follows
     draft-ietf-httpapi-idempotency-key-header-09, not yet an RFC. `POST /v1/evidence/verify` has no replay,
     because replaying a stored `valid: true` would defeat single use.
 
@@ -1074,6 +1076,10 @@ paths:
         database transaction, conditional on the case still being pending, unexpired and at `review_version`. Of
         two concurrent decisions one succeeds. After an unknown outcome, repeat with the same key to get the
         original answer. An approval must list exactly the current gaps in `acknowledged_gaps`.
+
+        A verification of the operator's tenant that has no review case answers `409`: `possession_not_proven` for an
+        approval when possession is not verified, `review_not_pending` otherwise. `403` (role, or the operator's own
+        case) comes first. `404` is only for an id that does not exist or belongs to another tenant.
       security: [{ operatorSession: [] }]
       parameters:
         - $ref: '#/components/parameters/VerificationId'

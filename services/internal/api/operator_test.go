@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/core"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/db"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/testenv"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/testidp"
@@ -375,7 +376,7 @@ func TestT17_ApprovalCannotLiftWhatIsUnproven(t *testing.T) {
 	// a number that was never proven has no case, and the database accepts none for it
 	unproven := e.Start(phone(1), sms, nil).String("verification_id")
 	e.SendCode(unproven, "sms")
-	refused(unproven, 404, "not_found")
+	refused(unproven, 409, "possession_not_proven")
 	if _, err := e.Admin.Exec(t.Context(), `INSERT INTO tg.review_cases (tenant_id, verification_id, possession,
 		sim_swap_state, requested_at, expires_at) SELECT tenant_id, verification_id, 'verified', sim_swap_state,
 		tg.clock(), tg.clock() + interval '1 minute' FROM tg.verifications WHERE verification_id=$1`, unproven); err == nil {
@@ -791,4 +792,128 @@ func TestApprovalWithoutAnObservationTime(t *testing.T) {
 	if n := decisions(e); n != 0 {
 		t.Errorf("%d decisions", n)
 	}
+}
+
+// A verification without a review case cannot be decided, and the refusal leaves nothing behind.
+func TestDecisionWithoutAReviewCase(t *testing.T) {
+	e := env(t)
+	live := e.Start(phone(1), sms, other(1)).String("verification_id") // code_available
+	sent := e.Start(phone(2), sms, other(2)).String("verification_id")
+	want(t, e.Do(testenv.Request{Method: "POST", Path: "/v1/verifications/" + sent + "/code",
+		Binding: testenv.Binding("user-2"), Body: map[string]any{"channel": "sms"}}), 200)
+	extra := other(3)
+	extra["demo_scenario"] = "review_queue_full"
+	body := testenv.StartBody(phone(3), sms, extra)
+	full := e.Do(testenv.Request{Method: "POST", Path: "/v1/verifications", Body: body}).String("verification_id")
+	binding := testenv.Binding("user-3")
+	e.Do(testenv.Request{Method: "POST", Path: "/v1/verifications/" + full + "/code", Binding: binding, Body: map[string]any{"channel": "sms"}})
+	want(t, e.Do(testenv.Request{Method: "POST", Path: "/v1/verifications/" + full + "/otp", Binding: binding,
+		Body: map[string]any{"code": e.Code(full), "end_user_ip": body["end_user_ip"]}}), 200, "status", "unavailable")
+	verified := e.Verified(phone(4))
+	own := e.Start(phone(5), sms, map[string]any{"initiator_ref": "staff_reviewer_a"}).String("verification_id")
+
+	o, viewer := e.SignIn("a-reviewer-1"), e.SignIn("a-viewer")
+	foreign := e.SignIn("b-reviewer-1")
+	state := func(vid string) string {
+		return testenv.One[string](e, `SELECT (SELECT row(status, possession, decision, completed_at)::text FROM tg.verifications
+			WHERE verification_id = $1) || (SELECT count(*) FROM tg.audit_events WHERE target_id = $1)
+			|| ' ' || (SELECT count(*) FROM tg.review_reasons WHERE verification_id = $1)
+			|| ' ' || (SELECT count(*) FROM tg.outbox WHERE split_part(ref_id, ':', 1) = $1)`, vid)
+	}
+	for _, c := range []struct{ vid, approve string }{{live, "possession_not_proven"}, {sent, "possession_not_proven"},
+		{full, "review_not_pending"}, {verified, "review_not_pending"}} {
+		before := state(c.vid)
+		for decision, code := range map[string]string{"approve": c.approve, "reject": "review_not_pending"} {
+			want(t, viewer.Decide(c.vid, decision, 1, nil), 403, "code", "forbidden")
+			want(t, o.Decide(c.vid, decision, 1, nil), 409, "code", code)
+			want(t, foreign.Decide(c.vid, decision, 1, nil), 404, "code", "not_found")
+		}
+		if after := state(c.vid); after != before {
+			t.Errorf("changed: %s -> %s", before, after)
+		}
+		r := o.Case(c.vid)
+		want(t, r, 200)
+		if review, _ := r.Body["review"].(map[string]any); review["state"] != "not_required" || review["history"] != nil {
+			t.Errorf("review: %s", r.Raw)
+		}
+	}
+	want(t, o.Decide(own, "approve", 1, nil), 403, "code", "self_review_forbidden")
+}
+
+// A case without any risk check asks for that to be acknowledged.
+func TestNoRiskChecksGap(t *testing.T) {
+	e := env(t)
+	vid := e.Queue("", phone(1), nil)
+	e.Exec("UPDATE tg.verifications SET signals = '{}' WHERE verification_id = $1", vid)
+	o := e.SignIn("a-reviewer-1")
+	r := o.Case(vid)
+	want(t, r, 200)
+	if review, _ := r.Body["review"].(map[string]any); fmt.Sprint(review["required_gaps"]) != "[no_risk_checks]" {
+		t.Errorf("review: %s", r.Raw)
+	}
+	want(t, o.Decide(vid, "approve", 1, nil), 422, "code", "acknowledgement_required")
+	want(t, o.Decide(vid, "approve", 1, map[string]any{"acknowledged_gaps": []string{"no_risk_checks"}}), 200, "status", "approved")
+}
+
+// A reason removed by retention leaves its history entry, without the text.
+func TestRedactedReason(t *testing.T) {
+	e := env(t)
+	vid := e.Queue("", phone(1), nil)
+	o := e.SignIn("a-reviewer-1")
+	want(t, o.Decide(vid, "reject", 1, nil), 200)
+	e.Exec("UPDATE tg.review_reasons SET reason = NULL, redacted_at = tg.clock() WHERE verification_id = $1", vid)
+	r := o.Case(vid)
+	want(t, r, 200)
+	if s := string(r.Raw); !strings.Contains(s, `"rejected"`) || strings.Contains(s, "support desk") {
+		t.Errorf("history: %s", s)
+	}
+}
+
+// Keys live 24 hours; limits and failures are answered and not stored.
+func TestOperatorKeysAndFailures(t *testing.T) {
+	e := env(t)
+	vid := e.Queue("", phone(1), nil)
+	decide := caseRoute + vid + "/decision"
+	body := testenv.DecisionBody("approve", 1, nil)
+	o := e.SignIn("a-reviewer-1")
+	stored := func(key string) int {
+		return testenv.One[int](e, "SELECT count(*) FROM tg.idempotency WHERE idem_key = $1", key)
+	}
+
+	rates := e.Svc.Rates
+	e.Svc.Rates.Caller = core.Rate{PerSecond: 1, Burst: 1}
+	o.Case(vid) // takes the one request
+	want(t, o.Post(decide, "limited_key_000001", body), 429, "code", "rate_limited")
+	want(t, o.List(""), 429, "code", "rate_limited")
+	e.Svc.Rates = rates
+	if stored("limited_key_000001") != 0 {
+		t.Error("a 429 was stored")
+	}
+
+	// the counters cannot be written: nothing is let through
+	e.Exec(`CREATE FUNCTION tg.broken() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'away'; END $$`)
+	e.Exec("CREATE TRIGGER broken BEFORE INSERT OR UPDATE ON tg.rate_buckets FOR EACH ROW EXECUTE FUNCTION tg.broken()")
+	want(t, o.Post(decide, "limited_key_000001", body), 503, "code", "service_unavailable")
+	want(t, o.List(""), 503)
+	e.Exec("DROP TRIGGER broken ON tg.rate_buckets")
+
+	e.Exec("CREATE TRIGGER broken BEFORE INSERT ON tg.audit_events FOR EACH ROW EXECUTE FUNCTION tg.broken()")
+	if r := o.Post(decide, "limited_key_000001", body); r.Status < 500 {
+		t.Errorf("%d %s", r.Status, r.Raw)
+	}
+	e.Exec("DROP TRIGGER broken ON tg.audit_events")
+	if stored("limited_key_000001") != 0 {
+		t.Error("a 5xx was stored")
+	}
+	want(t, o.Post(decide, "limited_key_000001", body), 200)
+
+	e.Advance(23*time.Hour + 59*time.Minute)
+	o = e.SignIn("a-reviewer-1")
+	r := o.Post(decide, "limited_key_000001", body)
+	if r.Status != 200 || r.Header.Get("Idempotent-Replayed") != "true" {
+		t.Errorf("within 24 hours: %d %s", r.Status, r.Raw)
+	}
+	e.Advance(2 * time.Minute)
+	r = o.Post(decide, "limited_key_000001", body)
+	want(t, r, 409, "code", "review_already_decided")
 }

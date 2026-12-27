@@ -786,6 +786,7 @@ DECLARE
   o operators%ROWTYPE;
   gaps text[];
   rid uuid;
+  queued boolean;
 BEGIN
   SELECT * INTO o FROM operators WHERE tenant_id = v_tenant AND operator_id = p_operator AND disabled_at IS NULL
     FOR SHARE;
@@ -797,8 +798,12 @@ BEGIN
     WHERE tenant_id = v_tenant AND subscriber_id = v.subscriber_id FOR NO KEY UPDATE;
   SELECT * INTO v FROM verifications WHERE tenant_id = v_tenant AND verification_id = p_verification_id FOR UPDATE;
   SELECT * INTO c FROM review_cases WHERE tenant_id = v_tenant AND verification_id = p_verification_id FOR UPDATE;
-  IF NOT FOUND THEN RETURN 'not_found'; END IF;
+  queued := FOUND;
   IF o.tenant_user_ref IN (v.initiator_ref, v.end_user_ref) THEN RETURN 'self_review_forbidden'; END IF;
+  -- a verification that was never queued has nothing to decide
+  IF NOT queued THEN
+    RETURN CASE WHEN p_approve AND v.possession <> 'verified' THEN 'possession_not_proven' ELSE 'review_not_pending' END;
+  END IF;
   IF c.state IN ('approved','rejected') THEN RETURN 'review_already_decided'; END IF;
   IF c.state <> 'pending' OR c.expires_at <= clock() THEN RETURN 'review_not_pending'; END IF;
   IF c.version <> p_version THEN RETURN 'review_version_conflict'; END IF;
