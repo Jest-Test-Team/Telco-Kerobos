@@ -110,6 +110,11 @@ Known gaps, planned for phase 2:
   are done.
 - If the service stops between finishing a request and saving its answer, that idempotency key stays in progress:
   a retry with it answers 409 for up to 24 hours. Use a new key.
+- A third send of a code to one number within an hour from one session is accepted; the contract's share for a
+  session is two. The screen test `a third send within the hour from one session is refused` in
+  `web/tests/real/screens.spec.ts` therefore fails, in `en` and in `zh-Hant-TW`.
+- An 11th start within 10 minutes from one end-user address is accepted; the contract allows ten. The screen test
+  `too many starts from one address` in the same file therefore fails, in `en` and in `zh-Hant-TW`.
 
 Already active although planned later: idempotency keys, the 60 s wait and three-send limit, the number's
 cooldown after wrong codes, and the review queue cap and shares.
