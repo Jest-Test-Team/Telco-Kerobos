@@ -10,8 +10,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"math/big"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -22,6 +24,25 @@ const (
 )
 
 var b64 = base64.RawURLEncoding.Strict()
+
+// IsBase64URL says whether s holds nothing but A-Z, a-z, 0-9, "-" and "_".
+func IsBase64URL(s string) bool {
+	for _, c := range []byte(s) {
+		if !('A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// Decode64 is the one way a base64url value from outside is decoded. Go's decoder skips CR and LF even when it is
+// strict, so every character is checked first.
+func Decode64(s string) ([]byte, error) {
+	if !IsBase64URL(s) {
+		return nil, errors.New("not base64url")
+	}
+	return b64.DecodeString(s)
+}
 
 type Signature struct {
 	Protected string `json:"protected"`
@@ -195,10 +216,16 @@ func Verify(raw []byte, keys KeySetDocument, want Expect) Result {
 	if len(raw) > maxSize || Strict(raw, &t) != nil || t.Payload == "" || len(t.Signatures) != 2 {
 		return fail("not_checked", "malformed")
 	}
+	for _, part := range []string{t.Payload, t.Signatures[0].Protected, t.Signatures[0].Signature,
+		t.Signatures[1].Protected, t.Signatures[1].Signature} {
+		if !IsBase64URL(part) {
+			return fail("not_checked", "malformed")
+		}
+	}
 	// 2. headers
 	var heads [2]header
 	for i, s := range t.Signatures {
-		hb, err := b64.DecodeString(s.Protected)
+		hb, err := Decode64(s.Protected)
 		if err != nil {
 			return fail("not_checked", "malformed")
 		}
@@ -250,13 +277,13 @@ func Verify(raw []byte, keys KeySetDocument, want Expect) Result {
 	}
 	// 5. both signatures over the bytes as transmitted
 	for i, s := range t.Signatures {
-		sig, err := b64.DecodeString(s.Signature)
+		sig, err := Decode64(s.Signature)
 		if err != nil || !check(jwks[i], []byte(s.Protected+"."+t.Payload), sig) {
 			return fail("invalid", "signature_invalid")
 		}
 	}
 	// 6. claims
-	payload, err := b64.DecodeString(t.Payload)
+	payload, err := Decode64(t.Payload)
 	if err != nil {
 		return fail("valid", "malformed")
 	}
@@ -301,14 +328,16 @@ func (c *Claims) wellFormed() bool {
 		c.TxnDigest != "" && c.Nonce != "" && c.Method != "" && c.Possession == "verified" && c.Decision == "allow" &&
 		(c.DecisionSource == "policy" || c.DecisionSource == "manual_review") && c.CryptoProfile == Profile &&
 		c.PossessionCheck.Source != "" && c.PossessionCheck.Environment != "" && !c.PossessionCheck.ObservedAt.IsZero() &&
-		c.Signals.SimSwap.State != "" && c.Signals.Mismatch.State != "" && c.PolicyVersion > 0
+		c.Signals.SimSwap.State != "" && c.Signals.Mismatch.State != "" && c.PolicyVersion > 0 &&
+		IsBase64URL(c.TxnDigest) && IsBase64URL(c.Nonce) && IsBase64URL(c.Jti) &&
+		IsBase64URL(strings.TrimPrefix(c.Sub, "psub_"))
 }
 
 func check(k JWK, input, sig []byte) bool {
 	switch k.Alg {
 	case "ES256":
-		x, errX := b64.DecodeString(k.X)
-		y, errY := b64.DecodeString(k.Y)
+		x, errX := Decode64(k.X)
+		y, errY := Decode64(k.Y)
 		if errX != nil || errY != nil || len(x) != 32 || len(y) != 32 || len(sig) != 64 || k.Kty != "EC" || k.Crv != "P-256" {
 			return false
 		}
@@ -319,7 +348,7 @@ func check(k JWK, input, sig []byte) bool {
 		digest := sha256.Sum256(input)
 		return ecdsa.Verify(pub, digest[:], new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:]))
 	case "ML-DSA-65":
-		raw, err := b64.DecodeString(k.Pub)
+		raw, err := Decode64(k.Pub)
 		if err != nil || k.Kty != "AKP" {
 			return false
 		}
