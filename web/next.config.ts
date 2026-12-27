@@ -3,8 +3,9 @@ import createNextIntlPlugin from 'next-intl/plugin'
 
 const config: NextConfig = {
   poweredByHeader: false,
-  // Stops `next dev` writing an AGENTS.md into the project.
+  // Stop `next dev` writing an AGENTS.md into the project.
   agentRules: false,
+  experimental: { agentUpgrade: false },
   turbopack: { root: import.meta.dirname },
   async headers() {
     return [
