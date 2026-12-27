@@ -25,6 +25,21 @@ The tests start a private PostgreSQL on a Unix socket in `/tmp` and remove it af
 (`internal/fakeguard`), written from the specification, and the vector in `docs/examples/`. `TestDependencies`
 is the check that no TelcoGuard package is used: every dependency must be on its list.
 
+### Against a real mock TelcoGuard
+
+These are skipped unless the two variables are set. Start TelcoGuard with a database and port of your own
+(`services/README.md`), then:
+
+```sh
+TELCOGUARD_REAL_URL=http://127.0.0.1:8080 \
+TELCOGUARD_REAL_KEYS="$PWD/../services/.local/demo-keys.json" \
+go test -race -count=1 -run '^TestReal' -v ./internal/relying/
+```
+
+`TELCOGUARD_REAL_SLOW=1` adds the expiry test, which waits about 135 s. The tests use the `full` key of tenant
+`demo-a`, the issuer of `config/demo.yaml`, and a proxy of their own to alter and drop traffic. The log shows
+what TelcoGuard answered in each case.
+
 ## Run
 
 It needs its own database (it creates two tables) and a running mock TelcoGuard with a tenant key that has
