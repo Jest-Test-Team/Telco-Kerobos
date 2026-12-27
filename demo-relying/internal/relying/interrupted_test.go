@@ -1,0 +1,277 @@
+package relying_test
+
+// An attempt whose database sessions are ended loses its lock, so another call
+// can pay while it is still working. It must then answer with what the payment
+// really is, and with "unknown" if that cannot be read.
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"demo-relying/internal/relying"
+)
+
+const interruptedName = "relying_interrupted_copy"
+
+// interruptedCopy is a second copy of the service whose requests to TelcoGuard
+// ending in suffix are answered by answers, in order; a nil answer, or none
+// left, passes the request on. The first such request waits for release.
+func (e *env) interruptedCopy(suffix string, answers ...http.HandlerFunc) (s *relying.Service, reached <-chan struct{}, release func()) {
+	e.t.Helper()
+	arrived, gate := make(chan struct{}), make(chan struct{})
+	var seen atomic.Int32
+	next := e.fake.Handler()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, suffix) {
+			n := int(seen.Add(1))
+			if n == 1 {
+				close(arrived)
+				<-gate
+			}
+			if n <= len(answers) && answers[n-1] != nil {
+				answers[n-1](w, r)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	}))
+	e.t.Cleanup(proxy.Close)
+	release = sync.OnceFunc(func() { close(gate) })
+	e.t.Cleanup(release) // before proxy.Close, which waits for the request
+
+	pool := func() *pgxpool.Pool {
+		config, err := pgxpool.ParseConfig(databaseURL)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		config.ConnConfig.RuntimeParams["application_name"] = interruptedName
+		p, err := pgxpool.NewWithConfig(context.Background(), config)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		e.t.Cleanup(p.Close)
+		return p
+	}
+	s = e.service()
+	s.Pool, s.Locks = pool(), pool()
+	s.Client.BaseURL = proxy.URL
+	return s, arrived, release
+}
+
+func (e *env) sql(query string) {
+	e.t.Helper()
+	if _, err := e.pool.Exec(context.Background(), query); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// endSessions does what a restart or failover does to the copy's transactions.
+func (e *env) endSessions() {
+	e.t.Helper()
+	e.sql(`SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
+		WHERE application_name = '` + interruptedName + `' AND state = 'idle in transaction'`)
+}
+
+func answer(status int, body any) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if status >= 400 {
+			w.Header().Set("Content-Type", "application/problem+json")
+		}
+		w.WriteHeader(status)
+		json.NewEncoder(w).Encode(body)
+	}
+}
+
+func refusal(status int, code string) http.HandlerFunc {
+	return answer(status, map[string]any{"status": status, "code": code})
+}
+
+type interruption struct {
+	name    string
+	suffix  string
+	answers func(vrf string) []http.HandlerFunc
+}
+
+func interruptions() []interruption {
+	only := func(h ...http.HandlerFunc) func(string) []http.HandlerFunc {
+		return func(string) []http.HandlerFunc { return h }
+	}
+	list := []interruption{
+		{"503 then evidence_not_available", "/evidence", only(refusal(503, "service_unavailable"), refusal(409, "evidence_not_available"))},
+		{"evidence_not_available", "/evidence", only(refusal(409, "evidence_not_available"))},
+		{"evidence_blocked", "/verify", only(answer(200, map[string]any{"valid": false, "reasons": []string{"evidence_blocked"}}))},
+		{"online verify gives no answer", "/verify", only(refusal(500, "internal_error"))},
+		{"before the nonce is stored", "/result", only()},
+	}
+	for _, status := range []string{"denied", "failed", "expired", "unavailable"} {
+		list = append(list, interruption{"verification " + status, "/result", func(vrf string) []http.HandlerFunc {
+			return []http.HandlerFunc{answer(200, map[string]any{
+				"verification_id": vrf, "status": status, "purpose": "transaction", "audience": "routekit",
+			})}
+		}})
+	}
+	return list
+}
+
+// run stops the copy at the named point, ends its sessions, lets meanwhile act,
+// and returns what the copy then answers.
+func (e *env) run(c interruption, txnID, vrf string, meanwhile func()) *relying.Outcome {
+	e.t.Helper()
+	s, reached, release := e.interruptedCopy(c.suffix, c.answers(vrf)...)
+	done := make(chan *relying.Outcome, 1)
+	go func() {
+		o, err := s.Finish(context.Background(), txnID, vrf)
+		if err != nil {
+			e.t.Error(err)
+		}
+		done <- o
+	}()
+	select {
+	case <-reached:
+	case <-time.After(20 * time.Second):
+		e.t.Fatal("the copy never got to the point")
+	}
+	e.endSessions()
+	meanwhile()
+	release()
+	o := <-done
+	if o == nil {
+		e.t.Fatal("no outcome")
+	}
+	return o
+}
+
+func wantAlreadyPaid(t *testing.T, e *env, txnID string, o *relying.Outcome) {
+	t.Helper()
+	if o.State != relying.StateAlreadyPaid || !o.Paid || strings.Contains(o.Message, "Nothing was paid") {
+		t.Fatalf("%s paid=%v: %s", o.State, o.Paid, o.Message)
+	}
+	// The checks shown are those of the call that paid.
+	if !o.Online.Passed || !o.Offline.Passed {
+		t.Fatalf("%+v %+v", o.Offline, o.Online)
+	}
+	a, err := e.svc.Action(context.Background(), txnID)
+	if err != nil || a.DoneAt == nil || a.DroppedAt != nil || a.LastOutcome == nil || a.LastOutcome.State != relying.StatePaid {
+		t.Fatal("stored payment changed", err, a)
+	}
+	e.wantPayments(1)
+}
+
+func TestInterruptedCopyReportsThePaymentAsPaid(t *testing.T) {
+	for _, c := range interruptions() {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			a, vrf := e.begin()
+			o := e.run(c, a.TxnID, vrf, func() {
+				if o := e.finish(a.TxnID, vrf); o.State != relying.StatePaid {
+					t.Errorf("the other call: %s: %s", o.State, o.Message)
+				}
+			})
+			wantAlreadyPaid(t, e, a.TxnID, o)
+		})
+	}
+}
+
+// The expiry drop has no request to TelcoGuard before it, so the other attempt
+// is a transaction that holds the row while the drop waits for it.
+func TestExpiryDropThatChangesNoRowReportsThePaymentAsPaid(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	a, vrf := e.begin()
+	if o := e.finish(a.TxnID, vrf); o.State != relying.StatePaid {
+		t.Fatalf("%+v", o)
+	}
+	// Hide the payment from the first read and show it to the drop.
+	e.sql("UPDATE pending_actions SET done_at = NULL, expires_at = now() - interval '1 second'")
+	tx, err := e.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, "UPDATE pending_actions SET done_at = now()"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan *relying.Outcome, 1)
+	go func() {
+		o, err := e.svc.Finish(ctx, a.TxnID, vrf)
+		if err != nil {
+			t.Error(err)
+		}
+		done <- o
+	}()
+	waiting := 0
+	for until := time.Now().Add(10 * time.Second); waiting == 0; time.Sleep(10 * time.Millisecond) {
+		if err := e.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE pending_actions SET dropped_at%'`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if time.Now().After(until) {
+			t.Fatal("the drop never waited for the row")
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	o := <-done
+	if o == nil {
+		t.Fatal("no outcome")
+	}
+	wantAlreadyPaid(t, e, a.TxnID, o)
+}
+
+func TestUnreadablePaymentIsReportedAsUnknown(t *testing.T) {
+	for _, c := range interruptions() {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			a, vrf := e.begin()
+			restore := func() { e.pool.Exec(context.Background(), "ALTER TABLE IF EXISTS hidden RENAME TO pending_actions") }
+			t.Cleanup(restore)
+			o := e.run(c, a.TxnID, vrf, func() { e.sql("ALTER TABLE pending_actions RENAME TO hidden") })
+			restore()
+			b, err := json.Marshal(o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if o.State != relying.StateUnknown || strings.Contains(string(b), "Nothing was paid") ||
+				strings.Contains(string(b), "pretend_payment_done") || !strings.Contains(o.Message, "unknown") {
+				t.Fatalf("%s", b)
+			}
+			e.wantPayments(0)
+		})
+	}
+}
+
+func TestClosedPaymentIsNotDescribedAsSomethingElse(t *testing.T) {
+	e := newEnv(t)
+	a, vrf := e.begin()
+	if o := e.finish(a.TxnID, vrf); o.State != relying.StatePaid {
+		t.Fatalf("%+v", o)
+	}
+	if err := e.svc.SetVerification(context.Background(), a.TxnID, vrf); err == nil || !strings.Contains(err.Error(), "already made") {
+		t.Fatal(err)
+	}
+	// As if the paying call's outcome could not be stored.
+	e.sql(`UPDATE pending_actions SET last_outcome = '{"state":"not_paid","message":"Nothing was paid: stale."}'`)
+	server := httptest.NewServer(e.svc.Handler())
+	defer server.Close()
+	resp, err := http.Get(server.URL + "/payments/" + a.TxnID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	page, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(page), "Pretend payment made.") || strings.Contains(string(page), "Nothing was paid") {
+		t.Fatalf("%s", page)
+	}
+}
