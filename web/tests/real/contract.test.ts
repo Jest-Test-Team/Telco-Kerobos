@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { describe, expect, test } from 'vitest'
 import { DEMO_SCENARIOS } from '../../src/shared/types'
 import { errorsFor, responseSchema } from '../unit/schema'
-import { freshNumber, realService } from './settings'
+import { closeWaitingCases, freshNumber, realService } from './settings'
 
 const { url, key } = realService()
 const later = ['rate_limited', 'code_cooldown', 'review_queue_full', 'check_outcome_unknown']
@@ -26,8 +26,9 @@ describe.each(DEMO_SCENARIOS.filter((s) => !later.includes(s)))('%s', (scenario)
   test('every answer matches the contract', async () => {
     const binding = randomBytes(32).toString('base64url')
     const ip = `192.0.2.${1 + Math.floor(Math.random() * 250)}`
+    const number = freshNumber()
     const started = await call('/v1/verifications', 'POST', '/v1/verifications', binding, {
-      phone_number: freshNumber(),
+      phone_number: number,
       country: 'GB', methods: ['number_verification', 'sms_otp', 'voice_otp'], purpose: 'transaction', audience: 'routekit',
       transaction: { id: `txn_${randomBytes(8).toString('hex')}`, digest: randomBytes(32).toString('base64url') },
       session_binding: binding, initiator_ref: `demo_${randomBytes(8).toString('hex')}`, end_user_ip: ip, locale: 'en', demo_scenario: scenario,
@@ -46,7 +47,8 @@ describe.each(DEMO_SCENARIOS.filter((s) => !later.includes(s)))('%s', (scenario)
     const otp = '/v1/verifications/{verification_id}/otp'
     await call(otp, 'POST', `${path}/otp`, binding, { code: value === '000000' ? '111111' : '000000', end_user_ip: ip })
     await call(otp, 'POST', `${path}/otp`, binding, { code: value, end_user_ip: ip })
-    await call('/v1/verifications/{verification_id}', 'GET', path, binding)
+    const last = await call('/v1/verifications/{verification_id}', 'GET', path, binding)
+    if (last.body.status === 'manual_review') await closeWaitingCases(number)
   })
 })
 

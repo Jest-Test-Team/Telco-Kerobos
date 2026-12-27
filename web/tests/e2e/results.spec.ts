@@ -97,12 +97,21 @@ for (const locale of LOCALES) {
       await toReview(page, locale)
       const announcement = page.getByTestId('closing-announcement')
       await expect(announcement).toHaveText('')
+      // The page checks by itself when its clock jumps. Each such check has to be answered before the
+      // service's clock moves again, or it is answered with the later time.
+      const answered = () =>
+        page.waitForResponse((r) => r.url().endsWith('/api/verification') && r.request().method() === 'GET')
       await control('advance', { seconds: 15 * 60 + 5 })
+      const atFiveMinutes = answered()
       await page.clock.fastForward((15 * 60 + 5) * 1000)
+      await atFiveMinutes
       await expect(announcement).toHaveText(w.closes)
       await checkScreen(page, locale)
       // The browser's clock passes the closing time, but the service still says waiting.
+      const atClose = answered()
       await page.clock.fastForward(5 * 60_000)
+      await atClose
+      await expect(button(page, t.checkAgain)).toBeEnabled()
       await expect(heading(page, t.reviewTitle)).toBeVisible()
       await control('advance', { seconds: 5 * 60 })
       await button(page, t.checkAgain).click()
