@@ -1,0 +1,12 @@
+# TelcoGuard demo: simulated providers only. The process refuses to start with anything else.
+environment: mock
+production: false
+listen: 127.0.0.1:8080
+issuer: https://mock.telcoguard.example
+keys_dir: .local/keys
+providers:
+  # "inproc" is a simulated provider inside this process. Each is reached only through the provider interface.
+  network:  { id: mock-camara, mode: mock, address: inproc }
+  sim_swap: { id: mock-camara, mode: mock, address: inproc }
+  sms:      { id: mock-sms,    mode: mock, address: inproc }
+  voice:    { id: mock-voice,  mode: mock, address: inproc }

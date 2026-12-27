@@ -1,0 +1,162 @@
+{
+  "meta": {
+    "title": "Verify your phone number"
+  },
+  "banner": "Demo: simulated network. All providers are simulated and nothing real is sent.",
+  "switch": {
+    "label": "Language"
+  },
+  "common": {
+    "loading": "Loading…",
+    "tryAgain": "Try again",
+    "differentNumber": "Use a different number",
+    "startAgain": "Start again",
+    "done": "Done",
+    "endingIn": "number ending {digits}",
+    "reference": "Reference: {reference}",
+    "tomorrowAt": "{day} at {time}"
+  },
+  "load": {
+    "failed": "We couldn't load this page. Try again",
+    "offline": "You're offline. Reconnect and try again"
+  },
+  "form": {
+    "title": "Verify your phone number",
+    "country": "Country/region",
+    "countries": {
+      "GB": "United Kingdom (+44)",
+      "TW": "Taiwan (+886)",
+      "US": "United States (+1)"
+    },
+    "phone": "Phone number",
+    "intro": "We check this number with the mobile network. If that does not work, we can text you a code.",
+    "continue": "Continue",
+    "scenario": "Demo only: scenario",
+    "invalid": "Enter a valid mobile number",
+    "invalidExample": "Enter a valid mobile number, for example 07700 900123",
+    "unsupported": "We can't verify this type of number",
+    "startFailed": "We couldn't start the check. Try again"
+  },
+  "scenario": {
+    "network_confirms": "Network confirms",
+    "network_not_confirmed": "Network does not confirm",
+    "network_unavailable": "Network check unavailable",
+    "unsupported_connection": "Connection not supported",
+    "code_expires_quickly": "Code expires quickly",
+    "verification_expires_quickly": "Verification expires quickly",
+    "sms_unavailable": "Text messages unavailable",
+    "voice_unavailable": "Calls unavailable",
+    "send_ambiguous": "Delivery unknown",
+    "sim_swap_detected": "Recent SIM change",
+    "sim_swap_insufficient_history": "SIM history too short",
+    "sim_swap_unavailable": "SIM check unavailable",
+    "manual_review": "Needs a person to review",
+    "review_missing_signals": "Review with missing checks",
+    "denied": "Refused",
+    "rate_limited": "Too many attempts",
+    "review_expires_quickly": "Review runs out quickly",
+    "code_cooldown": "Codes paused",
+    "check_outcome_unknown": "Code check outcome unknown",
+    "review_queue_full": "Review queue full"
+  },
+  "checking": {
+    "title": "Checking your number",
+    "asking": "Asking the mobile network…",
+    "usual": "This usually takes a few seconds.",
+    "slow": "This is taking longer than usual",
+    "offline": "You're offline. We'll continue when you reconnect"
+  },
+  "fallback": {
+    "title": "We can send you a code instead",
+    "not_confirmed": "We couldn't confirm this number with the network",
+    "unavailable": "The mobile network check isn't available right now",
+    "not_checked": "This connection can't be checked",
+    "willSend": "We'll send a 6-digit code to <number></number>",
+    "sms": "Text me a code",
+    "voice": "Call me with a code",
+    "sending": "Sending…",
+    "noSms": "We can't send texts right now",
+    "noVoice": "We can't make calls right now",
+    "failed": "Something went wrong. Try again"
+  },
+  "code": {
+    "title": "Enter the code",
+    "sentTo": "Sent to <number></number>",
+    "calling": "We're calling <number></number>",
+    "unknownDelivery": "We may not have reached your phone. If nothing arrives, ask for a new code.",
+    "unknownDeliveryIn": "We may not have reached your phone. If nothing arrives, ask for a new code in {time}",
+    "label": "6-digit code",
+    "expiresIn": "Code expires in {time}",
+    "verificationExpiresIn": "This verification ends in {time}",
+    "verify": "Verify",
+    "verifying": "Checking…",
+    "didntGet": "Didn't get it?",
+    "resend": "Send a new code",
+    "resendIn": "Send a new code (available in {time})",
+    "recall": "Call me again",
+    "recallIn": "Call me again (available in {time})",
+    "incomplete": "Enter all 6 digits",
+    "incorrect": "That code isn't right. Up to {count, plural, one {# attempt} other {# attempts}} left",
+    "expired": "This code has expired",
+    "outcomeUnknown": "We couldn't tell if that code was accepted. Try it again, or ask for a new one",
+    "submitFailed": "We couldn't check your code. Try again",
+    "resent": "New code sent. Earlier codes no longer work",
+    "cantResend": "We can't send a new code right now. The current code still works until it expires",
+    "noMore": "No more codes can be sent for this verification"
+  },
+  "inbox": {
+    "title": "Demo: simulated messages (nothing was really sent)",
+    "sms": "Text message",
+    "voice": "Phone call",
+    "code": "Code {code}",
+    "replaced": "Replaced",
+    "empty": "No simulated message arrived",
+    "failed": "Couldn't load the simulated messages",
+    "refresh": "Refresh"
+  },
+  "wait": {
+    "codeChecksAt": "Codes are paused. You can use one again at {time}",
+    "codeChecksIn": "Codes are paused. You can use one again in {time}",
+    "numberAt": "We can't send another code to this number yet. Try again at {time}",
+    "numberIn": "We can't send another code to this number yet. Try again in {time}",
+    "sourceAt": "Too many attempts. Try again at {time}",
+    "sourceIn": "Too many attempts. Try again in {time}",
+    "service": "We can't send codes right now. Try again later"
+  },
+  "result": {
+    "verifiedTitle": "Number verified",
+    "control": "You control <number></number>",
+    "method": "Method",
+    "methods": {
+      "number_verification": "Mobile network",
+      "sms_otp": "Text message",
+      "voice_otp": "Phone call"
+    },
+    "when": "Time",
+    "approvedTitle": "Review complete",
+    "approvedBody": "You can continue. You control this number",
+    "deniedTitle": "We can't complete this verification",
+    "failedTitle": "We couldn't confirm this number",
+    "failedPause": "You can use a code again at {time}",
+    "reviewTimeoutTitle": "We couldn't review this in time",
+    "reviewTimeoutBody": "This isn't a refusal, and you did nothing wrong. Please start again",
+    "timeoutTitle": "This verification timed out",
+    "unavailableTitle": "We can't finish this verification right now",
+    "unavailableBody": "This isn't a refusal, and it doesn't mean there's a problem with your number. Try again later",
+    "notFoundTitle": "We can't find this verification",
+    "sessionTitle": "We can't show this verification here",
+    "sessionBody": "Contact the service you were using. Have your reference ready"
+  },
+  "review": {
+    "title": "We need to take a closer look",
+    "person": "A person will review this request.",
+    "incomplete": "This isn't complete yet. You don't need to do anything.",
+    "closes": "If no one can review it by {time}, it will close and you can start again.",
+    "number": "Number",
+    "reference": "Reference",
+    "checked": "Last checked",
+    "check": "Check again",
+    "stale": "We couldn't check for an update. This was the status at {time}",
+    "return": "You can close this page and return in this browser."
+  }
+}

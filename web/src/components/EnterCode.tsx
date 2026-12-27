@@ -1,0 +1,191 @@
+'use client'
+
+import { useLocale, useTranslations } from 'next-intl'
+import { useEffect, useRef, useState } from 'react'
+import { api, newId } from '@/lib/api'
+import { countdown, useNow, usePauseText, type Pause } from '@/lib/time'
+import type { Channel, Problem } from '@/shared/types'
+import { SimulatedInbox } from './SimulatedInbox'
+import type { StepProps } from './VerifyFlow'
+import { ErrorText, Heading, Live, Masked } from './ui'
+
+type Message =
+  | { key: 'incomplete' | 'outcomeUnknown' | 'submitFailed' | 'cantResend' | 'noMore' | 'expired' }
+  | { key: 'incorrect'; count: number }
+  | { key: 'resent' }
+
+export function EnterCode({ snapshot, receive, restart }: StepProps) {
+  const t = useTranslations()
+  const locale = useLocale()
+  const now = useNow()
+  const pauseText = usePauseText()
+  const input = useRef<HTMLInputElement>(null)
+  const [value, setValue] = useState('')
+  const [busy, setBusy] = useState<'submit' | 'send' | null>(null)
+  const [message, setMessage] = useState<Message | null>(null)
+  const [pause, setPause] = useState<Pause | null>(null)
+  const [noMore, setNoMore] = useState(false)
+  const press = useRef<{ id: string; code: string } | null>(null)
+  const asked = useRef<string | null>(null)
+
+  const { view, offset } = snapshot
+  const code = view.code!
+  const serverNow = now + offset
+  const codeEnds = Date.parse(code.expires_at)
+  const allEnds = Date.parse(view.expires_at)
+  const codeExpired = serverNow >= codeEnds
+  const resendWait = Date.parse(code.resend_available_at) - serverNow
+  const waiting = pause !== null && pause.until > now
+  const codesPaused = waiting && pause.scope === 'code_checks'
+
+  // When a clock runs out, ask the service what that means rather than deciding here.
+  useEffect(() => {
+    const due = serverNow >= allEnds ? `all ${view.expires_at}` : codeExpired ? `code ${code.expires_at}` : null
+    if (!due || asked.current === due) return
+    asked.current = due
+    void api('GET').then((reply) => {
+      if (!receive(reply)) asked.current = null
+    })
+  }, [serverNow, allEnds, codeExpired, view.expires_at, code.expires_at, receive])
+
+  const limited = (problem: Problem) => {
+    if (problem.code !== 'rate_limited' || !problem.retry_after_seconds) return false
+    setPause({ scope: problem.limit_scope ?? 'ip', until: Date.now() + problem.retry_after_seconds * 1000 })
+    return true
+  }
+  const follow = async (problem: Problem) => {
+    if (!['invalid_state', 'attempts_exhausted', 'verification_expired', 'code_expired'].includes(problem.code)) return false
+    receive(await api('GET'))
+    return true
+  }
+
+  const submit = async () => {
+    const digits = value.replace(/\s/g, '')
+    if (!/^\d{6}$/.test(digits)) {
+      setMessage({ key: 'incomplete' })
+      input.current?.focus()
+      return
+    }
+    setBusy('submit')
+    setMessage(null)
+    // A repeat after a lost answer keeps its id, so it is not counted twice.
+    if (press.current?.code !== digits) press.current = { id: newId(), code: digits }
+    const reply = await api('POST', '/otp', { code: digits, press_id: press.current.id })
+    if (receive(reply)) press.current = null
+    else {
+      const problem = reply.state === 'problem' ? reply.problem : undefined
+      if (problem?.code === 'code_incorrect') {
+        press.current = null
+        setMessage({ key: 'incorrect', count: problem.attempts_remaining ?? 0 })
+        input.current?.focus()
+        input.current?.select()
+      } else if (problem?.code === 'check_outcome_unknown') {
+        press.current = null
+        setMessage({ key: 'outcomeUnknown' })
+      } else if (problem && limited(problem)) press.current = null
+      else if (problem && (await follow(problem))) {
+        press.current = null
+        if (problem.code === 'code_expired') setMessage({ key: 'expired' })
+      } else setMessage({ key: 'submitFailed' })
+    }
+    setBusy(null)
+  }
+
+  const send = async (channel: Channel) => {
+    setBusy('send')
+    setMessage(null)
+    setPause(null)
+    const reply = await api('POST', '/code', { channel, locale, press_id: newId() })
+    if (receive(reply)) {
+      if (reply.state === 'view' && reply.view.status === 'code_sent') {
+        setValue('')
+        press.current = null
+        setMessage({ key: 'resent' })
+      }
+    } else {
+      const problem = reply.state === 'problem' ? reply.problem : undefined
+      if (problem?.code === 'send_limit_reached') {
+        setNoMore(true)
+        setMessage({ key: 'noMore' })
+      } else if (!problem || (!limited(problem) && !(await follow(problem)))) {
+        setMessage({ key: 'cantResend' })
+        // The answer may have been lost after the code went out.
+        if (reply.state === 'network') receive(await api('GET'))
+      }
+    }
+    setBusy(null)
+  }
+
+  const number = () => <Masked value={view.phone_masked} />
+  const resends = (['sms', 'voice'] as const).filter((channel) =>
+    view.next_actions.includes(channel === code.channel ? 'resend_code' : channel === 'sms' ? 'send_sms' : 'send_voice'),
+  )
+  const resendLabel = (channel: Channel) => {
+    if (channel === code.channel) {
+      const base = channel === 'sms' ? 'resend' : 'recall'
+      return resendWait > 0 ? t(`code.${base}In`, { time: countdown(resendWait) }) : t(`code.${base}`)
+    }
+    return t(`fallback.${channel}`)
+  }
+  const shownError = message && message.key !== 'resent' ? message : null
+  const expired = codeExpired || message?.key === 'expired'
+
+  return (
+    <div className="space-y-4">
+      <Heading>{t('code.title')}</Heading>
+      <p>{t.rich(code.channel === 'sms' ? 'code.sentTo' : 'code.calling', { number })}</p>
+      {code.delivery === 'unknown' && (
+        <p className="notice">
+          <span aria-hidden="true">ⓘ</span>
+          {resendWait > 0 ? t('code.unknownDeliveryIn', { time: countdown(resendWait) }) : t('code.unknownDelivery')}
+        </p>
+      )}
+      <form method="post" noValidate className="space-y-2" onSubmit={(event) => { event.preventDefault(); void submit() }}>
+        <label htmlFor="code" className="block font-medium">{t('code.label')}</label>
+        <input
+          ref={input} id="code" className="field text-xl tracking-widest" inputMode="numeric" autoComplete="one-time-code"
+          value={value} onChange={(e) => setValue(e.target.value)} disabled={codesPaused}
+          aria-invalid={message?.key === 'incorrect' || message?.key === 'incomplete'}
+          aria-describedby={shownError ? 'code-message' : undefined}
+        />
+        <Live>
+          {shownError && (
+            <ErrorText id="code-message">
+              {shownError.key === 'incorrect' ? t('code.incorrect', { count: shownError.count }) : t(`code.${shownError.key}`)}
+            </ErrorText>
+          )}
+          {codeExpired && message?.key !== 'expired' && <ErrorText>{t('code.expired')}</ErrorText>}
+          {message?.key === 'resent' && <p className="notice"><span aria-hidden="true">✓</span>{t('code.resent')}</p>}
+        </Live>
+        {!expired && (
+          <p className="text-slate-700">
+            {codeEnds <= allEnds
+              ? t('code.expiresIn', { time: countdown(codeEnds - serverNow) })
+              : t('code.verificationExpiresIn', { time: countdown(allEnds - serverNow) })}
+          </p>
+        )}
+        {pause && waiting && <div role="group"><ErrorText id="pause">{pauseText(pause, now)}</ErrorText></div>}
+        <button type="submit" className="btn-primary w-full" disabled={busy !== null || codesPaused}>
+          {busy === 'submit' ? t('code.verifying') : t('code.verify')}
+        </button>
+      </form>
+      {!noMore && resends.length > 0 && (
+        <div className="flex flex-wrap items-center gap-x-4">
+          <span>{t('code.didntGet')}</span>
+          {resends.map((channel) => (
+            <button key={channel} type="button" className="btn-link text-left"
+              disabled={busy !== null || codesPaused || waiting || (channel === code.channel && resendWait > 0)}
+              onClick={() => void send(channel)}>
+              {resendLabel(channel)}
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="flex flex-col gap-3">
+        <button type="button" className="btn-secondary" onClick={restart}>{t('common.differentNumber')}</button>
+        {codesPaused && <button type="button" className="btn-secondary" onClick={restart}>{t('common.startAgain')}</button>}
+      </div>
+      <SimulatedInbox sent={code.expires_at} />
+    </div>
+  )
+}

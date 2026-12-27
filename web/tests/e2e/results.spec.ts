@@ -1,0 +1,226 @@
+/** S5. */
+import { expect } from '@playwright/test'
+import {
+  LOCALES, TEXT, button, checkScreen, control, enter, heading, inboxCode, open, problemReply, start, test, toCode, toReview,
+} from './helpers.ts'
+
+const W = {
+  en: {
+    control: 'You control', mobile: 'Mobile network', sms: 'Text message', approved: 'You can continue. You control this number',
+    approvedTitle: 'Review complete', reference: /Reference: TG-[0-9A-F]{6}/, noRefusal: "This isn't a refusal",
+    nothingWrong: 'you did nothing wrong', closes: /If no one can review it by \d\d:\d\d, it will close/,
+    stale: /We couldn't check for an update\. This was the status at \d\d:\d\d/,
+  },
+  'zh-Hant-TW': {
+    control: '您持有並可使用', mobile: '電信網路', sms: '簡訊', approved: '您可以繼續。您持有並可使用此門號',
+    approvedTitle: '審核完成', reference: /參考編號：TG-[0-9A-F]{6}/, noRefusal: '這並不代表拒絕',
+    nothingWrong: '您也沒有做錯任何事', closes: /若 \d\d:\d\d 前無人審核，此申請將關閉/,
+    stale: /無法查詢最新狀態，以下為 \d\d:\d\d 時的狀態/,
+  },
+}
+
+for (const locale of LOCALES) {
+  test.describe(locale, () => {
+    const t = TEXT[locale]
+    const w = W[locale]
+
+    test('verified: method, then Done returns to the form', async ({ page }) => {
+      await start(page, locale, 'network_confirms')
+      await expect(page.getByText(w.control)).toContainText('+44 ••••••• 123')
+      await expect(page.getByText(w.mobile, { exact: true })).toBeVisible()
+      await checkScreen(page, locale)
+      await button(page, t.done).click()
+      await expect(heading(page, t.formTitle)).toBeVisible()
+      await page.reload()
+      await expect(heading(page, t.formTitle)).toBeVisible()
+    })
+
+    test('verified survives a reload', async ({ page }) => {
+      await start(page, locale, 'network_confirms')
+      await expect(heading(page, t.verified)).toBeVisible()
+      await page.reload()
+      await expect(heading(page, t.verified)).toBeVisible()
+    })
+
+    for (const scenario of ['network_not_confirmed', 'manual_review', 'review_missing_signals', 'sim_swap_unavailable', 'sim_swap_insufficient_history']) {
+      test(`waiting for review (${scenario}) shows no signal`, async ({ page }) => {
+        await toReview(page, locale, scenario)
+        await expect(heading(page, t.reviewTitle)).toBeFocused()
+        await expect(page.getByText(w.closes).first()).toBeVisible()
+        await expect(button(page, t.checkAgain)).toBeVisible()
+        await expect(page.locator('main')).not.toContainText(/SIM|swap|換卡/i)
+        await checkScreen(page, locale)
+      })
+    }
+
+    test('review: the page checks by itself every 30 seconds and shows the approval', async ({ page }) => {
+      await page.clock.install()
+      await toReview(page, locale)
+      await control('decide', { decision: 'approve' })
+      await page.clock.fastForward(31_000)
+      await expect(heading(page, w.approvedTitle)).toBeFocused()
+      await expect(page.getByText(w.approved)).toBeVisible()
+      await expect(button(page, t.done)).toBeVisible()
+      await checkScreen(page, locale)
+    })
+
+    for (const decision of ['reject', 'sim_swap']) {
+      test(`review ends in the same neutral refusal (${decision}), via Check again`, async ({ page }) => {
+        await toReview(page, locale)
+        await control('decide', { decision })
+        await button(page, t.checkAgain).click()
+        await expect(heading(page, t.denied)).toBeVisible()
+        await expect(page.getByText(w.reference)).toBeVisible()
+        await expect(button(page, t.startAgain)).toBeVisible()
+        await expect(page.locator('main')).not.toContainText(/SIM|swap|operator|換卡/i)
+        await checkScreen(page, locale)
+      })
+    }
+
+    test('review: does not check while the page is hidden', async ({ page }) => {
+      await page.clock.install()
+      await toReview(page, locale)
+      const views = async () => (await control('log')).filter((r: any) => r.operation === 'view').length
+      const before = await views()
+      const visibility = (state: string) =>
+        page.evaluate((value) => Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => value }), state)
+      await visibility('hidden')
+      await page.clock.runFor(95_000)
+      expect(await views()).toBe(before)
+      await visibility('visible')
+      await page.clock.runFor(2000)
+      await expect.poll(views).toBe(before + 1)
+    })
+
+    test('review: announces five minutes left once, and the server decides when it ran out', async ({ page }) => {
+      await page.clock.install()
+      await toReview(page, locale)
+      const announcement = page.getByTestId('closing-announcement')
+      await expect(announcement).toHaveText('')
+      await control('advance', { seconds: 15 * 60 + 5 })
+      await page.clock.fastForward((15 * 60 + 5) * 1000)
+      await expect(announcement).toHaveText(w.closes)
+      await checkScreen(page, locale)
+      // The browser's clock passes the closing time, but the service still says waiting.
+      await page.clock.fastForward(5 * 60_000)
+      await expect(heading(page, t.reviewTitle)).toBeVisible()
+      await control('advance', { seconds: 5 * 60 })
+      await button(page, t.checkAgain).click()
+      await expect(heading(page, t.reviewTimeout)).toBeVisible()
+      await expect(page.getByText(w.nothingWrong)).toBeVisible()
+      await checkScreen(page, locale)
+    })
+
+    test('review ran out quickly', async ({ page }) => {
+      await page.clock.install()
+      await toReview(page, locale, 'review_expires_quickly')
+      await control('advance', { seconds: 16 })
+      await page.clock.fastForward(16_000)
+      await expect(heading(page, t.reviewTimeout)).toBeVisible()
+      await button(page, t.startAgain).click()
+      await expect(heading(page, t.formTitle)).toBeVisible()
+    })
+
+    test('review: cannot refresh keeps the last status, and obeys Retry-After', async ({ page }) => {
+      await page.clock.install()
+      await toReview(page, locale)
+      await control('fault', { operation: 'view', reply: { ...problemReply(429, 'rate_limited', { limit_scope: 'tenant', retry_after_seconds: 120 }), headers: { 'Retry-After': '120' } } })
+      await button(page, t.checkAgain).click()
+      await expect(page.getByText(w.stale)).toBeVisible()
+      await expect(heading(page, t.reviewTitle)).toBeVisible()
+      await checkScreen(page, locale)
+      const views = async () => (await control('log')).filter((r: any) => r.operation === 'view').length
+      const before = await views()
+      await page.clock.runFor(60_000)
+      expect(await views()).toBe(before)
+      await page.clock.runFor(62_000)
+      await expect.poll(views).toBeGreaterThan(before)
+      await expect(page.getByText(w.stale)).toBeHidden()
+    })
+
+    test('review: lost connection', async ({ page, context }) => {
+      await toReview(page, locale)
+      await context.setOffline(true)
+      await button(page, t.checkAgain).click()
+      await expect(page.getByText(w.stale)).toBeVisible()
+      await checkScreen(page, locale)
+      await context.setOffline(false)
+    })
+
+    test('review queue full: unavailable, and the queue is not mentioned', async ({ page }) => {
+      await toCode(page, locale, 'review_queue_full')
+      await enter(page, locale, await inboxCode(page))
+      await expect(heading(page, t.unavailable)).toBeVisible()
+      await expect(page.getByText(w.noRefusal)).toBeVisible()
+      await expect(page.locator('main')).not.toContainText(/queue|佇列/)
+      await expect(button(page, t.startAgain)).toBeVisible()
+      await checkScreen(page, locale)
+    })
+
+    for (const scenario of ['denied', 'sim_swap_detected']) {
+      test(`denied by policy (${scenario}) gives no reason`, async ({ page }) => {
+        await start(page, locale, scenario)
+        await expect(heading(page, t.denied)).toBeVisible()
+        await expect(page.getByText(w.reference)).toBeVisible()
+        await expect(page.locator('main')).not.toContainText(/SIM|swap|換卡/i)
+        await expect(button(page, t.done)).toBeVisible()
+        await expect(button(page, t.startAgain)).toBeVisible()
+        await checkScreen(page, locale)
+      })
+    }
+
+    test('denied without restart in next_actions offers Done only', async ({ page }) => {
+      await control('fault', { operation: 'start', merge: { next_actions: [] } })
+      await start(page, locale, 'denied')
+      await expect(button(page, t.done)).toBeVisible()
+      await expect(button(page, t.startAgain)).toHaveCount(0)
+    })
+
+    test('verification timed out', async ({ page }) => {
+      await start(page, locale, 'verification_expires_quickly')
+      await control('advance', { seconds: 16 })
+      await page.reload()
+      await expect(heading(page, t.timeout)).toBeVisible()
+      await expect(button(page, t.startAgain)).toBeVisible()
+      await checkScreen(page, locale)
+    })
+
+    test('not found', async ({ page }) => {
+      await start(page, locale, 'network_confirms')
+      await expect(heading(page, t.verified)).toBeVisible()
+      await control('fault', { operation: 'view', reply: problemReply(404, 'not_found') })
+      await page.reload()
+      await expect(heading(page, t.notFound)).toBeVisible()
+      await checkScreen(page, locale)
+      await button(page, t.startAgain).click()
+      await expect(heading(page, t.formTitle)).toBeVisible()
+    })
+
+    test('returned after the session ended: no status, no number', async ({ page, context }) => {
+      await start(page, locale, 'network_confirms')
+      await expect(heading(page, t.verified)).toBeVisible()
+      await context.clearCookies({ name: 'tg_session' })
+      await page.reload()
+      await expect(heading(page, t.sessionEnded)).toBeVisible()
+      await expect(page.locator('main')).not.toContainText('•')
+      await expect(page.locator('main button')).toHaveCount(0)
+      await checkScreen(page, locale)
+    })
+
+    test('reload that cannot reach our server', async ({ page }) => {
+      await page.route('**/api/verification', (route) => route.abort())
+      await page.goto(`/${locale}/verify`)
+      await expect(button(page, locale === 'en' ? 'Try again' : '重試')).toBeVisible()
+      await checkScreen(page, locale)
+      await page.unroute('**/api/verification')
+      await button(page, locale === 'en' ? 'Try again' : '重試').click()
+      await expect(heading(page, t.formTitle)).toBeVisible()
+    })
+
+    test('unknown address still says providers are simulated', async ({ page }) => {
+      await page.goto(`/${locale}/nothing-here`)
+      await checkScreen(page, locale)
+      await open(page, locale)
+    })
+  })
+}

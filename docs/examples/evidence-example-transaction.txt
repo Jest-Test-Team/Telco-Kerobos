@@ -1,0 +1,6 @@
+tg-txn-v1
+txn_8c1f
+transaction
+12500
+GBP
+merchant_ref_42

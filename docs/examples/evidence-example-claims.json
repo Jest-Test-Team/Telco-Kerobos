@@ -1,0 +1,43 @@
+{
+ "iss": "https://mock.telcoguard.example",
+ "aud": "routekit",
+ "sub": "psub_q7Xk2mP9sL4vN8rT1wY6zA",
+ "tid": "ten_0197f3a2b4c77d0e9a115f2b3c4d5e6f",
+ "jti": "Jt3nV8pQ2xLm5rK9sW1yBg",
+ "iat": 1798365660,
+ "exp": 1798365780,
+ "env": "mock",
+ "purpose": "transaction",
+ "verification_id": "vrf_0197f3a2b4c77d0e9a115f2b3c4d5e6f",
+ "txn_id": "txn_8c1f",
+ "txn_digest": "8PSUMdbQeCkW8sN99blio83e6b4H0yAP_PqD7QFP9b8",
+ "nonce": "q1Zr8m0n3bXk5Tq2LwE7cA",
+ "method": "sms_otp",
+ "possession": "verified",
+ "possession_check": {
+  "source": "mock-sms",
+  "environment": "mock",
+  "observed_at": "2026-12-27T10:00:55Z",
+  "code_checked_by": "telcoguard"
+ },
+ "signals": {
+  "sim_swap": {
+   "state": "not_detected",
+   "source": "mock-camara",
+   "environment": "mock",
+   "observed_at": "2026-12-27T10:00:30Z",
+   "window_hours": 240
+  },
+  "network_number_mismatch": {
+   "state": "not_checked",
+   "reason": "not_requested"
+  }
+ },
+ "decision": "allow",
+ "decision_source": "policy",
+ "decision_reasons": [
+  "network_number_mismatch_not_checked"
+ ],
+ "policy_version": 1,
+ "crypto_profile": "tg-hybrid-1"
+}

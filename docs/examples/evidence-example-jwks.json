@@ -1,0 +1,31 @@
+{
+ "keys": [
+  {
+   "kty": "EC",
+   "crv": "P-256",
+   "x": "n3xU94b9uOe323Wk8WFJsQtBEI1s3fX8yGokv2h4rFs",
+   "y": "bf0iCQphQcINCpgnCZgaJF8rQZy_8TZofM7WwZWzDuc",
+   "kid": "es-mock-2026-12",
+   "alg": "ES256",
+   "use": "sig"
+  },
+  {
+   "kty": "AKP",
+   "alg": "ML-DSA-65",
+   "pub": "02ySTSC4kyDKFxKHLJ5kclfGTQp78-u0p-Spa9H2_hQ5oDhAdHNq8A-g4ByPO_ZwnlOllSu3dk9KKAsWUctoOwVY94ThFj84gUktK1gXceYmOW2u623j08awrn2Qt77HDQHM720-1u-_fZFYK-j9z2zc-d8cRz3jqS0BGcwM-zcanAW6sVf0IH66589N6JYHlvFqrmIL2by7LVtUpxqnjjozixs3BHkeqgcoO__UCQmUBgAMMSAId6jd4uX4o_NUMgV3MaINT9FQuqZZjRBJSdFWI5RybuFIMmkLYGKfpPJEoWg--zzza2ef97kFuPhUFOJNUexLprX_E51aIc0KCX-SEZCg-nqlhuYLyNkCAaWdjl_BUqwB06fGjHWLYXKQYnF_85bOwIoTgsuDiTzZ8b9q6RhT1R207LGOmOR0V-HAFJYXYX-lGeF8P9ssrVG8cFnP5Oml8h64fyFJbhwXa2CYEt5XAFVNyG1CoK5vpNK7MOpBMceWbDW7Gqw1BbktlMsW3y3t9SZZVsKHv3orT8N5DMXYvnrKLzQeypWvBUiP8PAXyf5ORqbVKFNxKIDNeI33nWChht1g0KUyZp9yc9ZQWEHJet_jtMvFKi2u6LENcbpp47WKlBeu8caih3La3monDT--Z70OW1ss1mgU00xmi1Ks10onQX22U2AI4Dj3H5zm4K68H_wBwyawXrGy6mR4e-yceyUQqSo_HY3rjKbzb3nPZVpdzQQXjQgKbaSGp9VjimH01FSPxONPPSfpglvSSBGimLmIozCb_L3xV7P_nYRmVmbEvF1287Bbj9Man0QBfj7unAEQ8aGGcOeG6s-bg-Lbv4NZEi_WFPA2xkr38s3ccD_6RC49fhAFCRQJWSH5uvokYE3gqsK1T5ZD6EqY7xyWtq062MNc7NBlpKCEwufHlEBpOjswQM1odQK4cnIGxAf5aBYOOd2EICv5CFEpmdH7pfbBHfd-YdWpfnp7wDHfhyd-iV9fqNjBv1cu-JE5hUoxWvAglgDiXEACzQlyuHP0xuPvpDeiu7BOfVet7Fr2XMsxPx-CQRMd_YQIODkZfPBXMZ9M0mnGAV53UQCWDIhxF57UNi6QwRaUS99S-YZ6ByJXoND6gEng2XkQORTvUQbIay3mADTdzIPFBe5CCEWirvkYsoC1KHEnDx8Jea-DP0OInbos08iGgMJq4jkIWv3EEIJbcHM-_SlWtZxm-VEUhbeP8kwMLVZGeXxw0g3cqg1DriIlQTkJKD5gRsn7jHiNN77P0C88TX9JPyaJ7EUlrCJNbmEW390y4TUi6H4lEg4Fg1v7IHfEHhzkYnrBsfZ_F2Vl9AHSXvSGXW2n4fCZetEXT5InawuElK-F5hQAjntPrxvqWalbPx66qWhOemUG-9xp6ltWJ-NRCHQFeZYSgvhGXYARerjV8nGtnlFvjldnRc3vD2kKRsJ051dngLjOU_pQtdf8YO8vKMgtAGRy_cSZfbMADATb1T8QY9oAgzq93Rc-CZro_FdMJ6WYRcA7Sj3um_nL0__Et1u4YSFrJJccpgVIZT_0Eg1Hb1oV4duOtz9WGAjSIljPDKPSX4SCnpd1QRUmdLamGDnc6eRZYHj6M_1N7g_gUCmqIGt3NZlAxwZlKf2TE5ohLOaFeQDOwViddcUEoAo4PLPytkEbxTDRCJn2diLy67EJgc-HPHNHqsI9xgxtXl_qK8z7AwMDQYZMCpKWH34shSLTIkQ2mlRykhj_xm7EuS4otxfE7Sg1h2sw2c-yU2wcSixlHdSMdgJknXYbop2MCEe2dBpjB6QGqeo-w2IzE8vsu5hfCOIO-VnMKAWiGwW9AufpzvoXEMJ1a6Azce_PS6BSLO6540gNcDPCvErKpntQKWyxTBzCS2NRWs-g1VMPRfSrSNfH4VRHYlX_iwY-4PIdPckZr1YCoaZNdgoZyywRL0idpo_iTmiNkAWG-aGWj9tG4iDmyCHSvtePpbHpUPqXy6LHcOo_G-tyyHpiVJEih3Sgboo3B5nAEoK9jJLJTRhNyJrfwjIdX5ytA7R858QYO86GkWGTq2HTbFyvXaS92zmCMncHVXsQ6rpBpdqwbT_6snws69LOfh0_kD_D5tChc4Ypz0nE7L-1riXLFyMVsm0aYkHKNyME68Yxj5oD4l9XVOcYvClFL_MFhYoZFfYozs7-nBjsi4xOjmerKIuK0HhZ9ci33_P9u9PWFJLR3AuVTF3mTIMWZJpaevehu4mbcIOdH1lX7_9I9pxljkoiutaVCfmzJqd5aoFl9M91HfzpS3l6cM3nuU-DXOjRGpOlocZmtKcWuvNEfBkkT0DrFB5LJFY4wNgh3StDgzsYRgTLmI3SftsA8yRDYWz67MbroShcn94xPEjhqycs6_0wmgDqXFobuAOwTG2Kawzzny9TpHHdcUwGMBk3JogLBzndFQ0P_ctFzUwdfjxAkMEluwczGGvTMESJTaQ9K1ittOzehDpLq-WvaR3B3KFuk-Lh1RrB9C94qicnfD27DHYh-gzOsT1bix5Q9WR1PDEZzKHsQq0ZaBx0eR4ExW3xvCKFasmBib33CO9c98wnnI7rLfKT2IHwOSiiBdkhIlw",
+   "kid": "ml-mock-2026-12",
+   "use": "sig"
+  }
+ ],
+ "tg_key_sets": [
+  {
+   "tg_ks": "ks-mock-2026-12",
+   "crypto_profile": "tg-hybrid-1",
+   "es256_kid": "es-mock-2026-12",
+   "mldsa65_kid": "ml-mock-2026-12",
+   "status": "active",
+   "not_before": 1798000000,
+   "not_after": 1805776000
+  }
+ ]
+}
