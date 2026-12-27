@@ -156,7 +156,8 @@ One export has a 30 s limit per batch of 5,000 rows and runs beside the sweeper,
 neither expiry nor alarms. It does not export with a login that can change the archive.
 
 **Not detected:** a change made before a row was first exported (up to about 10 seconds, longer while the archive
-is away); entries removed from both sides by someone who also puts back an older record in `tg.audit_marks`; a row
+is away); entries removed from both sides by someone who also deletes the tenant's row in `tg.audit_marks` or puts back an
+older one (only the `audit mark` lines in the log show that); a row
 the service or a database administrator adds in the ordinary way, where it contradicts no review case; anything by
 someone who holds the MAC key and can write the archive and the record. In this demonstration one PostgreSQL superuser owns both databases: **separate administration of the
 archive is a matter of deployment and is not shown here.**
