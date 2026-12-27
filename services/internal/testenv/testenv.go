@@ -82,7 +82,7 @@ func randomName(prefix string) string {
 }
 
 // Main runs a package's tests and removes its template database.
-func Main(m *testing.M) {
+func Main(m interface{ Run() int }) {
 	code := m.Run()
 	mu.Lock()
 	defer mu.Unlock()

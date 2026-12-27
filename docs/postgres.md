@@ -18,7 +18,8 @@ The schema in section 2 is the exact text loaded and tested; see section 11 for 
 
 Transactions run at the default `READ COMMITTED` level. Lock order for every writer:
 **subscriber row → verification rows → review case → tenant review lock**. A step may be skipped, never taken
-out of order. Spend locks the global budget row, then the tenant's, after any of these.
+out of order. After the subscriber row come the advisory locks of the sources a limit counts (one per key, taken
+in key order), then verification rows. Spend locks the global budget row, then the tenant's, after any of these.
 
 ## 2. Schema
 
@@ -1173,20 +1174,20 @@ the setting and filters every statement by it. `PUBLIC` cannot execute them. `tg
 
 | Table | Direct writes | Why | Not allowed, and done by |
 |---|---|---|---|
-| `subscribers` | insert id; update `last_seen_at` | first sight of a number | SIM swap memory: `record_sim_swap`, `record_no_sim_swap` |
+| `subscribers` | insert id; update `last_seen_at`, `has_verification` | first sight of a number | SIM swap memory: `record_sim_swap`, `record_no_sim_swap` |
 | `subscriber_lookups`, `pairwise_subjects` | insert | new number, key re-version, new audience | change or delete |
 | `verifications` | insert; update flow columns | the policy engine lives in the application | approve, queue, expire a review, rewrite a queued or finished row, lift a block (trigger); identity and transaction columns (no privilege) |
 | `code_sends` | insert; update `superseded_at` | a new send replaces the old | state and provider reference: dispatcher; attempts and consumption: `submit_code` |
 | `evidence_issues` | insert; update `superseded_at`, `consumed_at` | issue and online verify | unsetting either mark (trigger) |
 | `outbox` | insert | send and event rows | claim and complete: dispatcher |
-| `idempotency` | insert; update and delete while `in_progress` | claim, store, release after `5xx`/`429` | touching a finished record (restrictive policy) |
-| `limit_events` | insert scope and key | send and source limits | delete, back-date |
+| `idempotency` | insert; update and delete while `in_progress` | claim, take over, store, release | touching a finished record (restrictive policy) |
+| `limit_events` | insert scope, key and ref | every counted limit | delete, back-date |
 | `audit_events` | insert, without id or time | evidence, sign-in, checks | update, delete |
 | `callback_events`, `mock.demo_messages` | insert | dedupe; mock inbox | - |
 | `review_cases`, `review_reasons` | none | - | `queue_review`, `decide_review`, `record_sim_swap`, sweeper |
-| `cooldowns` | none | - | `submit_code` |
-| `limit_counters` | none | - | `bump_counter`, which only adds one |
-| `spend` | none | - | `reserve_spend`; settling a reservation: dispatcher |
+| `cooldowns` | none (read) | - | `submit_code`, `destination_block` |
+| `rate_buckets`, `code_stats`, `attack_modes`, `alarms` | none | - | `take_rate`, `under_attack`, `submit_code`, `reserve_spend`, `destination_block`, sweeper |
+| `spend` | none | - | `reserve_spend`; settling a reservation: the worker role |
 | `budgets`, `prices`, `tenants`, `audiences`, `policies`, `operators` | none (read) | - | administrator |
 
 **Administrator path.** Budgets, the kill switch, prices, tenants, keys, policies and operators are changed only
@@ -1219,14 +1220,14 @@ after the longest subscriber retention. Removing it earlier would forget cooldow
 
 ### 5.1 Attempt counting (`submit_code`)
 
-`SELECT submit_code($1, $2)` in the request transaction. It locks the subscriber row, so every submission for
-one number is serialised across verifications and replicas, then the verification. On `correct` the caller
-applies policy before commit. The code HMAC is computed by the application; the function never sees a code. The
-caller can lower the threshold (elevated mode) but not raise it, and cannot change the window.
-
-The function covers the number rule only. Still to write in P2, under the same lock: source and IP cooldowns,
-the 1 h cooldown of elevated mode, and the provider-checked path, which reserves an attempt before the provider
-call and settles it afterwards.
+`submit_code(verification, code_hmac, initiator, session, address, max)` runs in the request transaction, after
+the application has locked the subscriber row and the sources and checked every cooldown and the limit of 30
+submissions per address in 10 minutes. It serialises every submission for one number across verifications and
+replicas, counts a wrong code against the number and against each source, and starts the cooldowns, their
+repeats and elevated mode. On `correct` the caller applies policy before commit. The code HMAC is computed by the
+application; the function never sees a code. The caller can lower the threshold but not raise it, and cannot
+change a window. Still to write: the provider-checked path, which reserves an attempt before the provider call
+and settles it afterwards.
 
 ### 5.2 Review (`queue_review`, `decide_review`, `expire_review`)
 
@@ -1285,11 +1286,20 @@ UPDATE tg.subscribers SET sim_swap_cleared_at = NULL
 
 ### 5.4 Spend (`reserve_spend`)
 
-The dispatch transaction reserves before the outbox row exists. Locking the global row serialises all
-reservations; that is simple and exact, and at the v1 load target (50 operations/s) expected to be acceptable
-but unmeasured. If it becomes a bottleneck, keep per-tenant locks and reserve global money in blocks. An
-ambiguous send stays `reserved` (counted) until reconciled. Per-country shares of the cap are not in the
-function yet.
+The dispatch transaction reserves before the outbox row exists. `reserve_spend` locks the global budget row and
+then the tenant's, which serialises all reservations: simple and exact. If it becomes a bottleneck, keep
+per-tenant locks and reserve global money in blocks. It applies the global 24 h cap, the tenant's 24 h and 1 h
+caps (the 1 h cap is a tenth), each country's share of the 24 h cap (`budgets.country_share_percent`, 50) and the
+kill switches, raises the 50% and 80% alarms, and answers how long until the amount would fit. A price that is not
+in `prices` is refused before anything is reserved.
+
+A reservation becomes `spent` when the provider accepts, `released` when nothing was sent, and stays `reserved`
+(counted) when the outcome is unknown. The kill switch is read again in the transaction that marks a send
+`sending`.
+
+`destination_block(prefix)` blocks sends to one number range (the number without its last four digits) for a
+while when many codes were sent to it and few completed, or when it rises far above its usual rate. The numbers
+are in `tenants.velocity_*`; they are starting values and untested against real traffic.
 
 ### 5.5 Evidence: issue, block, consume
 
@@ -1344,14 +1354,34 @@ RETURNING e.jti;
 
 ### 5.6 Idempotency
 
-```sql
--- q_idem_claim: no row returned means the key exists; read it and replay, or answer 409 in progress / 422
-INSERT INTO tg.idempotency (tenant_id, operation, idem_key, fingerprint) VALUES ($1,$2,$3,$4)
-ON CONFLICT DO NOTHING RETURNING idem_key;
-```
+The rule: **a key is held by one attempt at a time, under a 30 s lease; a retry after the lease has run out
+takes the key over and runs the operation again, and every step of the operation that must not happen twice is
+found, not repeated.**
 
-The claim commits with the work it protects where the work is local. Around a provider call it commits first,
-and the dispatch state makes recovery safe (architecture §6.2). `5xx` and `429` delete the claim.
+A key's row has `owner` (the attempt that holds it), `locked_until` and `ref` (what the operation already made).
+
+1. The claim inserts the row and commits. A second request with the key answers `409 idempotency_in_progress`
+   while the lease runs, and `422` if its body differs.
+2. An operation that is one transaction stores its answer in that transaction (submit a code, issue evidence,
+   the end of a start and of a SIM swap check). A crash therefore leaves either both the effect and the answer, or
+   neither.
+3. An operation that commits something before it ends writes `ref` in that same commit: the verification a start
+   created, the send operation a code request reserved, the count of a SIM swap check. A retry that takes over
+   resumes from `ref`. It does not create a second verification, count twice or make a second send.
+4. A send is never repeated after it may have left. A send found `pending` was never handed to a provider: it is
+   marked `not_sent`, its money and counts are given back, and the retry makes a new one. A send found `sending`
+   may have reached the provider: it is marked `ambiguous`, stays counted, and the answer says `unknown`.
+5. Every write of an attempt names its `owner`. An attempt that was only slow, and lost its key, can store nothing;
+   the state changes under it are conditional updates and row locks, so it cannot apply an effect twice either.
+6. A `5xx` or `429` answer is not stored: the claim is deleted, or, with a `ref`, its lease is ended so that the
+   retry resumes it. `401`, `403` and `404` are not stored.
+
+Why this is safe: (no second send) the only call that leaves the process follows a committed change from
+`pending` to `sending`, which succeeds once, and no path goes back; (no second accepted code) acceptance consumes
+the code under the subscriber lock in the transaction that stores the answer; (no second evidence) the issue and
+the stored token are one transaction. The sweeper settles sends that no retry ever comes back for, after 30 s.
+
+`services/internal/processes` kills the service process at every step of every such operation and retries.
 
 ### 5.7 Deadlocks
 
@@ -1407,14 +1437,18 @@ Only the outbox plan was inspected. Check the others with `EXPLAIN (ANALYZE, BUF
 
 ## 8. Rate-limit state
 
-- **Number and source limits** are exact sliding windows in `limit_events`, counted under the subscriber row lock.
-  Rows older than 25 h are deleted in batches.
-- **Tenant and IP request rates** use `limit_counters`, fixed windows split into shards to avoid one hot row,
-  through `bump_counter(scope, key, window_start, shard)`, which adds one and returns the window total. A fixed
-  window allows up to twice the rate at a boundary; accepted for these limits only.
-- **Cooldowns** are rows with `blocked_until`; a refused call writes nothing.
-- A request that hits several limits is checked against all before anything is counted.
-- Database failure means `503`; no limit fails open.
+Every counter is in Postgres, so replicas share it.
+
+- **Number, source and address limits** are exact sliding windows in `limit_events`, counted under the subscriber
+  row lock or the advisory lock of the source.
+- **Tenant and caller-address request rates** are token buckets (GCRA) in `rate_buckets`, taken by `take_rate`.
+  A refused request takes nothing. If the database clock goes back, a bucket further ahead than its burst is
+  reset.
+- **Cooldowns** are rows with `blocked_until`; a refused call writes nothing and extends nothing.
+- A request that hits several limits is checked against all before anything is counted; the longest wait is the
+  answer.
+- A database failure, also reading or writing a counter, means `503` and no send; no limit fails open. A counter
+  table that was emptied, not lost, cannot be told from a quiet day.
 
 ## 9. Retention and partitioning
 
@@ -1426,7 +1460,9 @@ All periods are proposals for the owner (`docs/open-questions.md`).
 | Code ciphertext | until dispatched | set NULL on leaving `pending` |
 | Demo messages | 10 minutes | sweeper; reads already filter on `expires_at` |
 | Idempotency | 24 h | batch delete |
-| Limit events and counters | 25 h | batch delete |
+| Limit events, code statistics, rate buckets, elevated mode | 25 h | batch delete |
+| Cooldowns | 24 h after they end | batch delete |
+| Outbox, mock scenarios, cleared alarms | 90 days | batch delete |
 | Verifications, sends, evidence records, review cases | 90 days | batch delete, children first |
 | Operator reason text | 90 days | `reason = NULL, redacted_at = tg.clock()`; the audit row keeps only the reason id |
 | Subscribers and pairwise subjects | 13 months idle, never before `sim_swap_until` | batch delete; afterwards the person gets a new `sub` |
@@ -1435,6 +1471,9 @@ All periods are proposals for the owner (`docs/open-questions.md`).
 | Keyed `end_user_ip` | with the verification | batch delete |
 | Spend rows | 13 months | batch delete |
 | Audit | 13 months online, longer in the archive | owner detaches and drops a monthly partition after checking the archive |
+
+The sweeper expires every second (demo messages with it) and runs the batched deletes every minute. It creates the
+audit partitions two months ahead (`ensure_audit_partitions`); detaching and dropping old ones is not built.
 
 Deleting verifications needs review cases removed first, so the sweeper role does both; the final-state trigger
 blocks updates, not deletes. Only `audit_events` is partitioned: it is append-only, ages by time and is the one
@@ -1458,7 +1497,7 @@ holds ids and states, never free text or numbers. Export and reconciliation are 
 | Lock waits and time in `reserve_spend`, `submit_code` | hot rows | p95 over 100 ms |
 | `pg_stat_statements` top total and mean time | query regressions | weekly review |
 | Sequential scans on the large tables | missing index | any sustained |
-| Dead tuples and autovacuum age on `limit_events`, `limit_counters`, `idempotency`, `outbox`, `verifications` | high churn | dead over 20% |
+| Dead tuples and autovacuum age on `limit_events`, `rate_buckets`, `idempotency`, `outbox`, `verifications` | high churn | dead over 20% |
 | Table and index size, bloat | growth | trend |
 | Oldest unclaimed outbox item | dispatcher stuck | over 30 s |
 | Sends `sending` over 60 s; `ambiguous` count and age | reconciliation | any over 24 h |
@@ -1467,7 +1506,7 @@ holds ids and states, never free text or numbers. Export and reconciliation are 
 | Spend against caps | abuse | 50% and 80% |
 | Connections, replication lag, disk, backup age, restore test | operations | per deployment |
 
-Give `limit_events` and `limit_counters` more aggressive autovacuum settings once load shows what is needed.
+Give `limit_events` and `rate_buckets` more aggressive autovacuum settings once load shows what is needed.
 
 ## 12. What was run
 
@@ -1476,6 +1515,8 @@ evidence statements (§5.5) from this document, so what ran is what is written h
 through a login role that is a member of `tg_app`, sweeper statements as `tg_worker`, objects owned by the
 non-superuser `tg_owner`. 125 checks passed, none failed. The script was temporary and is not in the repository;
 P1 should turn it into CI tests.
+The table below is that run, on the design draft; `bump_counter` has since been replaced by `take_rate`. What is
+tested now is in `services/`.
 
 | Test | Result |
 |---|---|
@@ -1495,6 +1536,6 @@ P1 should turn it into CI tests.
 
 A race test that finds no deadlock does not prove there is none; hence the retry rule (§5.7).
 
-**Not run:** source and IP limits, elevated mode, the provider-checked path, the global spend cap, per-country
-shares, retention jobs other than the SIM memory purge, audit export, partition maintenance, a restore, and any
-load test.
+**Since then, in `services/`:** the limits, cooldowns, elevated mode, spend caps and shares, idempotency across
+killed processes, tenant separation and retention have Go tests on PostgreSQL 17. **Not run:** the
+provider-checked path, audit export, a restore.
