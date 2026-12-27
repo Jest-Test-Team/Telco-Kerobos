@@ -4,13 +4,37 @@
  * Nothing is sent and nothing is stored outside this process.
  */
 import { createHash, randomBytes, randomInt } from 'node:crypto'
+import type { Gap, HistoryEntry, Signal, SignalName } from '../../shared/operator.ts'
 import type { Upstream, UpstreamRequest, UpstreamResponse } from '../upstream.ts'
+import { OperatorStandIn } from './operator.ts'
 
 type Channel = 'sms' | 'voice'
 type Dict = Record<string, unknown>
 
+export interface ReviewRecord {
+  state: 'not_required' | 'pending' | 'approved' | 'rejected' | 'expired' | 'closed'
+  version: number
+  requestedAt?: number
+  expiresAt?: number
+  /** Newest first; only ever added to. */
+  history: (Omit<HistoryEntry, 'reason'> & { id: string; reason?: string })[]
+}
+
 export interface Record_ {
   id: string
+  /** What only the operator routes show. */
+  tenant: string
+  createdAt: number
+  initiatorRef: string
+  endUserRef?: string
+  ip: string
+  proven: boolean
+  signals?: Record<SignalName, Signal>
+  systemDecision: 'allow' | 'manual_review' | 'deny' | null
+  decision: 'allow' | 'manual_review' | 'deny' | null
+  reasons: string[]
+  review: ReviewRecord
+  evidence: { collectBy?: number; issuedAt?: number; expiresAt?: number; consumedAt?: number; blockedAt?: number }
   binding: string
   scenario: string
   masked: string
@@ -42,7 +66,39 @@ const REVIEW_SCENARIOS = new Set([
   'network_not_confirmed', 'manual_review', 'review_missing_signals', 'sim_swap_unavailable',
   'sim_swap_insufficient_history', 'review_expires_quickly',
 ])
-const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
+export const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
+
+export const TENANT = 'demo-a'
+/** The contract's starting limits on waiting cases. */
+const QUEUE = { tenant: 20, initiator: 4, session: 4, ip: 10 }
+
+/** The signals each demo scenario observes. */
+export function signalsFor(scenario: string, at: number): Record<SignalName, Signal> {
+  const seen = { source: 'mock-camara', environment: 'mock' as const, observed_at: iso(at) }
+  let sim: Signal = { state: 'not_detected', window_hours: 240, ...seen }
+  let other: Signal = { state: 'not_detected', ...seen }
+  const noAnswer: Signal = { state: 'unavailable', reason: 'timeout', window_hours: 240, ...seen }
+  const skipped: Signal = { state: 'not_checked', reason: 'not_requested' }
+  if (['manual_review', 'review_expires_quickly', 'sim_swap_unavailable'].includes(scenario)) sim = noAnswer
+  if (scenario === 'sim_swap_insufficient_history') sim = { ...noAnswer, reason: 'insufficient_history' }
+  if (scenario === 'review_missing_signals') [sim, other] = [noAnswer, skipped]
+  if (scenario === 'network_not_confirmed') other = { state: 'detected', ...seen }
+  if (scenario === 'network_unavailable') other = { state: 'unavailable', reason: 'timeout', ...seen }
+  if (scenario === 'unsupported_connection') other = { state: 'not_checked', reason: 'unsupported_connection' }
+  if (scenario === 'sim_swap_detected') [sim, other] = [{ state: 'detected', window_hours: 240, ...seen }, skipped]
+  if (scenario === 'denied') [sim, other] = [skipped, skipped]
+  return { sim_swap: sim, network_number_mismatch: other }
+}
+
+export const reasonsFor = (signals: Record<SignalName, Signal> | undefined): string[] =>
+  Object.entries(signals ?? {}).filter(([, s]) => s.state !== 'not_detected').map(([name, s]) => `${name}_${s.state}`)
+
+export const gapsFor = (record: Record_): Gap[] =>
+  record.signals
+    ? (Object.entries(record.signals) as [SignalName, Signal][])
+        .filter(([, s]) => s.state === 'not_checked' || s.state === 'unavailable')
+        .map(([name]) => name)
+    : ['no_risk_checks']
 
 export function problem(status: number, code: string, extra: Dict = {}): UpstreamResponse {
   const retry = extra['retry_after_seconds']
@@ -82,8 +138,14 @@ const mask = (e164: string) => {
 
 export class StandIn {
   readonly records = new Map<string, Record_>()
-  private replies = new Map<string, { hash: string; reply: UpstreamResponse }>()
+  readonly replies = new Map<string, { hash: string; reply: UpstreamResponse }>()
+  readonly operators: OperatorStandIn
   private offsetMs = 0
+
+  /** `idpUrl`: where the simulated sign-in service is, given the dashboard's return address. */
+  constructor(options: { idpUrl?: (redirectUri: string) => string } = {}) {
+    this.operators = new OperatorStandIn(this, options.idpUrl)
+  }
 
   now(): number {
     return Date.now() + this.offsetMs
@@ -100,12 +162,28 @@ export class StandIn {
     if (!record) return
     this.expire(record)
     if (record.status !== 'manual_review') return
-    this.finish(record, decision === 'approve' ? 'approved' : 'denied', decision === 'approve' ? [] : ['restart'])
+    if (decision === 'sim_swap') this.closeForSimSwap(record)
+    else this.operators.decideAs('reviewer_b', record, decision, 'Decided by a test control')
+  }
+
+  /** A later check found a recent SIM swap: the waiting case ends and nothing issued still counts. */
+  closeForSimSwap(record: Record_): void {
+    record.review.state = 'closed'
+    record.review.version += 1
+    record.decision = 'deny'
+    record.reasons.push('sim_swap_detected')
+    this.finish(record, 'denied', ['restart'])
+    this.log(record, { actor: { type: 'system' }, decision: 'closed_sim_swap' })
+  }
+
+  log(record: Record_, entry: Omit<ReviewRecord['history'][number], 'id' | 'decided_at'>, at = this.now()): void {
+    record.review.history.unshift({ id: `h${record.review.history.length + 1}`, decided_at: iso(at), ...entry })
   }
 
   readonly upstream: Upstream = async (request) => this.handle(request)
 
   handle(request: UpstreamRequest): UpstreamResponse {
+    if (request.path.startsWith('/v1/operator/')) return this.operators.handle(request)
     if (request.method === 'GET' && request.path === '/v1/demo/inbox') return this.inbox(request.query?.['verification_id'] ?? '')
     const match = /^\/v1\/verifications(?:\/(vrf_[0-9a-f]{32}))?(?:\/(code|otp))?$/.exec(request.path)
     if (!match) return problem(404, 'not_found')
@@ -143,15 +221,60 @@ export class StandIn {
     return record
   }
 
-  private expire(record: Record_): void {
+  expire(record: Record_): void {
     if (FINAL.has(record.status) || this.now() < record.expiresAt) return
     record.expiredReason = record.status === 'manual_review' ? 'review_timeout' : 'verification_timeout'
     const at = record.expiresAt
+    const waiting = record.status === 'manual_review'
     this.finish(record, 'expired', ['restart'])
     record.completedAt = at
+    if (!waiting) return
+    record.review.state = 'expired'
+    record.review.version += 1
+    record.decision = 'deny'
+    record.reasons.push('review_expired')
+    this.log(record, { actor: { type: 'system' }, decision: 'expired' }, at)
   }
 
-  private finish(record: Record_, status: string, nextActions: string[]): void {
+  /** Cases waiting now, after closing any whose time has passed. */
+  waiting(tenant = TENANT): Record_[] {
+    return [...this.records.values()].filter((r) => {
+      this.expire(r)
+      return r.tenant === tenant && r.status === 'manual_review'
+    })
+  }
+
+  private allow(record: Record_): void {
+    record.systemDecision = 'allow'
+    record.decision = 'allow'
+    record.evidence.collectBy = this.now() + 5 * 60_000
+    this.finish(record, 'verified', [])
+  }
+
+  private queue(record: Record_): void {
+    const waiting = this.waiting(record.tenant)
+    const full =
+      record.scenario === 'review_queue_full' ||
+      waiting.length >= QUEUE.tenant ||
+      waiting.filter((r) => r.initiatorRef === record.initiatorRef).length >= QUEUE.initiator ||
+      waiting.filter((r) => r.binding === record.binding).length >= QUEUE.session ||
+      waiting.filter((r) => r.ip === record.ip).length >= QUEUE.ip
+    if (full) {
+      record.reasons.push('review_queue_full')
+      this.finish(record, 'unavailable', ['restart'])
+      return
+    }
+    record.status = 'manual_review'
+    record.nextActions = []
+    record.systemDecision = 'manual_review'
+    record.decision = 'manual_review'
+    record.expiresAt = this.now() + (record.scenario === 'review_expires_quickly' ? 15_000 : 20 * 60_000)
+    record.review = { state: 'pending', version: 1, requestedAt: this.now(), expiresAt: record.expiresAt, history: [] }
+    this.log(record, { actor: { type: 'system' }, decision: 'sent_to_review', reason_codes: [...record.reasons] as never })
+    delete record.code
+  }
+
+  finish(record: Record_, status: string, nextActions: string[]): void {
     record.status = status
     record.nextActions = nextActions
     record.completedAt = this.now()
@@ -174,6 +297,18 @@ export class StandIn {
       scenario,
       masked: mask(parsed.e164),
       reference: `TG-${randomBytes(3).toString('hex').toUpperCase()}`,
+      tenant: TENANT,
+      createdAt: now,
+      initiatorRef: String(body['initiator_ref']),
+      ...(typeof body['end_user_ref'] === 'string' ? { endUserRef: body['end_user_ref'] } : {}),
+      ip: String(body['end_user_ip']),
+      proven: false,
+      signals: signalsFor(scenario, now),
+      systemDecision: null,
+      decision: null,
+      reasons: reasonsFor(signalsFor(scenario, now)),
+      review: { state: 'not_required', version: 1, history: [] },
+      evidence: {},
       status: 'code_available',
       nextActions: ['send_sms', 'send_voice', 'restart'],
       method: null,
@@ -186,13 +321,17 @@ export class StandIn {
     if (scenario === 'network_confirms') {
       record.networkCheck = { result: 'confirmed' }
       record.method = 'number_verification'
-      this.finish(record, 'verified', [])
+      record.proven = true
+      this.allow(record)
     } else if (scenario === 'network_not_confirmed') {
       record.networkCheck = { result: 'not_confirmed' }
     } else if (scenario === 'unsupported_connection') {
       record.networkCheck = { result: 'not_checked', reason: 'unsupported_connection' }
     } else if (scenario === 'sim_swap_detected' || scenario === 'denied') {
       record.networkCheck = { result: 'not_checked', reason: 'not_requested' }
+      record.systemDecision = 'deny'
+      record.decision = 'deny'
+      if (scenario === 'denied') record.reasons.push('tenant_policy')
       this.finish(record, 'denied', ['restart'])
     }
     this.records.set(record.id, record)
@@ -258,16 +397,9 @@ export class StandIn {
       this.finish(record, 'failed', ['restart'])
       return problem(409, 'attempts_exhausted')
     }
-    if (record.scenario === 'review_queue_full') {
-      this.finish(record, 'unavailable', ['restart'])
-    } else if (REVIEW_SCENARIOS.has(record.scenario)) {
-      record.status = 'manual_review'
-      record.nextActions = []
-      record.expiresAt = this.now() + (record.scenario === 'review_expires_quickly' ? 15_000 : 20 * 60_000)
-      delete record.code
-    } else {
-      this.finish(record, 'verified', [])
-    }
+    record.proven = true
+    if (record.scenario === 'review_queue_full' || REVIEW_SCENARIOS.has(record.scenario)) this.queue(record)
+    else this.allow(record)
     return { status: 200, body: this.view(record) }
   }
 
