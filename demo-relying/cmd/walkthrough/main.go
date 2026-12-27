@@ -78,7 +78,7 @@ func run(ctx context.Context) error {
 	flag.Parse()
 
 	base := strings.TrimRight(os.Getenv("TELCOGUARD_URL"), "/")
-	webKey := os.Getenv("TELCOGUARD_WEB_API_KEY") // verifications and demo inbox
+	webKey := os.Getenv("TELCOGUARD_WEB_API_KEY") // the "web" key: verifications and demo inbox
 	relyingURL := os.Getenv("RELYING_URL")
 	if relyingURL == "" {
 		relyingURL = "http://127.0.0.1:8090"
@@ -120,6 +120,11 @@ func run(ctx context.Context) error {
 	}
 	vrf, _ := view["verification_id"].(string)
 	fmt.Println("verification:", vrf, "status:", view["status"])
+	// Stored with the payment as soon as it exists; finish accepts no other.
+	if _, err := call(ctx, "POST", relyingURL+"/payments/"+txnID+"/verification", "", nil,
+		map[string]any{"verification_id": vrf}, 200); err != nil {
+		return err
+	}
 
 	if view["status"] == "code_available" {
 		view, err = call(ctx, "POST", base+"/v1/verifications/"+vrf+"/code", webKey, idem(), map[string]any{"channel": "sms"}, 200)

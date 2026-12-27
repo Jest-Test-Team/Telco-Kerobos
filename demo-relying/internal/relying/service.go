@@ -36,7 +36,22 @@ const (
 	StateDropped     = "dropped"      // start again with a new payment
 )
 
+// Status of each check, as shown.
+const (
+	CheckNotRun       = "not run"
+	CheckPassed       = "passed"
+	CheckRefused      = "refused"
+	CheckNotCompleted = "not completed" // offline: the keys could not be obtained
+	CheckNotAsked     = "not asked"     // online verify was not called
+	CheckNoAnswer     = "no answer"
+)
+
+// keyTries is how often the offline check is tried while the keys cannot be
+// fetched (evidence spec 4.3).
+const keyTries = 3
+
 type OfflineResult struct {
+	Status string `json:"status"`
 	Ran    bool   `json:"ran"`
 	Passed bool   `json:"passed"`
 	Step   int    `json:"failed_step,omitempty"`
@@ -45,6 +60,7 @@ type OfflineResult struct {
 }
 
 type OnlineResult struct {
+	Status          string   `json:"status"`
 	Called          bool     `json:"called"`
 	Answered        bool     `json:"answered"`
 	Passed          bool     `json:"passed"`
@@ -76,7 +92,8 @@ type Service struct {
 	// consumes the nonce; an error undoes both.
 	OnPay func(ctx context.Context, a *Action) error
 
-	RetryPause time.Duration // between evidence requests answered 503
+	RetryPause    time.Duration // between evidence requests answered 503
+	KeyRetryPause time.Duration // between tries to fetch the keys; 1 s if zero
 
 	mu    sync.Mutex
 	locks map[string]*txnLock
@@ -145,7 +162,8 @@ func (s *Service) Action(ctx context.Context, txnID string) (*Action, error) {
 }
 
 func outcome(txnID, state, message string) *Outcome {
-	return &Outcome{Notice: Notice, TxnID: txnID, State: state, Paid: state == StatePaid || state == StateAlreadyPaid, Message: message}
+	return &Outcome{Notice: Notice, TxnID: txnID, State: state, Paid: state == StatePaid || state == StateAlreadyPaid, Message: message,
+		Offline: OfflineResult{Status: CheckNotRun}, Online: OnlineResult{Status: CheckNotAsked}}
 }
 
 // record keeps the latest outcome so that both results can be shown again. The
@@ -186,8 +204,29 @@ func closed(a *Action) *Outcome {
 	return nil
 }
 
-// Finish gets evidence for the verification and, if both checks pass, makes the
-// pretend payment once.
+var errConflict = errors.New("another verification is already stored for this payment")
+
+// SetVerification stores the verification made for a payment, when it is
+// created. It is stored once, and Finish accepts no other (architecture 4.4):
+// a result does not say which transaction it belongs to.
+func (s *Service) SetVerification(ctx context.Context, txnID, verificationID string) error {
+	if !vrfRe.MatchString(verificationID) {
+		return fmt.Errorf("%w: verification_id has the wrong form", errInput)
+	}
+	tag, err := s.Pool.Exec(ctx, `UPDATE pending_actions SET verification_id = $2
+		WHERE txn_id = $1 AND done_at IS NULL AND dropped_at IS NULL
+		AND (verification_id IS NULL OR verification_id = $2)`, txnID, verificationID)
+	if err != nil || tag.RowsAffected() == 1 {
+		return err
+	}
+	if _, err := s.Action(ctx, txnID); err != nil {
+		return err
+	}
+	return errConflict
+}
+
+// Finish gets evidence for the payment's verification and, if the offline check
+// and then online verify pass, makes the pretend payment once.
 func (s *Service) Finish(ctx context.Context, txnID, verificationID string) (*Outcome, error) {
 	if !vrfRe.MatchString(verificationID) {
 		return nil, fmt.Errorf("%w: verification_id has the wrong form", errInput)
@@ -200,6 +239,10 @@ func (s *Service) Finish(ctx context.Context, txnID, verificationID string) (*Ou
 	}
 	if o := closed(a); o != nil {
 		return o, nil
+	}
+	// Refused without touching the record: the caller named something else.
+	if a.VerificationID != verificationID {
+		return outcome(txnID, StateNotPaid, "Nothing was paid: that is not the verification stored for this payment."), nil
 	}
 	if !time.Now().Before(a.ExpiresAt) {
 		return s.record(ctx, s.drop(ctx, txnID, "the payment expired")), nil
@@ -225,8 +268,8 @@ func (s *Service) Finish(ctx context.Context, txnID, verificationID string) (*Ou
 
 	// A fresh nonce for every evidence request; the previous one is forgotten.
 	nonce := rand.Text()
-	tag, err := s.Pool.Exec(ctx, `UPDATE pending_actions SET verification_id = $2, nonce = $3
-		WHERE txn_id = $1 AND done_at IS NULL AND dropped_at IS NULL`, txnID, verificationID, nonce)
+	tag, err := s.Pool.Exec(ctx, `UPDATE pending_actions SET nonce = $3
+		WHERE txn_id = $1 AND verification_id = $2 AND done_at IS NULL AND dropped_at IS NULL`, txnID, verificationID, nonce)
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +280,7 @@ func (s *Service) Finish(ctx context.Context, txnID, verificationID string) (*Ou
 	token, err := s.issue(ctx, a, verificationID, nonce, res.Evidence.CollectBy)
 	if err != nil {
 		var apiErr *telcoguard.APIError
-		if errors.As(err, &apiErr) && slices.Contains([]string{"evidence_blocked", "observations_stale", "transaction_expired"}, apiErr.Code) {
+		if errors.As(err, &apiErr) && slices.Contains([]string{"evidence_blocked", "evidence_not_available", "observations_stale", "transaction_expired"}, apiErr.Code) {
 			return s.record(ctx, s.drop(ctx, txnID, "TelcoGuard refused evidence ("+apiErr.Code+")")), nil
 		}
 		return s.record(ctx, outcome(txnID, StateNotPaid, "Nothing was paid: no evidence was issued ("+err.Error()+").")), nil
@@ -266,9 +309,32 @@ func (s *Service) issue(ctx context.Context, a *Action, verificationID, nonce, c
 	}
 }
 
-// Settle checks one token both ways and, in one database transaction with the
-// pretend action, consumes the nonce. The token is checked against this
-// service's records, never against values read from the token.
+// checkOffline runs the offline check, and tries again while the keys cannot be
+// obtained and the evidence is still valid.
+func (s *Service) checkOffline(ctx context.Context, token json.RawMessage, want evidence.Expected) (*evidence.Claims, OfflineResult) {
+	pause := s.KeyRetryPause
+	if pause == 0 {
+		pause = time.Second
+	}
+	until := evidence.UnverifiedExpiry(token)
+	for try := 1; ; try++ {
+		claims, f := s.Verifier.Verify(ctx, token, want)
+		switch {
+		case f == nil:
+			return claims, OfflineResult{Status: CheckPassed, Ran: true, Passed: true}
+		case !f.Incomplete:
+			return nil, OfflineResult{Status: CheckRefused, Ran: true, Step: f.Step, Reason: f.Reason, Detail: f.Detail}
+		case try == keyTries || !time.Now().Add(pause).Before(until):
+			return nil, OfflineResult{Status: CheckNotCompleted, Ran: true, Step: f.Step, Detail: f.Detail}
+		}
+		time.Sleep(pause)
+	}
+}
+
+// Settle checks one token offline and, only if that passes, with online verify,
+// then consumes the nonce in one database transaction with the pretend action.
+// The token is checked against this service's records, never against values
+// read from the token.
 func (s *Service) Settle(ctx context.Context, txnID, verificationID, nonce string, token json.RawMessage) (*Outcome, error) {
 	// A caller that goes away must not stop the commit after online verify has
 	// consumed the token.
@@ -286,16 +352,21 @@ func (s *Service) Settle(ctx context.Context, txnID, verificationID, nonce strin
 		return nil, err
 	}
 
-	var offline OfflineResult
-	claims, failure := s.Verifier.Verify(ctx, token, evidence.Expected{
+	claims, offline := s.checkOffline(ctx, token, evidence.Expected{
 		Issuer: s.Issuer, TenantID: s.TenantID, Audience: s.Audience,
 		Purpose: a.Purpose, TxnID: a.TxnID, TxnDigest: digest,
 		Nonce: a.Nonce, VerificationID: a.VerificationID,
 	})
-	if failure != nil {
-		offline = OfflineResult{Ran: true, Step: failure.Step, Reason: failure.Reason, Detail: failure.Detail}
-	} else {
-		offline = OfflineResult{Ran: true, Passed: true}
+	// Online verify uses the evidence up, and its answer could not turn an
+	// offline refusal into a payment, so it is not asked.
+	if !offline.Passed {
+		message := "Nothing was paid: the offline check refused the evidence."
+		if offline.Status == CheckNotCompleted {
+			message = "Nothing was paid: the offline check could not be completed. Ask again later for new evidence."
+		}
+		o := outcome(txnID, StateNotPaid, message)
+		o.Offline = offline
+		return s.record(ctx, o), nil
 	}
 
 	tx, err := s.Pool.Begin(ctx)
@@ -318,14 +389,14 @@ func (s *Service) Settle(ctx context.Context, txnID, verificationID, nonce strin
 		return o
 	}
 	if a.Nonce != nonce || a.VerificationID != verificationID {
-		return s.record(ctx, notPaid(OnlineResult{}, "a newer evidence request replaced this one.")), nil
+		return s.record(ctx, notPaid(OnlineResult{Status: CheckNotAsked}, "a newer evidence request replaced this one.")), nil
 	}
 
 	accepted := []string{"production"}
 	if s.AcceptMock {
 		accepted = []string{"mock"}
 	}
-	online := OnlineResult{Called: true}
+	online := OnlineResult{Status: CheckNoAnswer, Called: true}
 	verdict, err := s.Client.Verify(ctx, telcoguard.VerifyRequest{
 		Evidence: token, Audience: s.Audience, Purpose: a.Purpose,
 		Transaction: telcoguard.Transaction{ID: a.TxnID, Digest: digest},
@@ -336,10 +407,14 @@ func (s *Service) Settle(ctx context.Context, txnID, verificationID, nonce strin
 		return s.record(ctx, notPaid(online, "online verify gave no answer.")), nil
 	}
 	online.Answered, online.Passed = true, verdict.Passed()
+	online.Status = CheckRefused
+	if online.Passed {
+		online.Status = CheckPassed
+	}
 	online.Reasons, online.SignatureStatus, online.ExpiryStatus = verdict.Reasons, verdict.SignatureStatus, verdict.ExpiryStatus
 
-	if !offline.Passed || !online.Passed {
-		o := notPaid(online, "both checks must pass.")
+	if !online.Passed {
+		o := notPaid(online, "online verify refused the evidence.")
 		if slices.Contains(online.Reasons, "evidence_blocked") {
 			d := s.drop(ctx, txnID, "TelcoGuard blocked the evidence")
 			d.Offline, d.Online = offline, online

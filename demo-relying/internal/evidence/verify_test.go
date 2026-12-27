@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -102,7 +101,7 @@ func TestSharedVector(t *testing.T) {
 		"next key":                 {keys: func(s string) string { return strings.Replace(s, `"active"`, `"next"`, 1) }, reason: evidence.UnknownKey},
 		"retired key":              {keys: func(s string) string { return strings.Replace(s, `"active"`, `"retired"`, 1) }},
 		"unknown key set":          {keys: func(s string) string { return strings.ReplaceAll(s, "ks-mock-2026-12", "ks-other") }, reason: evidence.UnknownKey},
-		"key endpoint down":        {keyDown: true, reason: evidence.UnknownKey},
+		"key endpoint down":        {keyDown: true, reason: "incomplete"},
 		"altered payload":          {token: replace(`"payload": "eyJpc3Mi`, `"payload": "eyJpc3Mj`), reason: evidence.SignatureInvalid},
 		"signature 1 missing":      {token: edit(func(m map[string]any, s []any) { m["signatures"] = s[1:] }), reason: evidence.Malformed},
 		"signature 2 missing":      {token: edit(func(m map[string]any, s []any) { m["signatures"] = s[:1] }), reason: evidence.Malformed},
@@ -150,6 +149,12 @@ func TestSharedVector(t *testing.T) {
 				Now:        func() time.Time { return time.Unix(at, 0) },
 			}
 			_, f := v.Verify(context.Background(), tok, want)
+			if c.reason == "incomplete" {
+				if f == nil || !f.Incomplete || f.Reason != "" {
+					t.Fatalf("want an incomplete check, got %v", f)
+				}
+				return
+			}
 			switch {
 			case c.reason == "" && f != nil:
 				t.Fatal(f)
@@ -202,6 +207,11 @@ func TestHeaderAndClaimRules(t *testing.T) {
 	header("other typ", evidence.Malformed, func(h map[string]any) { h["typ"] = "JWT" })
 	header("alg none", evidence.SignatureSetInvalid, func(h map[string]any) { h["alg"] = "none" })
 	header("other key set", evidence.SignatureSetInvalid, func(h map[string]any) { h["tg_ks"] = "ks-2" })
+	header("no kid", evidence.UnknownKey, func(h map[string]any) { delete(h, "kid") })
+	header("no alg", evidence.SignatureSetInvalid, func(h map[string]any) { delete(h, "alg") })
+	header("alg not a string", evidence.Malformed, func(h map[string]any) { h["alg"] = 1 })
+	header("no tg_profile", evidence.Malformed, func(h map[string]any) { delete(h, "tg_profile") })
+	header("profile looked at first", evidence.UnknownProfile, func(h map[string]any) { h["tg_profile"] = "x"; h["jwk"] = 1 })
 	header("other kid", evidence.UnknownKey, func(h map[string]any) { h["kid"] = signer.MLKid })
 
 	claim := func(name, reason string, edit func(map[string]any)) {
@@ -238,10 +248,12 @@ func mustJSON(v any) []byte {
 	return b
 }
 
-// Key status older than 60 s is not used, and an unknown key set causes at
-// most one refetch per 10 s.
+// Key status older than 60 s is not used. A name the document lacks causes one
+// fresh fetch, which a document fetched within 10 s already is; if that fetch
+// fails the check is incomplete, not a refusal.
 func TestKeyCacheAges(t *testing.T) {
 	doc := read(t, "evidence-example-jwks.json")
+	saved := doc
 	server, fetches := keyServer(t, &doc)
 	clock := time.Unix(exampleIat+1, 0)
 	now := func() time.Time { return clock }
@@ -259,17 +271,29 @@ func TestKeyCacheAges(t *testing.T) {
 		t.Fatal(f, *fetches)
 	}
 	clock = clock.Add(time.Second)
-	saved := doc
 	doc = nil // endpoint down once the status is 60 s old
-	if f := verify(); f == nil {
-		t.Fatal("used stale key status")
+	if f := verify(); f == nil || !f.Incomplete {
+		t.Fatal("stale key status:", f)
 	}
+
 	doc = []byte(strings.ReplaceAll(string(saved), "ks-mock-2026-12", "ks-other"))
 	*fetches = 0
-	verify()
-	verify()
-	if *fetches != 2 { // one because nothing fresh was held, one for the unknown set
+	for range 2 { // a stale cache: the one fetch is the fresh one
+		if f := verify(); f == nil || f.Incomplete || f.Reason != evidence.UnknownKey {
+			t.Fatal(f)
+		}
+	}
+	if *fetches != 1 {
 		t.Fatal("fetches", *fetches)
 	}
-	_ = io.Discard
+
+	clock = clock.Add(11 * time.Second)
+	doc = nil // unknown in a document 11 s old, and the fresh fetch fails
+	if f := verify(); f == nil || !f.Incomplete || *fetches != 2 {
+		t.Fatal(f, *fetches)
+	}
+	doc = saved // published by now: the fresh fetch finds it
+	if f := verify(); f != nil || *fetches != 3 {
+		t.Fatal(f, *fetches)
+	}
 }

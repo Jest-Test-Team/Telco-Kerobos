@@ -18,7 +18,7 @@ import (
 // Cache and refetch limits of evidence spec sections 4 and 6.
 const (
 	maxKeyAge       = 60 * time.Second
-	unknownKSPause  = 10 * time.Second
+	freshFetch      = 10 * time.Second
 	maxKeyDocument  = 256 << 10
 	keyFetchTimeout = 2 * time.Second
 )
@@ -44,10 +44,9 @@ type KeyCache struct {
 	Client *http.Client
 	Now    func() time.Time
 
-	mu         sync.Mutex
-	doc        *keyDocument
-	fetchedAt  time.Time // when the request that returned doc was sent
-	lastUnknow time.Time
+	mu        sync.Mutex
+	doc       *keyDocument
+	fetchedAt time.Time // when the request that returned doc was sent
 }
 
 func (c *KeyCache) now() time.Time {
@@ -57,30 +56,26 @@ func (c *KeyCache) now() time.Time {
 	return time.Now()
 }
 
-// lookup returns the key set tgks from status information at most 60 s old.
-func (c *KeyCache) lookup(ctx context.Context, tgks string) (*keyDocument, keySet, error) {
+// lookup returns the published key document, from status information at most
+// 60 s old. When known does not find what the token names, the document is
+// fetched once more before the caller calls it unknown; one fetched within the
+// last 10 s counts as that fetch (evidence spec section 6). An error means the
+// keys could not be obtained, so the check cannot be completed.
+func (c *KeyCache) lookup(ctx context.Context, known func(*keyDocument) bool) (*keyDocument, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	now := c.now()
-	if c.doc == nil || now.Sub(c.fetchedAt) >= maxKeyAge {
+	if c.doc == nil || c.now().Sub(c.fetchedAt) >= maxKeyAge {
 		if err := c.fetch(ctx); err != nil {
-			return nil, keySet{}, fmt.Errorf("key status is older than 60 s and cannot be refreshed: %w", err)
+			return nil, fmt.Errorf("key status is older than 60 s and cannot be refreshed: %w", err)
 		}
 	}
-	if set, ok := c.doc.sets[tgks]; ok {
-		return c.doc, set, nil
-	}
-	if now.Sub(c.lastUnknow) >= unknownKSPause {
-		c.lastUnknow = now
+	if !known(c.doc) && c.now().Sub(c.fetchedAt) >= freshFetch {
 		if err := c.fetch(ctx); err != nil {
-			return nil, keySet{}, fmt.Errorf("refetching keys: %w", err)
-		}
-		if set, ok := c.doc.sets[tgks]; ok {
-			return c.doc, set, nil
+			return nil, fmt.Errorf("the keys named are not known and cannot be fetched again: %w", err)
 		}
 	}
-	return nil, keySet{}, errors.New("key set is not published by the configured issuer")
+	return c.doc, nil
 }
 
 func (c *KeyCache) fetch(ctx context.Context) error {

@@ -48,18 +48,25 @@ const (
 	LocalRule = "local_rule"
 )
 
-// Failure says where the check stopped.
+// Failure says where the check stopped. With Incomplete it is no answer, neither
+// pass nor refusal, because the keys could not be obtained; Reason is then empty.
 type Failure struct {
-	Step   int
-	Reason string
-	Detail string
+	Step       int
+	Reason     string
+	Detail     string
+	Incomplete bool
 }
 
 func (f *Failure) Error() string {
+	if f.Incomplete {
+		return fmt.Sprintf("step %d: not completed: %s", f.Step, f.Detail)
+	}
 	return fmt.Sprintf("step %d: %s: %s", f.Step, f.Reason, f.Detail)
 }
 
-func fail(step int, reason, detail string) *Failure { return &Failure{step, reason, detail} }
+func fail(step int, reason, detail string) *Failure {
+	return &Failure{Step: step, Reason: reason, Detail: detail}
+}
 
 // Expected is the verifier's own trusted state. Nothing in it comes from the token.
 type Expected struct {
@@ -87,7 +94,7 @@ func decodeB64(s string) ([]byte, error) {
 
 type signature struct {
 	protected, signature string // as transmitted
-	raw                  []byte
+	raw, header          []byte
 	alg, kid, tgks       string
 }
 
@@ -102,35 +109,10 @@ func (v *Verifier) Verify(ctx context.Context, token []byte, want Expected) (*Cl
 		return nil, f
 	}
 
-	// Step 3: keys of the configured issuer.
-	doc, set, err := v.Keys.lookup(ctx, sigs[0].tgks)
-	if err != nil {
-		return nil, fail(3, UnknownKey, err.Error())
-	}
-	if set.profile != Profile {
-		return nil, fail(3, UnknownKey, "key set belongs to another profile")
-	}
-	for i := range sigs {
-		kid := set.es256Kid
-		if sigs[i].alg == "ML-DSA-65" {
-			kid = set.mldsaKid
-		}
-		if sigs[i].kid != kid {
-			return nil, fail(3, UnknownKey, "kid is not the key set's key for "+sigs[i].alg)
-		}
-		if k, ok := doc.keys[kid]; !ok || k.alg != sigs[i].alg {
-			return nil, fail(3, UnknownKey, "no published "+sigs[i].alg+" key with that kid")
-		}
-	}
-
-	// Step 4: key status. The validity window needs iat, which is checked
-	// once the payload is authenticated (see below).
-	switch set.status {
-	case "active", "retired":
-	case "revoked":
-		return nil, fail(4, KeyRevoked, "key set is revoked")
-	default:
-		return nil, fail(4, UnknownKey, "key set status is "+set.status)
+	// Steps 3 and 4: keys of the configured issuer and their status.
+	doc, set, f := v.keys(ctx, sigs, nil)
+	if f != nil {
+		return nil, f
 	}
 
 	// Step 5: both signatures over the bytes as transmitted.
@@ -149,8 +131,11 @@ func (v *Verifier) Verify(ctx context.Context, token []byte, want Expected) (*Cl
 	if err != nil {
 		return nil, fail(6, Malformed, err.Error())
 	}
+	// The rest of step 4: the validity window needs iat.
 	if c.Iat < set.notBefore || c.Iat > set.notAfter {
-		return nil, fail(4, UnknownKey, "iat is outside the key set's validity")
+		if _, _, f := v.keys(ctx, sigs, &c.Iat); f != nil {
+			return nil, f
+		}
 	}
 
 	// Step 7: context.
@@ -205,6 +190,53 @@ func (v *Verifier) Verify(ctx context.Context, token []byte, want Expected) (*Cl
 	return c, nil
 }
 
+// keys finds the key set both headers name and checks its keys and status. With
+// iat it also checks the set's validity window.
+func (v *Verifier) keys(ctx context.Context, sigs []signature, iat *int64) (*keyDocument, keySet, *Failure) {
+	find := func(doc *keyDocument) (keySet, string) {
+		set, ok := doc.sets[sigs[0].tgks]
+		if !ok {
+			return set, "key set is not published by the configured issuer"
+		}
+		if set.profile != Profile {
+			return set, "key set belongs to another profile"
+		}
+		for _, s := range sigs {
+			kid := set.es256Kid
+			if s.alg == "ML-DSA-65" {
+				kid = set.mldsaKid
+			}
+			if s.kid == "" || s.kid != kid {
+				return set, "kid is not the key set's key for " + s.alg
+			}
+			if k, ok := doc.keys[kid]; !ok || k.alg != s.alg {
+				return set, "no published " + s.alg + " key with that kid"
+			}
+		}
+		switch set.status {
+		case "active", "retired", "revoked":
+		default:
+			return set, "key set status is " + set.status
+		}
+		if iat != nil && (*iat < set.notBefore || *iat > set.notAfter) {
+			return set, "iat is outside the key set's validity"
+		}
+		return set, ""
+	}
+	doc, err := v.Keys.lookup(ctx, func(d *keyDocument) bool { _, why := find(d); return why == "" })
+	if err != nil {
+		return nil, keySet{}, &Failure{Step: 3, Detail: err.Error(), Incomplete: true}
+	}
+	set, why := find(doc)
+	if why != "" {
+		return nil, set, fail(3, UnknownKey, why)
+	}
+	if set.status == "revoked" {
+		return nil, set, fail(4, KeyRevoked, "key set is revoked")
+	}
+	return doc, set, nil
+}
+
 // parseShape is step 1.
 func parseShape(token []byte) (string, []signature, *Failure) {
 	bad := func(detail string) (string, []signature, *Failure) {
@@ -222,7 +254,7 @@ func parseShape(token []byte) (string, []signature, *Failure) {
 		return bad("not an object with exactly payload and signatures")
 	}
 	payload, ok := root["payload"].(string)
-	if !ok || !b64Re.MatchString(payload) {
+	if _, err := decodeB64(payload); !ok || err != nil {
 		return bad("payload is not unpadded base64url")
 	}
 	list, ok := root["signatures"].([]any)
@@ -237,49 +269,61 @@ func parseShape(token []byte) (string, []signature, *Failure) {
 		}
 		protected, ok1 := m["protected"].(string)
 		sig, ok2 := m["signature"].(string)
-		if !ok1 || !ok2 || !b64Re.MatchString(protected) {
-			return bad("protected or signature is missing or not base64url")
+		if !ok1 || !ok2 {
+			return bad("protected or signature is missing")
+		}
+		header, err := decodeB64(protected)
+		if err != nil {
+			return bad("protected header: " + err.Error())
 		}
 		rawSig, err := decodeB64(sig)
 		if err != nil {
 			return bad("signature: " + err.Error())
 		}
-		sigs[i] = signature{protected: protected, signature: sig, raw: rawSig}
+		sigs[i] = signature{protected: protected, signature: sig, raw: rawSig, header: header}
 	}
 	return payload, sigs, nil
 }
 
-// parseHeaders is step 2.
+// parseHeaders is step 2, with the reasons tabulated in evidence spec section 4.
+// The first header is examined completely before the second.
 func parseHeaders(sigs []signature) *Failure {
 	for i := range sigs {
-		raw, err := decodeB64(sigs[i].protected)
-		if err != nil {
-			return fail(2, Malformed, "protected header: "+err.Error())
-		}
-		v, err := parseStrict(raw)
+		v, err := parseStrict(sigs[i].header)
 		if err != nil {
 			return fail(2, Malformed, "protected header: "+err.Error())
 		}
 		h, ok := v.(map[string]any)
-		if !ok || len(h) != 6 {
-			return fail(2, Malformed, "protected header must have exactly six members")
+		if !ok {
+			return fail(2, Malformed, "protected header is not an object")
 		}
-		alg, ok1 := h["alg"].(string)
-		kid, ok2 := h["kid"].(string)
-		typ, ok3 := h["typ"].(string)
-		profile, ok4 := h["tg_profile"].(string)
-		tgks, ok5 := h["tg_ks"].(string)
-		crit, ok6 := h["crit"].([]any)
-		if !(ok1 && ok2 && ok3 && ok4 && ok5 && ok6) || kid == "" || tgks == "" {
-			return fail(2, Malformed, "protected header member missing or of the wrong type")
-		}
-		if typ != "tg-evidence+jws" || len(crit) != 2 || crit[0] != "tg_profile" || crit[1] != "tg_ks" {
-			return fail(2, Malformed, "typ or crit is not the required value")
+		profile, ok := h["tg_profile"].(string)
+		if !ok {
+			return fail(2, Malformed, "tg_profile is missing or not a string")
 		}
 		if profile != Profile {
 			return fail(2, UnknownProfile, "profile is not in the allow-list")
 		}
-		sigs[i].alg, sigs[i].kid, sigs[i].tgks = alg, kid, tgks
+		for name, value := range h {
+			ok := false
+			switch name {
+			case "alg", "kid", "typ", "tg_profile", "tg_ks":
+				_, ok = value.(string)
+			case "crit":
+				_, ok = value.([]any)
+			}
+			if !ok {
+				return fail(2, Malformed, "protected header has an unknown member or one of the wrong type")
+			}
+		}
+		crit, _ := h["crit"].([]any)
+		tgks, _ := h["tg_ks"].(string)
+		if h["typ"] != "tg-evidence+jws" || tgks == "" || len(crit) != 2 || crit[0] != "tg_profile" || crit[1] != "tg_ks" {
+			return fail(2, Malformed, "typ, tg_ks or crit is not as required")
+		}
+		sigs[i].tgks = tgks
+		sigs[i].alg, _ = h["alg"].(string)
+		sigs[i].kid, _ = h["kid"].(string) // a missing kid fails at step 3
 	}
 	if sigs[0].tgks != sigs[1].tgks {
 		return fail(2, SignatureSetInvalid, "the two headers name different key sets")

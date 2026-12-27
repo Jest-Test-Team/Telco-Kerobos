@@ -2,6 +2,7 @@ package relying_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -118,7 +120,16 @@ func (e *env) begin() (*relying.Action, string) {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	return a, e.fake.NewVerification(a.TxnID, a.Digest, "verified")
+	return a, e.stored(a.TxnID, e.fake.NewVerification(a.TxnID, a.Digest, "verified"))
+}
+
+// stored records the verification with its payment, as the web app does.
+func (e *env) stored(txnID, verificationID string) string {
+	e.t.Helper()
+	if err := e.svc.SetVerification(context.Background(), txnID, verificationID); err != nil {
+		e.t.Fatal(err)
+	}
+	return verificationID
 }
 
 func (e *env) finish(txnID, verificationID string) *relying.Outcome {
@@ -290,14 +301,10 @@ func (e *env) settle(txnID, vrf, nonce string, token []byte) *relying.Outcome {
 func TestWrongTransaction(t *testing.T) {
 	t.Run("evidence for another payment", func(t *testing.T) {
 		e := newEnv(t)
-		e.fake.AlwaysValid = true // the offline check alone must refuse it
-		_, _, _, other := e.issueWithoutSettling()
+		b, vrfB, nonceB, other := e.issueWithoutSettling()
 		a, vrf, nonce, _ := e.issueWithoutSettling()
-		o := e.settle(a.TxnID, vrf, nonce, other)
-		if o.Offline.Reason != evidence.TransactionMismatch {
-			t.Fatalf("%+v", o.Offline)
-		}
-		e.wantNoPayment(o)
+		e.wantNoPayment(e.refusedOffline(a.TxnID, vrf, nonce, other, evidence.TransactionMismatch))
+		e.stillGood(b, vrfB, nonceB, other)
 	})
 	t.Run("payment changed after the verification", func(t *testing.T) {
 		e := newEnv(t)
@@ -305,17 +312,30 @@ func TestWrongTransaction(t *testing.T) {
 		if _, err := e.pool.Exec(context.Background(), "UPDATE pending_actions SET amount_minor = 999999 WHERE txn_id = $1", a.TxnID); err != nil {
 			t.Fatal(err)
 		}
-		o := e.settle(a.TxnID, vrf, nonce, token)
-		if o.Offline.Reason != evidence.TransactionMismatch || o.Online.Passed {
-			t.Fatalf("%+v %+v", o.Offline, o.Online)
-		}
-		e.wantNoPayment(o)
+		e.wantNoPayment(e.refusedOffline(a.TxnID, vrf, nonce, token, evidence.TransactionMismatch))
+		e.stillGood(a, vrf, nonce, token)
 	})
 	t.Run("verification of another payment", func(t *testing.T) {
 		e := newEnv(t)
 		_, otherVrf := e.begin()
 		a, _ := e.begin()
 		e.wantNoPayment(e.finish(a.TxnID, otherVrf))
+		if issues, verifies := e.fake.Counts(); issues != 0 || verifies != 0 {
+			t.Fatal("another verification was used", issues, verifies)
+		}
+	})
+	t.Run("stored verification is for another transaction", func(t *testing.T) {
+		e := newEnv(t)
+		a, err := e.svc.Begin(context.Background(), 1, "GBP", "p")
+		if err != nil {
+			t.Fatal(err)
+		}
+		vrf := e.stored(a.TxnID, e.fake.NewVerification("txn_other", a.Digest, "verified"))
+		o := e.finish(a.TxnID, vrf)
+		if !strings.Contains(o.Message, "transaction_mismatch") {
+			t.Fatal(o.Message)
+		}
+		e.wantNoPayment(o)
 	})
 }
 
@@ -333,11 +353,7 @@ func TestReusedNonce(t *testing.T) {
 		}
 		// Presented under either nonce, the old token pays nothing.
 		e.wantNoPayment(e.settle(a.TxnID, vrf, oldNonce, oldToken))
-		o := e.settle(a.TxnID, vrf, now.Nonce, oldToken)
-		if o.Offline.Reason != evidence.NonceMismatch {
-			t.Fatalf("%+v", o.Offline)
-		}
-		e.wantNoPayment(o)
+		e.wantNoPayment(e.refusedOffline(a.TxnID, vrf, now.Nonce, oldToken, evidence.NonceMismatch))
 	})
 	t.Run("token of a completed payment", func(t *testing.T) {
 		e := newEnv(t)
@@ -354,10 +370,7 @@ func TestReusedNonce(t *testing.T) {
 		e.finish(b.TxnID, vrfB)
 		e.fake.VerifyHook = nil
 		nowB, _ := e.svc.Action(context.Background(), b.TxnID)
-		o := e.settle(b.TxnID, vrfB, nowB.Nonce, token)
-		if o.State != relying.StateNotPaid || o.Offline.Passed {
-			t.Fatalf("%+v", o)
-		}
+		e.refusedOffline(b.TxnID, vrfB, nowB.Nonce, token, evidence.TransactionMismatch)
 		e.wantPayments(1)
 	})
 }
@@ -412,14 +425,21 @@ func TestOneMissingSignature(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newEnv(t)
-			e.fake.AlwaysValid = true // even if online verify wrongly says yes
-			e.fake.Tamper = c.tamper
+			var genuine []byte
+			e.fake.Tamper = func(tok *fakeguard.Token) {
+				genuine, _ = json.Marshal(tok)
+				tok.Signatures = slices.Clone(tok.Signatures)
+				c.tamper(tok)
+			}
 			a, vrf := e.begin()
 			o := e.finish(a.TxnID, vrf)
-			if o.Offline.Passed || !o.Online.Called {
-				t.Fatalf("%+v %+v", o.Offline, o.Online)
+			e.wantNotAsked(o)
+			if _, verifies := e.fake.Counts(); verifies != 0 {
+				t.Fatal("online verify was called", verifies)
 			}
 			e.wantNoPayment(o)
+			now := e.pending(a.TxnID)
+			e.stillGood(now, vrf, now.Nonce, genuine)
 		})
 	}
 }
@@ -493,13 +513,267 @@ func TestUnreachableOnlineVerify(t *testing.T) {
 	})
 }
 
+// wantNotAsked checks a refusal: shown as refused, online shown as not asked.
+func (e *env) wantNotAsked(o *relying.Outcome) {
+	e.t.Helper()
+	if o.State != relying.StateNotPaid || o.Offline.Status != relying.CheckRefused || o.Offline.Passed ||
+		o.Online.Status != relying.CheckNotAsked || o.Online.Called {
+		e.t.Fatalf("%+v offline=%+v online=%+v", o, o.Offline, o.Online)
+	}
+}
+
+// refusedOffline settles a token the offline check must refuse and confirms
+// that no request reached online verify.
+func (e *env) refusedOffline(txnID, vrf, nonce string, token []byte, reason string) *relying.Outcome {
+	e.t.Helper()
+	_, before := e.fake.Counts()
+	o := e.settle(txnID, vrf, nonce, token)
+	e.wantNotAsked(o)
+	if o.Offline.Reason != reason {
+		e.t.Fatalf("offline reason %+v, want %s", o.Offline, reason)
+	}
+	if _, after := e.fake.Counts(); after != before {
+		e.t.Fatal("online verify was called")
+	}
+	return o
+}
+
+// stillGood verifies the genuine evidence online once: nothing used it up.
+func (e *env) stillGood(a *relying.Action, vrf, nonce string, token []byte) {
+	e.t.Helper()
+	verify := func() *telcoguard.Verdict {
+		v, err := e.svc.Client.Verify(context.Background(), telcoguard.VerifyRequest{
+			Evidence: token, Audience: fakeguard.Audience, Purpose: "transaction", Nonce: nonce,
+			Transaction: telcoguard.Transaction{ID: a.TxnID, Digest: a.Digest}, AcceptedEnvironments: []string{"mock"},
+		})
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		return v
+	}
+	e.fake.AlwaysValid = false
+	if v := verify(); !v.Passed() {
+		e.t.Fatalf("genuine evidence no longer verifies: %+v", v)
+	}
+	if v := verify(); v.Passed() {
+		e.t.Fatal("verified twice")
+	}
+}
+
+// pending checks that a payment can still be finished.
+func (e *env) pending(txnID string) *relying.Action {
+	e.t.Helper()
+	a, err := e.svc.Action(context.Background(), txnID)
+	if err != nil || a.DoneAt != nil || a.DroppedAt != nil {
+		e.t.Fatal("not pending", err, a)
+	}
+	return a
+}
+
+func TestDefiniteRefusalsNeverReachOnlineVerify(t *testing.T) {
+	type edit = func(*fakeguard.Token)
+	header := func(e *env, name string, value any) edit {
+		return func(tok *fakeguard.Token) {
+			for i, alg := range []string{"ES256", "ML-DSA-65"} {
+				h := e.fake.Signer.Header(alg)
+				h[name] = value
+				tok.Signatures[i] = e.fake.Signer.SignOne(alg, h, tok.Payload)
+			}
+		}
+	}
+	sql := func(e *env, txnID, query string) {
+		if _, err := e.pool.Exec(context.Background(), query, txnID); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	at := func(e *env, d time.Duration) { e.svc.Verifier.Now = func() time.Time { return time.Now().Add(d) } }
+	cases := []struct {
+		name, reason string
+		setup        func(e *env, txnID string) edit // edit may be nil
+	}{
+		{"malformed", evidence.Malformed, func(*env, string) edit {
+			return func(t *fakeguard.Token) { t.Signatures[0].Signature += "==" }
+		}},
+		{"claims fail the schema", evidence.Malformed, func(e *env, _ string) edit {
+			return func(t *fakeguard.Token) { *t = e.fake.Signer.SignPayload([]byte(`{"iss":"x"}`)) }
+		}},
+		{"unknown profile", evidence.UnknownProfile, func(e *env, _ string) edit { return header(e, "tg_profile", "tg-hybrid-2") }},
+		{"wrong signature set", evidence.SignatureSetInvalid, func(*env, string) edit {
+			return func(t *fakeguard.Token) { t.Signatures[1] = t.Signatures[0] }
+		}},
+		{"unknown key", evidence.UnknownKey, func(e *env, _ string) edit { return header(e, "tg_ks", "ks-unknown") }},
+		{"revoked key", evidence.KeyRevoked, func(e *env, _ string) edit {
+			e.fake.Signer.Status = "revoked"
+			e.svc.Verifier.Keys = &evidence.KeyCache{URL: e.url + "/.well-known/telcoguard/jwks.json", Client: telcoguard.NewHTTPClient()}
+			return nil
+		}},
+		{"wrong signature", evidence.SignatureInvalid, func(*env, string) edit {
+			return func(t *fakeguard.Token) { t.Signatures[0].Signature = strings.Repeat("A", 86) }
+		}},
+		{"issuer", evidence.IssuerMismatch, func(e *env, _ string) edit { e.svc.Issuer = "https://other.example"; return nil }},
+		{"tenant", evidence.TenantMismatch, func(e *env, _ string) edit { e.svc.TenantID = "ten_" + strings.Repeat("0", 32); return nil }},
+		{"audience", evidence.AudienceMismatch, func(e *env, _ string) edit { e.svc.Audience = "demo-shop"; return nil }},
+		{"purpose", evidence.PurposeMismatch, func(e *env, id string) edit {
+			sql(e, id, "UPDATE pending_actions SET purpose = 'login' WHERE txn_id = $1")
+			return nil
+		}},
+		{"transaction", evidence.TransactionMismatch, func(e *env, id string) edit {
+			sql(e, id, "UPDATE pending_actions SET amount_minor = 1 WHERE txn_id = $1")
+			return nil
+		}},
+		{"nonce", evidence.NonceMismatch, func(e *env, id string) edit {
+			sql(e, id, "UPDATE pending_actions SET nonce = 'AAAAAAAAAAAAAAAAAAAAAAAAAA' WHERE txn_id = $1")
+			return nil
+		}},
+		{"environment", evidence.EnvNotAccepted, func(e *env, _ string) edit { e.svc.Verifier.AcceptMock = false; return nil }},
+		{"issued in the future", evidence.IssuedInFuture, func(e *env, _ string) edit { at(e, -time.Minute); return nil }},
+		{"expired", evidence.Expired, func(e *env, _ string) edit { at(e, 5*time.Minute); return nil }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			a, vrf, nonce, genuine := e.issueWithoutSettling()
+			present := genuine
+			if f := c.setup(e, a.TxnID); f != nil {
+				var tok fakeguard.Token
+				if err := json.Unmarshal(genuine, &tok); err != nil {
+					t.Fatal(err)
+				}
+				f(&tok)
+				present, _ = json.Marshal(tok)
+			}
+			now := e.pending(a.TxnID)
+			e.wantNoPayment(e.refusedOffline(a.TxnID, vrf, now.Nonce, present, c.reason))
+			e.pending(a.TxnID)
+			e.stillGood(a, vrf, nonce, genuine)
+		})
+	}
+}
+
+// wantNotCompleted checks case 3. verifies is how often online verify had been
+// called before.
+func (e *env) wantNotCompleted(o *relying.Outcome, verifies int) {
+	e.t.Helper()
+	if o.State != relying.StateNotPaid || o.Offline.Status != relying.CheckNotCompleted || o.Offline.Reason != "" ||
+		o.Online.Status != relying.CheckNotAsked || o.Online.Called {
+		e.t.Fatalf("%+v offline=%+v online=%+v", o, o.Offline, o.Online)
+	}
+	if _, now := e.fake.Counts(); now != verifies {
+		e.t.Fatal("online verify was called")
+	}
+	e.wantNoPayment(o)
+}
+
 func TestKeysUnreachable(t *testing.T) {
+	t.Run("three tries one second apart, then new evidence", func(t *testing.T) {
+		e := newEnv(t) // KeyRetryPause is left at its default
+		e.fake.KeysDown = true
+		a, vrf := e.begin()
+		start := time.Now()
+		o := e.finish(a.TxnID, vrf)
+		took := time.Since(start)
+		e.wantNotCompleted(o, 0)
+		if e.fake.KeyFetches != 3 || took < 2*time.Second || took > 8*time.Second {
+			t.Fatal("fetches", e.fake.KeyFetches, took)
+		}
+		first := e.pending(a.TxnID).Nonce
+		e.fake.KeysDown = false
+		if o := e.finish(a.TxnID, vrf); o.State != relying.StatePaid {
+			t.Fatalf("%+v %+v", o, o.Offline)
+		}
+		now, _ := e.svc.Action(context.Background(), a.TxnID)
+		if issues, _ := e.fake.Counts(); issues != 2 || now.Nonce == first {
+			t.Fatal("not new evidence and a new nonce", issues)
+		}
+		e.wantPayments(1)
+	})
+	t.Run("back on the second try", func(t *testing.T) {
+		e := newEnv(t)
+		e.svc.KeyRetryPause = 10 * time.Millisecond
+		e.fake.KeyFailures = 1
+		a, vrf := e.begin()
+		if o := e.finish(a.TxnID, vrf); o.State != relying.StatePaid || e.fake.KeyFetches != 2 {
+			t.Fatalf("%+v %+v %d", o, o.Offline, e.fake.KeyFetches)
+		}
+	})
+	for _, c := range []struct {
+		name string
+		age  time.Duration
+		ks   string
+	}{
+		{"status older than 60 s", 61 * time.Second, "ks-test"},
+		{"unknown key and the fresh fetch fails", 11 * time.Second, "ks-new"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.svc.KeyRetryPause = 10 * time.Millisecond
+			a, vrf, nonce, token := e.issueWithoutSettling() // fills the key cache
+			_, verifies := e.fake.Counts()
+			e.svc.Verifier.Keys.Now = func() time.Time { return time.Now().Add(c.age) }
+			e.fake.KeysDown, e.fake.KeyFetches = true, 0
+			var tok fakeguard.Token
+			if err := json.Unmarshal(token, &tok); err != nil {
+				t.Fatal(err)
+			}
+			for i := range tok.Signatures {
+				h, _ := base64.RawURLEncoding.DecodeString(tok.Signatures[i].Protected)
+				tok.Signatures[i].Protected = base64.RawURLEncoding.EncodeToString([]byte(strings.Replace(string(h), "ks-test", c.ks, 1)))
+			}
+			token, _ = json.Marshal(tok)
+			e.wantNotCompleted(e.settle(a.TxnID, vrf, nonce, token), verifies)
+			if e.fake.KeyFetches != 3 {
+				t.Fatal("fetches", e.fake.KeyFetches)
+			}
+			e.pending(a.TxnID)
+		})
+	}
+	t.Run("no retry once the evidence has expired", func(t *testing.T) {
+		e := newEnv(t)
+		a, vrf := e.begin()
+		const nonce = "AAAAAAAAAAAAAAAAAAAAAAAAAA"
+		old := fakeguard.Claims(vrf, a.TxnID, a.Digest, nonce, time.Now().Add(-time.Hour))
+		token, _ := json.Marshal(e.fake.Signer.Sign(old))
+		e.fake.KeysDown = true
+		if _, err := e.pool.Exec(context.Background(), "UPDATE pending_actions SET nonce = $1 WHERE txn_id = $2", nonce, a.TxnID); err != nil {
+			t.Fatal(err)
+		}
+		e.wantNotCompleted(e.settle(a.TxnID, vrf, nonce, token), 0)
+		if e.fake.KeyFetches != 1 {
+			t.Fatal("fetches", e.fake.KeyFetches)
+		}
+	})
+}
+
+func TestOneStoredVerification(t *testing.T) {
 	e := newEnv(t)
-	e.fake.KeysDown = true
+	a, err := e.svc.Begin(context.Background(), 1, "GBP", "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := e.fake.NewVerification(a.TxnID, a.Digest, "verified")
+	second := e.fake.NewVerification(a.TxnID, a.Digest, "verified")
+	e.wantNoPayment(e.finish(a.TxnID, first)) // nothing stored yet
+	e.stored(a.TxnID, first)
+	e.stored(a.TxnID, first)
+	if err := e.svc.SetVerification(context.Background(), a.TxnID, second); err == nil {
+		t.Fatal("a second verification was stored")
+	}
+	e.wantNoPayment(e.finish(a.TxnID, second))
+	if issues, verifies := e.fake.Counts(); issues != 0 || verifies != 0 {
+		t.Fatal(issues, verifies)
+	}
+	if o := e.finish(a.TxnID, first); o.State != relying.StatePaid {
+		t.Fatalf("%+v", o)
+	}
+}
+
+func TestEvidenceNotAvailableDropsThePayment(t *testing.T) {
+	e := newEnv(t)
 	a, vrf := e.begin()
+	e.fake.IssueStatus = func(int) (int, string) { return 409, "evidence_not_available" }
 	o := e.finish(a.TxnID, vrf)
-	if o.Offline.Passed {
-		t.Fatalf("%+v", o.Offline)
+	if o.State != relying.StateDropped {
+		t.Fatalf("%+v", o)
 	}
 	e.wantNoPayment(o)
 }
@@ -528,7 +802,7 @@ func TestVerificationStates(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		o := e.finish(a.TxnID, e.fake.NewVerification(a.TxnID, a.Digest, status))
+		o := e.finish(a.TxnID, e.stored(a.TxnID, e.fake.NewVerification(a.TxnID, a.Digest, status)))
 		if o.State != want {
 			t.Errorf("%s: %+v", status, o)
 		}
@@ -574,6 +848,13 @@ func TestHTTP(t *testing.T) {
 	}
 	txn := begun["transaction"].(map[string]any)
 	vrf := e.fake.NewVerification(txn["id"].(string), txn["digest"].(string), "verified")
+	stored := "/payments/" + txn["id"].(string) + "/verification"
+	if status, out := post(stored, "application/json", `{"verification_id":"`+vrf+`"}`); status != 200 {
+		t.Fatal(status, out)
+	}
+	if status, _ := post(stored, "application/json", `{"verification_id":"vrf_`+strings.Repeat("0", 32)+`"}`); status != 409 {
+		t.Fatal("second verification accepted", status)
+	}
 	status, done := post("/payments/"+txn["id"].(string)+"/finish", "application/json", `{"verification_id":"`+vrf+`"}`)
 	if status != 200 || done["state"] != "paid" || done["offline_check"].(map[string]any)["passed"] != true ||
 		done["online_verify"].(map[string]any)["passed"] != true {

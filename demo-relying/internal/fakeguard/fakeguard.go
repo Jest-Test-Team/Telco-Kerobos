@@ -163,6 +163,7 @@ type Server struct {
 	AlwaysValid bool                                        // online verify accepts anything
 	IssueStatus func(attempt int) (status int, code string) // non-zero status refuses issue
 	KeysDown    bool
+	KeyFailures int // this many key fetches fail first
 	OnIssued    func(verificationID string, token []byte)
 }
 
@@ -219,7 +220,8 @@ func (f *Server) Handler() http.Handler {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.KeyFetches++
-		if f.KeysDown {
+		if f.KeyFailures > 0 || f.KeysDown {
+			f.KeyFailures--
 			problem(w, 503, "service_unavailable")
 			return
 		}

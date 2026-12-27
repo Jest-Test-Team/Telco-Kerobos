@@ -4,11 +4,24 @@ A small relying service for TelcoGuard evidence (`docs/architecture.md` 4.4). **
 moves.** It is its own Go module, imports no TelcoGuard package, and listens on loopback only. It has no login of
 its own, so it is for one developer machine.
 
-Before the pretend payment it checks the evidence twice, and shows both results:
+Before the pretend payment it checks the evidence twice, in this order, and shows both results
+(`docs/evidence-token.md` 4.3, on the phase 2 branch):
 
-- **Offline**, with the published keys: both signatures (ES256 and ML-DSA-65), profile, keys, issuer, tenant,
-  audience, purpose, transaction, nonce, environment, expiry and verification.
-- **Online**, with `POST /v1/evidence/verify`, which alone sees replaced and blocked evidence.
+1. **Offline**, with the published keys: both signatures (ES256 and ML-DSA-65), profile, keys, issuer, tenant,
+   audience, purpose, transaction, nonce, environment, expiry and verification.
+2. **Online**, with `POST /v1/evidence/verify`, which alone sees replaced and blocked evidence. It is called only
+   after the offline check has passed, because it uses the evidence up and cannot turn a refusal into a payment.
+
+| What happens | Offline result | Online result | Payment |
+|---|---|---|---|
+| Offline check refuses the evidence | `refused`, with the step and reason | `not asked` | none; stays pending, `finish` again for new evidence |
+| Keys cannot be fetched, or are over 60 s old and cannot be refreshed | `not completed` | `not asked` | none; the keys are tried 3 times, 1 s apart, while the evidence is valid, then as above |
+| Offline passes, online gives no answer | `passed` | `no answer` | none; `finish` again for new evidence |
+| Offline passes, online refuses | `passed` | `refused` | none; dropped if the evidence is blocked |
+| Both pass | `passed` | `passed` | made once |
+
+Every `finish` uses a new nonce and new evidence. TelcoGuard issues at most 3 per verification; after that the
+payment is dropped.
 
 Needs Go 1.27.5 (the `go` command fetches it) and a PostgreSQL server.
 
@@ -32,18 +45,19 @@ These are skipped unless the two variables are set. Start TelcoGuard with a data
 
 ```sh
 TELCOGUARD_REAL_URL=http://127.0.0.1:8080 \
-TELCOGUARD_REAL_KEYS="$PWD/../services/.local/demo-keys.json" \
+TELCOGUARD_REAL_KEYS=/path/to/that/services/.local/demo-keys.json \
 go test -race -count=1 -run '^TestReal' -v ./internal/relying/
 ```
 
-`TELCOGUARD_REAL_SLOW=1` adds the expiry test, which waits about 135 s. The tests use the `full` key of tenant
-`demo-a`, the issuer of `config/demo.yaml`, and a proxy of their own to alter and drop traffic. The log shows
-what TelcoGuard answered in each case.
+The service must be the phase 2 one (4fa89a2 or later); ab96b91 is what these were last run against.
+`TELCOGUARD_REAL_SLOW=1` adds the expiry test, which waits about 135 s. The tests use the `relying` and `web` keys
+of tenant `demo-a` (made by `demo-seed` since f64200b; otherwise `full`), the issuer of `config/demo.yaml`, and a
+proxy of their own to alter, drop and count traffic. The log shows what TelcoGuard answered in each case.
 
 ## Run
 
 It needs its own database (it creates two tables) and a running mock TelcoGuard with a tenant key that has
-`results:read`, `evidence:issue` and `evidence:verify` for its audience.
+`results:read`, `evidence:issue` and `evidence:verify` for its audience: the `relying` key of `demo-seed`.
 
 ```sh
 createdb relying_demo
@@ -59,7 +73,7 @@ go run .
 The issuer and tenant id are what evidence must say; get them from whoever runs TelcoGuard, never from a token.
 `RELYING_ACCEPT_MOCK=true` is needed for mock evidence. `TELCOGUARD_JWKS_URL` overrides the key address.
 
-A whole run, playing the web app with a second key (`verifications:write`, `demo:inbox`) and a fictional number:
+A whole run, playing the web app with its own key (`web`: verifications and `demo:inbox`) and a fictional number:
 
 ```sh
 TELCOGUARD_URL=http://127.0.0.1:8080 TELCOGUARD_WEB_API_KEY=tg_... go run ./cmd/walkthrough
@@ -70,7 +84,8 @@ TELCOGUARD_URL=http://127.0.0.1:8080 TELCOGUARD_WEB_API_KEY=tg_... go run ./cmd/
 | Request | Body | Answer |
 |---|---|---|
 | `POST /payments` | `{"amount_minor":12500,"currency":"GBP","payee":"merchant_ref_42"}` | the `transaction`, `purpose` and `audience` to start the verification with |
-| `POST /payments/{txn_id}/finish` | `{"verification_id":"vrf_..."}` | `state` (`paid`, `already_paid`, `waiting`, `not_paid`, `dropped`), `offline_check`, `online_verify` |
+| `POST /payments/{txn_id}/verification` | `{"verification_id":"vrf_..."}` | stored once, when the verification is created; another one gets `409` |
+| `POST /payments/{txn_id}/finish` | `{"verification_id":"vrf_..."}` | `state` (`paid`, `already_paid`, `waiting`, `not_paid`, `dropped`), `offline_check`, `online_verify`, each with a `status`; only the stored verification is accepted |
 | `GET /payments/{txn_id}` | | a page with both results |
 
 ## Limits

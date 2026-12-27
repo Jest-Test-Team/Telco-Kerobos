@@ -22,6 +22,7 @@ func (s *Service) Handler() http.Handler {
 		w.Write([]byte("TelcoGuard demo relying service.\n" + Notice + "\n"))
 	})
 	mux.HandleFunc("POST /payments", s.handleBegin)
+	mux.HandleFunc("POST /payments/{txn_id}/verification", s.handleVerification)
 	mux.HandleFunc("POST /payments/{txn_id}/finish", s.handleFinish)
 	mux.HandleFunc("GET /payments/{txn_id}", s.handleShow)
 
@@ -59,6 +60,8 @@ func replyError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errInput):
 		status, msg = http.StatusBadRequest, err.Error()
+	case errors.Is(err, errConflict):
+		status, msg = http.StatusConflict, err.Error()
 	case errors.Is(err, errNotFound):
 		status, msg = http.StatusNotFound, err.Error()
 	default:
@@ -97,6 +100,20 @@ func (s *Service) handleBegin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Service) handleVerification(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		VerificationID string `json:"verification_id"`
+	}
+	if !readBody(w, r, &in) {
+		return
+	}
+	if err := s.SetVerification(r.Context(), r.PathValue("txn_id"), in.VerificationID); err != nil {
+		replyError(w, err)
+		return
+	}
+	reply(w, http.StatusOK, map[string]string{"notice": Notice, "txn_id": r.PathValue("txn_id"), "verification_id": in.VerificationID})
+}
+
 func (s *Service) handleFinish(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		VerificationID string `json:"verification_id"`
@@ -120,8 +137,8 @@ var page = template.Must(template.New("payment").Parse(`<!doctype html>
 {{with .A.LastOutcome}}<p>{{.Message}}</p>
 <table border="1" cellpadding="6">
 <tr><th>Offline check (this service)</th><th>Online verify (TelcoGuard)</th></tr>
-<tr><td>{{if not .Offline.Ran}}not run{{else if .Offline.Passed}}passed{{else}}FAILED at step {{.Offline.Step}}: {{.Offline.Reason}} ({{.Offline.Detail}}){{end}}</td>
-<td>{{if not .Online.Called}}not called{{else if not .Online.Answered}}NO ANSWER: {{.Online.Error}}{{else if .Online.Passed}}passed{{else}}FAILED: {{range .Online.Reasons}}{{.}} {{end}}{{end}}</td></tr>
+<tr><td>{{.Offline.Status}}{{if .Offline.Detail}} at step {{.Offline.Step}}: {{.Offline.Reason}} ({{.Offline.Detail}}){{end}}</td>
+<td>{{.Online.Status}}{{if .Online.Error}}: {{.Online.Error}}{{end}}{{if .Online.Reasons}}: {{range .Online.Reasons}}{{.}} {{end}}{{end}}</td></tr>
 </table>{{end}}
 `))
 
