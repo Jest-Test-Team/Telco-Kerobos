@@ -216,9 +216,10 @@ func Verify(raw []byte, keys KeySetDocument, want Expect) Result {
 	if len(raw) > maxSize || Strict(raw, &t) != nil || t.Payload == "" || len(t.Signatures) != 2 {
 		return fail("not_checked", "malformed")
 	}
+	// the form of all five parts, before anything is made of any of them
 	for _, part := range []string{t.Payload, t.Signatures[0].Protected, t.Signatures[0].Signature,
 		t.Signatures[1].Protected, t.Signatures[1].Signature} {
-		if !IsBase64URL(part) {
+		if b, err := Decode64(part); err != nil || len(b) == 0 {
 			return fail("not_checked", "malformed")
 		}
 	}

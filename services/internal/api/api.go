@@ -2,9 +2,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
@@ -156,6 +158,50 @@ func decode[T any](body []byte) (v T, err error) {
 		return v, &core.Problem{Status: 400, Code: "invalid_request", Detail: "body"}
 	}
 	return v, nil
+}
+
+// verifyBody reads the verify request. A fault inside the evidence object, a repeated member included, is the
+// token's and not the request's: the object is set aside as it is and judged by the verification, which answers
+// "malformed". Everything outside it is read as strictly as any request.
+func verifyBody(body []byte) (core.VerifyRequest, error) {
+	bad := &core.Problem{Status: 400, Code: "invalid_request", Detail: "body"}
+	// this walk only finds where each member starts and ends; what is outside the evidence is checked below
+	d := jsontext.NewDecoder(bytes.NewReader(body), jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+	if t, err := d.ReadToken(); err != nil || t.Kind() != '{' {
+		return core.VerifyRequest{}, bad
+	}
+	outside := map[string]jsontext.Value{}
+	var evidence jsontext.Value
+	for d.PeekKind() != '}' {
+		t, err := d.ReadToken()
+		if err != nil {
+			return core.VerifyRequest{}, bad
+		}
+		name := t.String()
+		value, err := d.ReadValue()
+		if _, again := outside[name]; err != nil || again {
+			return core.VerifyRequest{}, bad
+		}
+		outside[name] = value.Clone()
+		if name == "evidence" && value.Kind() == '{' {
+			evidence, outside[name] = outside[name], jsontext.Value("{}")
+		}
+	}
+	if _, err := d.ReadToken(); err != nil {
+		return core.VerifyRequest{}, bad
+	}
+	if _, err := d.ReadToken(); err != io.EOF {
+		return core.VerifyRequest{}, bad
+	}
+	rest, err := jsonv2.Marshal(outside) // refuses repeated names and invalid text at any depth
+	if err != nil {
+		return core.VerifyRequest{}, bad
+	}
+	req, err := decode[core.VerifyRequest](rest)
+	if evidence != nil {
+		req.Evidence = json.RawMessage(evidence)
+	}
+	return req, err
 }
 
 type call struct {
@@ -344,7 +390,7 @@ func (a *API) Handler() http.Handler {
 		}}))
 	// no idempotency: replaying a stored "valid: true" would defeat single use
 	mux.Handle("POST /v1/evidence/verify", a.handle(op{scope: "evidence:verify", run: func(c call) (answer, error) {
-		req, err := decode[core.VerifyRequest](c.body)
+		req, err := verifyBody(c.body)
 		if err != nil {
 			return answer{}, err
 		}
