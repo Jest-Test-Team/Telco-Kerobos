@@ -1343,6 +1343,15 @@ paths:
         and `replayed` are evaluated only when everything else passed.
         No external provider is involved; if the database is unreachable the answer is `503` and the caller must not proceed.
 
+        **Badly formed evidence.** When the request is well formed and `evidence` is a JSON object, every fault inside
+        it answers `200` with `valid: false`, `reasons: [malformed]` and `signature_status: not_checked`, and consumes
+        nothing: a character outside base64url (a line break included), padding, unused trailing bits, a duplicate or
+        unknown member, a missing member, a wrong type, and a value outside the patterns or lengths of the `Evidence`
+        schema. A payload with correct signatures that fails the `EvidenceClaims` schema also answers `200`
+        `[malformed]`, with `signature_status: valid`. `400 invalid_request` is only for faults outside `evidence`: a
+        bad request member, or `evidence` missing or not an object. A request body over 64 KiB is `400
+        invalid_request`; `evidence` over 16 KiB inside an accepted request is `200` `[malformed]`.
+
         Relying parties may instead verify offline with the published keys, but then they own single-use
         enforcement.
       requestBody:
@@ -1936,7 +1945,9 @@ components:
       type: object
       additionalProperties: false
       required: [payload, signatures]
-      description: JWS General JSON Serialization. No unprotected `header` members.
+      description: |
+        JWS General JSON Serialization. No unprotected `header` members. These are the rules for what TelcoGuard
+        issues; `verifyEvidence` reports a violation of them as `200` `reasons: [malformed]`, not as `400`.
       properties:
         payload: { type: string, pattern: '^[A-Za-z0-9_-]+$', maxLength: 4096 }
         signatures:

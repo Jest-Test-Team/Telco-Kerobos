@@ -131,12 +131,13 @@ digest, and keep low-entropy personal data out of it: anyone holding the token c
 A relying service verifies offline with published keys, or calls `POST /v1/evidence/verify`. Either way, in this
 order, stopping at the first failure in steps 1 to 6:
 
-1. **Size and form.** At most 16 kB; exactly the members in section 2, none repeated; two signatures; and each of
+1. **Size and form.** At most 16 KiB; the payload at most 4096 characters, a header 512, a signature 4412; exactly the members in section 2, none repeated; two signatures; and each of
    the five values (the payload, both headers, both signatures) is non-empty base64url without padding: no
    character outside `A-Z a-z 0-9 - _` (line breaks and spaces included), and the unused bits of the last
    character zero. Else `malformed`. All of this comes before any signature work. Online verify answers a fault
    inside a JSON object given as `evidence` with `200` and `reasons: [malformed]`; a fault in the request around
-   it (a repeated member of the request, `evidence` missing or not an object) is `400 invalid_request`.
+   it (a bad or repeated member of the request, `evidence` missing or not an object) is `400 invalid_request`, as
+   is a request body over 64 KiB.
 2. **Headers.** Decode both. Only the members in 2.1, with exactly those values. `tg_profile` is in the
    verifier's own allow-list, else `unknown_crypto_profile`. Both carry the same `tg_ks`. The two `alg` values
    are `{ES256, ML-DSA-65}`, else `signature_set_invalid`.
@@ -164,9 +165,8 @@ order, stopping at the first failure in steps 1 to 6:
 6. **Decode the payload** and check it against the `EvidenceClaims` schema, rejecting unknown claims. Else
    `malformed` (with `signature_status: valid`): not a JSON object, a repeated or unknown member at any depth, a
    member of the wrong type, a required claim missing, `possession`, `decision`, `decision_source` or
-   `crypto_profile` outside its values, or `exp - iat` over 120. The TelcoGuard verifier checks these and the
-   alphabet of `sub`, `jti`, `nonce` and `txn_digest`; it does not check every other pattern and enum of the
-   schema, which only the holder of a signing key could break.
+   value outside a pattern, enum or bound of the schema, or `exp - iat` over 120 or not positive. TelcoGuard also
+   requires `txn_id` and `txn_digest` to be non-empty and `txn_digest` to be base64url.
 7. **Context**, each compared with the verifier's own trusted state, never with values read from the token:
    `iss`, `tid`, `aud`, `purpose`, `txn_id` and `txn_digest` (recomputed from the pending action), `nonce`.
    A relying service gets its issuer and tenant id out of band when it is onboarded, and never takes them from a

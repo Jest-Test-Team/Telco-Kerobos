@@ -13,7 +13,6 @@ import (
 	"errors"
 	"math/big"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -216,7 +215,12 @@ func Verify(raw []byte, keys KeySetDocument, want Expect) Result {
 	if len(raw) > maxSize || Strict(raw, &t) != nil || t.Payload == "" || len(t.Signatures) != 2 {
 		return fail("not_checked", "malformed")
 	}
-	// the form of all five parts, before anything is made of any of them
+	// the lengths of the contract's Evidence schema, then the form of all five parts, before anything is made of them
+	if len(t.Payload) > 4096 || slices.ContainsFunc(t.Signatures, func(s Signature) bool {
+		return len(s.Protected) > 512 || len(s.Signature) > 4412
+	}) {
+		return fail("not_checked", "malformed")
+	}
 	for _, part := range []string{t.Payload, t.Signatures[0].Protected, t.Signatures[0].Signature,
 		t.Signatures[1].Protected, t.Signatures[1].Signature} {
 		if b, err := Decode64(part); err != nil || len(b) == 0 {
@@ -288,8 +292,10 @@ func Verify(raw []byte, keys KeySetDocument, want Expect) Result {
 	if err != nil {
 		return fail("valid", "malformed")
 	}
+	var members map[string]any
 	var c Claims
-	if Strict(payload, &c) != nil || !c.wellFormed() {
+	if Strict(payload, &members) != nil || !claimsSchema(members) || Strict(payload, &c) != nil || c.Exp <= c.Iat ||
+		c.Exp-c.Iat > 120 {
 		return fail("valid", "malformed")
 	}
 	if c.Iat < set.NotBefore || c.Iat > set.NotAfter {
@@ -321,17 +327,6 @@ func Verify(raw []byte, keys KeySetDocument, want Expect) Result {
 		bad(true, "expired")
 	}
 	return res
-}
-
-func (c *Claims) wellFormed() bool {
-	return c.Iss != "" && c.Aud != "" && c.Sub != "" && c.Tid != "" && c.Jti != "" && c.Iat > 0 && c.Exp > c.Iat &&
-		c.Exp-c.Iat <= 120 && c.Env != "" && c.Purpose != "" && c.VerificationID != "" && c.TxnID != "" &&
-		c.TxnDigest != "" && c.Nonce != "" && c.Method != "" && c.Possession == "verified" && c.Decision == "allow" &&
-		(c.DecisionSource == "policy" || c.DecisionSource == "manual_review") && c.CryptoProfile == Profile &&
-		c.PossessionCheck.Source != "" && c.PossessionCheck.Environment != "" && !c.PossessionCheck.ObservedAt.IsZero() &&
-		c.Signals.SimSwap.State != "" && c.Signals.Mismatch.State != "" && c.PolicyVersion > 0 &&
-		IsBase64URL(c.TxnDigest) && IsBase64URL(c.Nonce) && IsBase64URL(c.Jti) &&
-		IsBase64URL(strings.TrimPrefix(c.Sub, "psub_"))
 }
 
 func check(k JWK, input, sig []byte) bool {

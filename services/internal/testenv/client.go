@@ -211,3 +211,22 @@ func (e *Env) Do(q Request) Response {
 	}
 	return out
 }
+
+// Valid says whether a document meets a schema of the contract's components.
+func Valid(schema string, raw []byte) error {
+	c, err := loadContract()
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, err := c.compiler.Compile(contractURL + "#/components/schemas/" + schema)
+	if err != nil {
+		return err
+	}
+	v, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	return s.Validate(v)
+}
