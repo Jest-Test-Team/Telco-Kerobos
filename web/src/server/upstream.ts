@@ -16,6 +16,18 @@ export interface UpstreamResponse {
 
 export type Upstream = (request: UpstreamRequest) => Promise<UpstreamResponse>
 
+/** Why no answer could be read. The cause is dropped: its text can quote the answer. */
+export class UpstreamError extends Error {
+  constructor(readonly failure: 'not JSON' | 'timed out' | 'unreachable') {
+    super(failure)
+  }
+}
+
+const upstreamError = (error: unknown) => {
+  const name = (error as { name?: unknown }).name
+  return new UpstreamError(name === 'SyntaxError' ? 'not JSON' : name === 'TimeoutError' ? 'timed out' : 'unreachable')
+}
+
 export function httpUpstream(options: {
   apiUrl: string
   apiKey: string
@@ -24,23 +36,27 @@ export function httpUpstream(options: {
   return async ({ method, path, query, headers, body }) => {
     const url = new URL(options.apiUrl.replace(/\/$/, '') + path)
     for (const [name, value] of Object.entries(query ?? {})) url.searchParams.set(name, value)
-    const response = await fetch(url, {
-      method,
-      headers: {
-        ...headers,
-        Authorization: `Bearer ${options.apiKey}`,
-        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      cache: 'no-store',
-      redirect: 'error',
-      signal: AbortSignal.timeout(options.timeoutMs),
-    })
-    const retryAfter = response.headers.get('retry-after')
-    return {
-      status: response.status,
-      headers: (retryAfter ? { 'retry-after': retryAfter } : {}) as Record<string, string>,
-      body: await response.json(),
+    try {
+      const response = await fetch(url, {
+        method,
+        headers: {
+          ...headers,
+          Authorization: `Bearer ${options.apiKey}`,
+          ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        cache: 'no-store',
+        redirect: 'error',
+        signal: AbortSignal.timeout(options.timeoutMs),
+      })
+      const retryAfter = response.headers.get('retry-after')
+      return {
+        status: response.status,
+        headers: (retryAfter ? { 'retry-after': retryAfter } : {}) as Record<string, string>,
+        body: await response.json(),
+      }
+    } catch (error) {
+      throw upstreamError(error)
     }
   }
 }
@@ -60,7 +76,7 @@ export function operatorUpstream(options: { apiUrl: string; timeoutMs: number })
       cache: 'no-store',
       redirect: 'error',
       signal: AbortSignal.timeout(options.timeoutMs),
-    })
+    }).catch((error: unknown) => { throw upstreamError(error) })
     const retryAfter = response.headers.get('retry-after')
     return {
       status: response.status,

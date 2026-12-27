@@ -3,7 +3,11 @@ package testenv
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"fmt"
 )
+
+// Number is from the Ofcom drama range, reserved for fiction.
+func Number(n int) string { return fmt.Sprintf("+447700900%03d", n) }
 
 // IP is from a documentation range.
 const IP = "203.0.113.7"

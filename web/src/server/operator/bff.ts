@@ -9,6 +9,7 @@ import { NextResponse, type NextRequest } from 'next/server'
 import type { OperatorProblem, OperatorReply } from '../../shared/operator'
 import { STATUSES } from '../../shared/types'
 import { loadConfig, type Config } from '../config'
+import { describeFailure } from '../failure'
 import type { UpstreamRequest, UpstreamResponse } from '../upstream'
 import {
   sanitiseBlock, sanitiseCase, sanitiseOperatorProblem, sanitisePage, sanitiseSession,
@@ -50,9 +51,7 @@ export function sameOrigin(request: NextRequest): boolean {
 const publicOrigin = (config: Config, request: NextRequest) =>
   config.publicOrigin ?? `${request.nextUrl.protocol}//${request.headers.get('host')}`
 
-/** Never log bodies or error text from parsing them: they can hold what a person typed. */
-const logFailure = (error: unknown) =>
-  console.error('operator route failed:', error instanceof Error ? error.name : 'unknown error')
+const logFailure = (error: unknown) => console.error(`operator route failed: ${describeFailure(error)}`)
 
 interface Context {
   config: Config

@@ -109,13 +109,13 @@ func (s *Service) view(ctx context.Context, tx pgx.Tx, tenant, id string) (*View
 		if state == "ambiguous" {
 			code.Delivery = "unknown"
 		}
-		code.ExpiresAt, code.ResendAvailableAt = code.ExpiresAt.UTC(), created.Add(resendWait).UTC()
+		code.ExpiresAt, code.ResendAvailableAt = code.ExpiresAt.UTC(), created.Add(numberResend).UTC()
 		code.AttemptsRemaining = 5 - failed
 		out.Code = code
 		if code.ExpiresAt.After(at) {
 			out.NextActions = append(out.NextActions, "submit_code")
 		}
-		if v.SendCount < 3 {
+		if v.SendCount < maxSends {
 			out.NextActions = append(out.NextActions, "resend_code")
 			for _, c := range []string{"sms", "voice"} {
 				if c != code.Channel && slices.Contains(v.Methods, channelMethod[c]) {

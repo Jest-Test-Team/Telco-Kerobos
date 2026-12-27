@@ -2,15 +2,18 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"slices"
 	"strconv"
@@ -61,7 +64,8 @@ func (a *API) fail(ctx context.Context, err error) answer {
 	var p *core.Problem
 	if !errors.As(err, &p) {
 		p = &core.Problem{Status: 500, Code: "internal_error"}
-		if unavailable(err) {
+		var lost core.CountersError
+		if unavailable(err) || errors.As(err, &lost) {
 			p = &core.Problem{Status: 503, Code: "service_unavailable"}
 		}
 		a.Log.Error("request failed", "request_id", ctx.Value(requestID{}), "error", db.Safe(err))
@@ -156,6 +160,50 @@ func decode[T any](body []byte) (v T, err error) {
 	return v, nil
 }
 
+// verifyBody reads the verify request. A fault inside the evidence object, a repeated member included, is the
+// token's and not the request's: the object is set aside as it is and judged by the verification, which answers
+// "malformed". Everything outside it is read as strictly as any request.
+func verifyBody(body []byte) (core.VerifyRequest, error) {
+	bad := &core.Problem{Status: 400, Code: "invalid_request", Detail: "body"}
+	// this walk only finds where each member starts and ends; what is outside the evidence is checked below
+	d := jsontext.NewDecoder(bytes.NewReader(body), jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+	if t, err := d.ReadToken(); err != nil || t.Kind() != '{' {
+		return core.VerifyRequest{}, bad
+	}
+	outside := map[string]jsontext.Value{}
+	var evidence jsontext.Value
+	for d.PeekKind() != '}' {
+		t, err := d.ReadToken()
+		if err != nil {
+			return core.VerifyRequest{}, bad
+		}
+		name := t.String()
+		value, err := d.ReadValue()
+		if _, again := outside[name]; err != nil || again {
+			return core.VerifyRequest{}, bad
+		}
+		outside[name] = value.Clone()
+		if name == "evidence" && value.Kind() == '{' {
+			evidence, outside[name] = outside[name], jsontext.Value("{}")
+		}
+	}
+	if _, err := d.ReadToken(); err != nil {
+		return core.VerifyRequest{}, bad
+	}
+	if _, err := d.ReadToken(); err != io.EOF {
+		return core.VerifyRequest{}, bad
+	}
+	rest, err := jsonv2.Marshal(outside) // refuses repeated names and invalid text at any depth
+	if err != nil {
+		return core.VerifyRequest{}, bad
+	}
+	req, err := decode[core.VerifyRequest](rest)
+	if evidence != nil {
+		req.Evidence = json.RawMessage(evidence)
+	}
+	return req, err
+}
+
 type call struct {
 	ctx     context.Context
 	p       core.Principal
@@ -171,6 +219,10 @@ type op struct {
 	// authorize makes an operation idempotent: it is asked before an Idempotency-Key is looked at.
 	authorize func(call) core.Authorize
 	run       func(call) (answer, error)
+	// limited operations have limits of their own: when the request rate refuses, they still run up to them so
+	// that the answer is the longest wait.
+	limited bool
+	success int // the status of a successful answer
 }
 
 func scopeOnly(call) core.Authorize { return core.ScopeSuffices }
@@ -180,6 +232,13 @@ func (a *API) handle(o op) http.HandlerFunc {
 		ctx := r.Context()
 		out, err := func() (answer, error) {
 			p, err := a.authenticate(r, o.scope)
+			refusal, gated := a.gate(r, p.TenantID)
+			if gated != nil {
+				return answer{}, gated
+			}
+			if refusal.Refused() && (err != nil || !o.limited) {
+				return answer{}, refusal.Err()
+			}
 			if err != nil {
 				return answer{}, err
 			}
@@ -202,6 +261,16 @@ func (a *API) handle(o op) http.HandlerFunc {
 					return answer{}, err
 				}
 			}
+			if refusal.Refused() {
+				// no key is claimed and, since the operation stops at its limits, nothing is counted or done
+				c.ctx = core.WithRefusal(ctx, refusal)
+				_, err := o.run(c)
+				var p *core.Problem
+				if errors.As(err, &p) && p.Status == 429 {
+					return answer{}, err
+				}
+				return answer{}, refusal.Err()
+			}
 			if o.authorize == nil {
 				return o.run(c)
 			}
@@ -210,13 +279,22 @@ func (a *API) handle(o op) http.HandlerFunc {
 				return answer{}, &core.Problem{Status: 400, Code: "invalid_request", Detail: "Idempotency-Key"}
 			}
 			fingerprint := a.Core.Keys.MAC("idempotency", r.URL.Path, c.binding, string(c.body))
-			status, body, replayed, err := a.Core.Idempotent(ctx, p.TenantID, o.name, key, fingerprint, o.authorize(c), func() (int, []byte) {
-				res, err := o.run(c)
+			render := func(v any, err error) (int, []byte) {
+				res, err := ok(o.success, v, err)
 				if err != nil {
 					res = a.fail(ctx, err)
 				}
 				return res.status, res.body
-			})
+			}
+			status, body, replayed, err := a.Core.Once(ctx, p.TenantID, o.name, key, fingerprint, o.authorize(c), render,
+				func(claimed context.Context) (int, []byte) {
+					c.ctx = claimed
+					res, err := o.run(c)
+					if err != nil {
+						res = a.fail(ctx, err)
+					}
+					return res.status, res.body
+				})
 			if err != nil {
 				return answer{}, err
 			}
@@ -232,11 +310,39 @@ func (a *API) handle(o op) http.HandlerFunc {
 	}
 }
 
+// gate counts the request against its caller's address and, once authenticated, its tenant.
+func (a *API) gate(r *http.Request, tenant string) (core.Refusal, error) {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return core.Refusal{}, err
+	}
+	peer, err := netip.ParseAddr(host) // the TCP peer: forwarding headers are ignored
+	if err != nil {
+		return core.Refusal{}, err
+	}
+	return a.Core.Gate(r.Context(), tenant, core.AddressKey(peer))
+}
+
+// open wraps a route that needs no key: only the caller address limit applies.
+func (a *API) open(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		refusal, err := a.gate(r, "")
+		if err == nil {
+			err = refusal.Err()
+		}
+		if err != nil {
+			send(w, a.fail(r.Context(), err))
+			return
+		}
+		next(w, r)
+	}
+}
+
 // Handler routes every operation this build knows about.
 func (a *API) Handler() http.Handler {
 	mux := http.NewServeMux()
 	s := a.Core
-	mux.Handle("POST /v1/verifications", a.handle(op{name: "startVerification", scope: "verifications:write", authorize: scopeOnly,
+	mux.Handle("POST /v1/verifications", a.handle(op{name: "startVerification", success: 201, limited: true, scope: "verifications:write", authorize: scopeOnly,
 		run: func(c call) (answer, error) {
 			req, err := decode[core.StartRequest](c.body)
 			if err != nil {
@@ -245,7 +351,7 @@ func (a *API) Handler() http.Handler {
 			v, err := s.Start(c.ctx, c.p, req)
 			return ok(201, v, err)
 		}}))
-	mux.Handle("POST /v1/verifications/{verification_id}/code", a.handle(op{name: "sendCode", scope: "verifications:write",
+	mux.Handle("POST /v1/verifications/{verification_id}/code", a.handle(op{name: "sendCode", success: 200, limited: true, scope: "verifications:write",
 		binding: true, authorize: func(c call) core.Authorize { return s.MayUse(c.p, c.id, c.binding) }, run: func(c call) (answer, error) {
 			req, err := decode[core.SendRequest](c.body)
 			if err != nil {
@@ -254,7 +360,7 @@ func (a *API) Handler() http.Handler {
 			v, err := s.Send(c.ctx, c.p, c.id, c.binding, req)
 			return ok(200, v, err)
 		}}))
-	mux.Handle("POST /v1/verifications/{verification_id}/otp", a.handle(op{name: "submitOtp", scope: "verifications:write",
+	mux.Handle("POST /v1/verifications/{verification_id}/otp", a.handle(op{name: "submitOtp", success: 200, limited: true, scope: "verifications:write",
 		binding: true, authorize: func(c call) core.Authorize { return s.MayUse(c.p, c.id, c.binding) }, run: func(c call) (answer, error) {
 			req, err := decode[core.SubmitRequest](c.body)
 			if err != nil {
@@ -273,7 +379,7 @@ func (a *API) Handler() http.Handler {
 			v, err := s.Result(c.ctx, c.p, c.id)
 			return ok(200, v, err)
 		}}))
-	mux.Handle("POST /v1/verifications/{verification_id}/evidence", a.handle(op{name: "issueEvidence", scope: "evidence:issue",
+	mux.Handle("POST /v1/verifications/{verification_id}/evidence", a.handle(op{name: "issueEvidence", success: 201, scope: "evidence:issue",
 		authorize: func(c call) core.Authorize { return s.MayIssue(c.p, c.id) }, run: func(c call) (answer, error) {
 			req, err := decode[core.IssueRequest](c.body)
 			if err != nil {
@@ -284,14 +390,14 @@ func (a *API) Handler() http.Handler {
 		}}))
 	// no idempotency: replaying a stored "valid: true" would defeat single use
 	mux.Handle("POST /v1/evidence/verify", a.handle(op{scope: "evidence:verify", run: func(c call) (answer, error) {
-		req, err := decode[core.VerifyRequest](c.body)
+		req, err := verifyBody(c.body)
 		if err != nil {
 			return answer{}, err
 		}
 		v, err := s.Verify(c.ctx, c.p, req)
 		return ok(200, v, err)
 	}}))
-	mux.Handle("POST /v1/sim-swap/check", a.handle(op{name: "checkSimSwap", scope: "sim_swap:check", authorize: scopeOnly,
+	mux.Handle("POST /v1/sim-swap/check", a.handle(op{name: "checkSimSwap", success: 200, limited: true, scope: "sim_swap:check", authorize: scopeOnly,
 		run: func(c call) (answer, error) {
 			req, err := decode[core.SimSwapRequest](c.body)
 			if err != nil {
@@ -300,7 +406,7 @@ func (a *API) Handler() http.Handler {
 			v, err := s.CheckSimSwap(c.ctx, c.p, req)
 			return ok(200, v, err)
 		}}))
-	mux.HandleFunc("GET /.well-known/telcoguard/jwks.json", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /.well-known/telcoguard/jwks.json", a.open(func(w http.ResponseWriter, r *http.Request) {
 		b, err := json.Marshal(s.Signer.Published())
 		if err != nil {
 			send(w, a.fail(r.Context(), err))
@@ -309,17 +415,17 @@ func (a *API) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/jwk-set+json")
 		w.Header().Set("Cache-Control", "public, max-age=60")
 		w.Write(b)
-	})
+	}))
 	// Later phases answer plainly, so that nothing looks as if it worked.
-	mux.HandleFunc("/v1/operator/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/v1/operator/", a.open(func(w http.ResponseWriter, r *http.Request) {
 		send(w, a.fail(r.Context(), &core.Problem{Status: 501, Code: "service_unavailable",
 			Detail: "not implemented in this build: operator endpoints are phase 3"}))
-	})
+	}))
 	a.demoRoutes(mux)
 	// includes /v1/provider-callbacks/{adapter_id}: callbacks are phase 4
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/", a.open(func(w http.ResponseWriter, r *http.Request) {
 		send(w, a.fail(r.Context(), core.Fail(404, "not_found")))
-	})
+	}))
 	return a.middleware(mux)
 }
 

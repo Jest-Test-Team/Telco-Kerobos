@@ -109,11 +109,13 @@ func (s *Service) Issue(ctx context.Context, p Principal, id string, r IssueRequ
 			return Fail(503, "service_unavailable")
 		}
 		out = &Issued{token, iat, iat.Add(120 * time.Second)}
-		return nil
+		crashPoint("issue.before_commit")
+		return claimFrom(ctx).finish(ctx, tx, out, nil)
 	})
 	if err != nil {
 		return nil, err
 	}
+	crashPoint("issue.committed")
 	return out, nil
 }
 

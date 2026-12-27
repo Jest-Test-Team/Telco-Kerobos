@@ -102,7 +102,9 @@
     "submitFailed": "無法檢查您的驗證碼，請重試",
     "resent": "已傳送新的驗證碼，先前的驗證碼已失效",
     "cantResend": "目前無法傳送新的驗證碼。現有驗證碼在過期前仍可使用",
-    "noMore": "此次驗證無法再傳送驗證碼"
+    "noMore": "此次驗證無法再傳送驗證碼",
+    "unknownDeliveryNoMore": "可能未能送達您的手機。若您收到驗證碼，仍可在此輸入",
+    "outcomeUnknownNoMore": "無法確定該驗證碼是否已通過，請再試一次"
   },
   "inbox": {
     "title": "示範：模擬訊息（並未實際傳送）",

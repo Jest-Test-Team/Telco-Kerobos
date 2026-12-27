@@ -4,6 +4,7 @@ import { isIP } from 'node:net'
 import { NextResponse, type NextRequest } from 'next/server'
 import { COUNTRIES, DEMO_SCENARIOS, type ApiReply, type Problem } from '../shared/types'
 import { loadConfig, type Config } from './config'
+import { describeFailure } from './failure'
 import { sanitiseMessages, sanitiseProblem, sanitiseView } from './sanitise'
 import type { UpstreamRequest, UpstreamResponse } from './upstream'
 
@@ -81,8 +82,7 @@ export async function handle(request: NextRequest, run: (context: Context) => Pr
       reply = await run(context)
     }
   } catch (error) {
-    // Never log request or response bodies: they can hold a number or a code.
-    console.error('verification route failed:', error instanceof Error ? error.message : 'unknown error')
+    console.error(`verification route failed: ${describeFailure(error)}`)
     reply = problemReply({ code: 'service_unavailable' })
   }
 
