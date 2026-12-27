@@ -29,9 +29,9 @@ scripts/pg-stop.sh                       # when done; deletes the data (--keep k
   `SupportReference`). There is no migration: **recreate an older demo database** (`scripts/pg-stop.sh`, delete
   `.local/`, start again).
 - `.local/keys/` holds the generated master and signing keys. Delete `.local/` only together with the database.
-- `TELCOGUARD_DATABASE_URL` is the administrator URL, used by `migrate` and `demo-seed`. `serve` derives two
-  restricted logins from it (`telcoguard_app`, under row-level security, and `telcoguard_worker`) and refuses to
-  run as anything more powerful. The scripts use `trust` authentication, on loopback only.
+- `TELCOGUARD_DATABASE_URL` is the administrator URL, used by `migrate` and `demo-seed`. `serve` derives three
+  restricted logins from it (`telcoguard_app`, under row-level security, `telcoguard_worker`, and
+  `telcoguard_archiver`, which only reads the audit trail) and refuses to run as anything more powerful. The scripts use `trust` authentication, on loopback only.
 - A build without `-tags demo` has no demo inbox (404), no `demo-seed` and no `test-idp`, and refuses to start with
   a configuration that names the test provider.
 
@@ -72,7 +72,7 @@ Each test has the number in its name (`internal/api/operator_test.go`, `internal
 | T13 | An operator sees and decides only their own tenant's cases; a foreign case answers like an absent one. A viewer, or a reviewer just lowered to viewer, decides nothing. |
 | T14 | Nobody decides a case they started, also after a role change, and both decisions need a reason. **v1 has one reviewer per case:** a second reviewer is not built. |
 | T15 | Of many simultaneous decisions on two service processes exactly one wins, with one audit event and one outbox entry; the others are told who won. A retry after a restart is a replay. |
-| T16 | A decision whose audit event cannot be written does not happen. |
+| T16 | A decision whose audit event cannot be written does not happen. The archive login and the service's database roles cannot change what is written; after an archive outage each event is archived once; altered, removed and slipped-in rows raise an alarm (`internal/api/audit_test.go`, with the limits below as a test too). |
 | T17 | A number never proven has no case and cannot be approved; a case that expired, changed or had a SIM swap detected since cannot either. An unknown signal stays unknown after approval or rejection. |
 
 ## Test it
@@ -133,6 +133,23 @@ Only four cases per `initiator_ref` or `session_binding`, and ten per end-user a
 once. The next one ends `unavailable` with `review_queue_full`. Cases leave the queue when they expire, so vary
 those values when you make many.
 
+## Audit archive
+
+Audit rows are written in the transaction of what they record. The sweeper copies them every 10 seconds to a second
+database (`<database>_audit`, or `TELCOGUARD_ARCHIVE_DATABASE_URL`), which `migrate` creates; the service logs in
+there as `telcoguard_archive`, which may only add and read. Each tenant's entries form a chain: each carries its
+place and a MAC over itself and the entry before, with a key from `.local/keys/`, in neither database. A day after
+the previous check (the first one a minute after start), and on `telcoguard audit-verify`, the whole trail is
+compared with the archive and every review case with its event. A disagreement is an alarm `audit_…` that stays
+open until a person closes it; 5 minutes without a successful export is `audit_lag`. Decisions do not wait for the
+archive.
+
+**Not detected:** a change made before a row was exported (up to about 10 seconds, longer while the archive is
+away); the same newest entries removed from both sides; a row the service or a database administrator adds in the
+ordinary way, where it contradicts no review case; anything by someone who holds the MAC key and can write the
+archive. In this demonstration one PostgreSQL superuser owns both databases: **separate administration of the
+archive is a matter of deployment and is not shown here.**
+
 ## Limits and tenants
 
 Every limit of the contract's "Rate limits", "Wrong codes" and "Spend caps" sections is counted in Postgres, so any
@@ -181,7 +198,7 @@ Also not built or not covered:
 - Administration of cooldowns, caps, prices and operators other than by SQL; delivery of review events (written,
   not consumed).
 - Real identity providers and real multi-factor sign-in; a second reviewer for one case.
-- Dropping or archiving old audit partitions (they are only created ahead).
+- Dropping old audit partitions (they are only created ahead), object lock on the archive.
 - `resend_available_at` reflects this verification's sends only; another verification of the same number can make
   the send answer 429 with a later time.
 - A counter table that was emptied, not lost, cannot be told from a quiet day.
@@ -205,7 +222,7 @@ Signatures use the standard library (`crypto/ecdsa`, `crypto/mldsa`).
 
 ## Layout
 
-`cmd/telcoguard` the command; `internal/core` flows; `internal/policy` the decision table; `internal/evidence`
+`cmd/telcoguard` the command; `internal/core` flows; `internal/policy` the decision table; `internal/audit` the archive; `internal/evidence`
 token format; `internal/keys` local keys; `internal/provider` the provider interfaces and `mock/` the simulated
 providers; `internal/oidc` the OpenID client; `internal/testidp` the test
 provider; `internal/api` HTTP; `internal/db` schema and roles; `internal/seed` demo data; `internal/testenv` test

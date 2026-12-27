@@ -5,6 +5,9 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/audit"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/config"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/core"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/db"
@@ -24,6 +27,11 @@ func Providers(cfg *config.Config, delivery mock.Delivery, operatorNow func() ti
 			"voice": {&mock.Messenger{Name: cfg.Providers.Voice.ID, Deliver: delivery}},
 		},
 	}
+}
+
+// Trail is the audit trail with its archive.
+func Trail(pools db.Pools, archive *pgxpool.Pool, ring *keys.Ring) *audit.Trail {
+	return &audit.Trail{Source: pools.Reader, Cases: pools.Worker, Archive: archive, MAC: ring.MAC}
 }
 
 // Service assembles the core.

@@ -26,6 +26,7 @@ var Schema string
 const (
 	AppLogin    = "telcoguard_app"
 	WorkerLogin = "telcoguard_worker"
+	ReaderLogin = "telcoguard_archiver" // reads the audit trail for export, nothing else
 )
 
 // Parse reads a connection URL and refuses a database that is not on this machine.
@@ -52,9 +53,9 @@ func Parse(url string) (*pgxpool.Config, error) {
 	return cfg, nil
 }
 
-// loginPassword derives the restricted logins' passwords from the administrator's, so that nothing has to be
+// LoginPassword derives the restricted logins' passwords from the administrator's, so that nothing has to be
 // stored and two processes always agree.
-func loginPassword(admin *pgxpool.Config, role string) string {
+func LoginPassword(admin *pgxpool.Config, role string) string {
 	m := hmac.New(sha256.New, []byte("telcoguard-login:"+admin.ConnConfig.Password))
 	m.Write([]byte(role))
 	return hex.EncodeToString(m.Sum(nil))
@@ -89,13 +90,14 @@ INSERT INTO public.tg_schema_migrations (version) VALUES (1);
 	for _, l := range []struct{ login, group, extra string }{
 		{AppLogin, "tg_app", ""},
 		{WorkerLogin, "tg_worker", "ALTER ROLE " + WorkerLogin + " SET role = 'tg_worker';"},
+		{ReaderLogin, "tg_archiver", "ALTER ROLE " + ReaderLogin + " SET role = 'tg_archiver';"},
 	} {
 		sql := fmt.Sprintf(`DO $$ BEGIN
   BEGIN CREATE ROLE %[1]s LOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END;
 END $$;
 ALTER ROLE %[1]s LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD '%[2]s';
 GRANT %[3]s TO %[1]s;
-%[4]s`, l.login, loginPassword(admin, l.login), l.group, l.extra)
+%[4]s`, l.login, LoginPassword(admin, l.login), l.group, l.extra)
 		// role rows are cluster-wide: retry when another database is being migrated at the same moment
 		for attempt := 0; ; attempt++ {
 			_, err = conn.PgConn().Exec(ctx, sql).ReadAll()
@@ -111,19 +113,21 @@ GRANT %[3]s TO %[1]s;
 	return nil
 }
 
-// Pools are the service's two connections: requests (row-level security) and dispatcher/sweeper.
-type Pools struct{ App, Worker *pgxpool.Pool }
+// Pools are the service's connections: requests (row-level security), dispatcher and sweeper, and the reader of
+// the audit trail.
+type Pools struct{ App, Worker, Reader *pgxpool.Pool }
 
 func (p Pools) Close() {
 	p.App.Close()
 	p.Worker.Close()
+	p.Reader.Close()
 }
 
 // Open logs in as the restricted roles and fails if either has more power than it should.
 func Open(ctx context.Context, admin *pgxpool.Config) (Pools, error) {
 	open := func(login, want string) (*pgxpool.Pool, error) {
 		cfg := admin.Copy()
-		cfg.ConnConfig.User, cfg.ConnConfig.Password = login, loginPassword(admin, login)
+		cfg.ConnConfig.User, cfg.ConnConfig.Password = login, LoginPassword(admin, login)
 		if cfg.MaxConns < 10 {
 			cfg.MaxConns = 10
 		}
@@ -156,7 +160,13 @@ func Open(ctx context.Context, admin *pgxpool.Config) (Pools, error) {
 		app.Close()
 		return Pools{}, err
 	}
-	return Pools{app, worker}, nil
+	reader, err := open(ReaderLogin, ReaderLogin)
+	if err != nil {
+		app.Close()
+		worker.Close()
+		return Pools{}, err
+	}
+	return Pools{app, worker, reader}, nil
 }
 
 // InTenant runs fn in a transaction scoped to one tenant, retrying deadlocks and serialisation failures

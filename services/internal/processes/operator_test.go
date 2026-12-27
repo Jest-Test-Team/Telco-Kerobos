@@ -190,3 +190,29 @@ func TestProcessRefusesALowGlobalCap(t *testing.T) {
 		t.Errorf("%v: %s", err, out)
 	}
 }
+
+// The running service exports the trail by itself, and audit-verify agrees with it or fails.
+func TestProcessExportsAndVerifiesTheAuditTrail(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	p := c.start("")
+	vid := p.Queue("", number, nil)
+	if r := p.SignIn("a-reviewer-1").Decide(vid, "reject", 1, nil); r.Status != 200 {
+		t.Fatal(string(r.Raw))
+	}
+	p.stop()
+	verify := func() (string, error) {
+		cmd := exec.CommandContext(t.Context(), binary.path, "audit-verify", "--config", c.config)
+		cmd.Env = append(os.Environ(), "TELCOGUARD_DATABASE_URL="+c.db)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	if out, err := verify(); err != nil || !strings.Contains(out, "agree") {
+		t.Fatalf("%v: %s", err, out)
+	}
+	c.exec("ALTER TABLE tg.audit_events DISABLE TRIGGER audit_no_change")
+	c.exec("DELETE FROM tg.audit_events WHERE action = 'review.rejected'")
+	if out, err := verify(); err == nil || !strings.Contains(out, "removed") {
+		t.Errorf("%v: %s", err, out)
+	}
+}

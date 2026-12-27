@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/audit"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/config"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/db"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/evidence"
@@ -52,6 +53,8 @@ type Service struct {
 	Rates     Rates
 	Log       *slog.Logger
 	SignIn    *config.SignIn // nil: no operator sign-in
+	Trail     *audit.Trail   // the audit archive
+	exported  time.Time      // the last export that worked; used by the sweeper only
 }
 
 // Principal is who an API key says is calling. The tenant comes from nowhere else.

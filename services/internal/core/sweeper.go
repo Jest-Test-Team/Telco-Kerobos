@@ -209,6 +209,7 @@ func (s *Service) RunSweeper(ctx context.Context) {
 			return
 		case <-t.C:
 		}
+		s.trail(ctx, n)
 		err := s.expire(ctx)
 		if err == nil && n%60 == 0 {
 			err = s.Retain(ctx)

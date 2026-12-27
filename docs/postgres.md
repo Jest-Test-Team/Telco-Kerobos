@@ -1688,7 +1688,12 @@ owner or a superuser can still disable the trigger or drop a partition, so the d
 export job reads by `event_id` and copies to an archive under another administrator with object lock, and a
 daily job compares counts and a chained hash per tenant and day. Identity values can be assigned out of commit
 order, so the exporter re-reads a trailing window (5 minutes) instead of trusting the highest id seen. Detail
-holds ids and states, never free text or numbers. Export and reconciliation are P3 work and not written here.
+holds ids and states, never free text or numbers.
+
+As built (`services/internal/audit`): the archive is a second database whose login may only insert and select, and
+triggers refuse the rest. Each tenant's entries are chained by a sequence number and a MAC whose key is in neither
+database. Instead of daily counts and hashes, the check compares every row, and every review case with its event.
+`services/README.md` lists what this cannot detect.
 
 ## 11. Monitoring
 
