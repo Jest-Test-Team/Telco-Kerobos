@@ -363,8 +363,7 @@ describe('4 decisions', () => {
     for (const made of [await make({ until: 'start' }), await make({ until: 'code' })]) {
       for (const decision of ['approve', 'reject']) {
         const answer = await decide(a, made.id, { decision, reason: REASON, review_version: 1 })
-        console.log('decision on an unproven number', made.status, decision, answer.status, answer.body.code)
-        expect([404, 409]).toContain(answer.status)
+        expect(code(answer), `${made.status} ${decision}`).toEqual([409, decision === 'approve' ? 'possession_not_proven' : 'review_not_pending'])
       }
       expect((await read(a, made.id)).body).toMatchObject({ possession: 'pending', review: { state: 'not_required' } })
     }
@@ -668,7 +667,10 @@ describe('8 queue full', () => {
     const view = (await read(a, extra.id)).body
     expect(view).toMatchObject({ status: 'unavailable', decision: null, system_decision: null, review: { state: 'not_required', allowed_actions: [] } })
     expect(view.decision_reasons).toContain('review_queue_full')
-    console.log('queue-full decision', (await reject(a, extra.id)).status)
+    for (const decision of ['approve', 'reject']) {
+      const answer = await decide(a, extra.id, { decision, reason: REASON, review_version: 1 })
+      expect(code(answer), decision).toEqual([409, 'review_not_pending'])
+    }
     await emptyQueue(a, b)
   })
 
