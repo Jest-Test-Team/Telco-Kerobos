@@ -104,11 +104,12 @@ func TestLoad(t *testing.T) {
 	if err != nil || rate < 4 {
 		t.Fatal("TG_LOAD_RATE")
 	}
-	// TG_LOAD_FAULTY: every adapter is a process of its own, and a third tenant's sends go to a slow one and one that
-	// keeps being killed. The measured traffic uses neither.
+	// TG_LOAD_FAULTY: every adapter is a process of its own, and one more tenant's sends go to a slow one and one that
+	// keeps being killed. The measured traffic uses neither, and is spread over the same tenants as without it.
 	faulty := os.Getenv("TG_LOAD_FAULTY") != ""
+	measuredTenants := len(tenantNames)
 	if faulty {
-		tenantNames = []string{"demo-a", "demo-b", "demo-c"}
+		tenantNames = append(slices.Clip(tenantNames), besideTenant)
 	}
 	c := newCluster(t)
 	c.exec(roomy)
@@ -130,9 +131,9 @@ func TestLoad(t *testing.T) {
 
 	m := &measured{ms: map[string][]float64{}, errors: map[string]int{}}
 	flow := func(n int) {
-		url, key := urls[n%2], c.tenants[n%2].Keys[0].Key
+		url, key := urls[n%2], c.tenants[n%measuredTenants].Keys[0].Key
 		// drama numbers the simulated operator has nothing special to say about: 000-199 and 700-999
-		i := n / 2 % 500
+		i := n / measuredTenants % 500
 		if i >= 200 {
 			i += 500
 		}

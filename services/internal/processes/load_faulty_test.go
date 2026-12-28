@@ -29,11 +29,14 @@ func quiet(i int) int {
 	return i
 }
 
+// besideTenant sends the traffic beside the measured one, and nothing else.
+const besideTenant = "load-beside"
+
 // besideURLs are the running services, for the traffic beside the measured one.
 var besideURLs []string
 
 // faultyAdapters puts every adapter in a process of its own, adds a slow and a crashing message adapter for the
-// tenant demo-c alone, and gives what starts that tenant's traffic once the services run.
+// beside tenant alone, and gives what starts that tenant's traffic once the services run.
 func (c *cluster) faultyAdapters() func() (stop func()) {
 	c.t.Helper()
 	raw, err := os.ReadFile(c.config)
@@ -62,8 +65,8 @@ func (c *cluster) faultyAdapters() func() (stop func()) {
 	c.exec(`INSERT INTO tg.prices (adapter_id, channel, country, max_cost_minor)
 		SELECT a, channel, country, max_cost_minor FROM tg.prices, unnest(ARRAY['mock-sms-crash','mock-sms-slow']) a
 		WHERE adapter_id='mock-sms' ON CONFLICT DO NOTHING`)
-	c.exec("UPDATE tg.tenants SET send_adapters = '{mock-sms}' WHERE name <> 'demo-c'")
-	c.exec("UPDATE tg.tenants SET send_adapters = '{mock-sms-crash,mock-sms-slow}' WHERE name = 'demo-c'")
+	c.exec("UPDATE tg.tenants SET send_adapters = '{mock-sms}' WHERE name <> $1", besideTenant)
+	c.exec("UPDATE tg.tenants SET send_adapters = '{mock-sms-crash,mock-sms-slow}' WHERE name = $1", besideTenant)
 	admin, err := db.Parse(c.db)
 	if err != nil {
 		c.t.Fatal(err)
@@ -111,8 +114,8 @@ func (c *cluster) faultyAdapters() func() (stop func()) {
 				time.Sleep(time.Second)
 			}
 		})
-		wg.Go(func() { // ten sends a second by the third tenant
-			key := c.tenants[2].Keys[0].Key
+		wg.Go(func() { // ten sends a second by the tenant beside
+			key := c.tenants[len(c.tenants)-1].Keys[0].Key
 			tick := time.NewTicker(100 * time.Millisecond)
 			defer tick.Stop()
 			var flows sync.WaitGroup
