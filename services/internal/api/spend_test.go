@@ -21,6 +21,14 @@ func budget(e *testenv.Env, daily, share int) {
 		e.Tenants[0].TenantID, daily, share)
 }
 
+// globalCap sets a global cap below the tenants' caps together. The database refuses that (T05 and the startup
+// check), so these tests go around the trigger to see what the reservation does when the global cap binds.
+func globalCap(e *testenv.Env, daily int) {
+	e.T.Helper()
+	e.Exec("ALTER TABLE tg.budgets DISABLE TRIGGER budgets_global_covers")
+	e.Exec("UPDATE tg.budgets SET daily_cap_minor=$1 WHERE budget_id='*'", daily)
+}
+
 // spent puts earlier spend on the books.
 func spent(e *testenv.Env, tenant int, country string, amount int, ago time.Duration) {
 	e.T.Helper()
@@ -66,7 +74,7 @@ func TestT05_HourAndDayCapsOfATenant(t *testing.T) {
 func TestT05_GlobalCapAcrossTenants(t *testing.T) {
 	e := env(t)
 	budget(e, 1000, 100)
-	e.Exec("UPDATE tg.budgets SET daily_cap_minor=110 WHERE budget_id='*'")
+	globalCap(e, 110)
 	spent(e, 1, "GB", 100, 3*time.Hour) // the other tenant's
 	want(t, sendNew(e, 1, someone(1)), 200)
 	want(t, sendNew(e, 2, someone(2)), 200) // 110
@@ -202,7 +210,7 @@ func TestT05_UnknownPriceIsRefused(t *testing.T) {
 func TestT05_AlarmsAt50And80Percent(t *testing.T) {
 	e := env(t)
 	budget(e, 1000, 100)
-	e.Exec("UPDATE tg.budgets SET daily_cap_minor=1000 WHERE budget_id='*'")
+	globalCap(e, 1000)
 	alarms := func() string {
 		return testenv.One[string](e, "SELECT coalesce(string_agg((tenant_id = '*')::text || ':' || kind, ' ' ORDER BY tenant_id = '*', kind),'') FROM tg.alarms WHERE cleared_at IS NULL")
 	}

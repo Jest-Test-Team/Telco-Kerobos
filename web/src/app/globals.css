@@ -45,4 +45,5 @@
   .cases tr { margin-bottom: 0.75rem; border: 1px solid var(--color-slate-300); border-radius: 0.375rem; background: white; }
   .cases td { border: 0; }
   .cases td::before { content: attr(data-label) ': '; font-weight: 600; }
+  :lang(zh-Hant-TW) .cases td::before { content: attr(data-label) '：'; }
 }

@@ -25,8 +25,8 @@ TELCOGUARD_BACKEND=standin pnpm dev     # http://127.0.0.1:3000
 
 | `TELCOGUARD_PUBLIC_ORIGIN` | The address operators reach the dashboard at, for the sign-in return. Default: the request's own host, which the sign-in service must have registered exactly. |
 
-The operator routes use `TELCOGUARD_API_URL` with the operator's own session and never the API key. The real
-service answers them `501` today, and the dashboard then says so.
+The operator routes use `TELCOGUARD_API_URL` with the operator's own session and never the API key. The phase 3
+service answers them; from a service that does not (`501`), the dashboard says so.
 
 `standin` refuses to run when `TELCOGUARD_API_URL` or `TELCOGUARD_API_KEY` is set, and a configured service
 that fails is never replaced by the stand-in.
@@ -64,9 +64,12 @@ The browser tests run the verification screens in one worker and the dashboard i
 worker with its own servers. Ports start at 3610; set `TG_TEST_PORTS` if they are taken, and `TG_WORKERS`
 (default 3) to use fewer on a busy computer.
 
-Against a running phase 2 service (build first). The tests use the key `web` of tenant `demo-a`. Start it from a fresh database: a run uses up about 90 of the
-500 usable test numbers, and no number is used twice against one database. The count is kept by key id in
-`.telcoguard-test-numbers/` beside the key file. Running `demo-seed` again on a used database restarts the
+Against a running service (build first). The tests use the key `web` of tenant `demo-a`, and the key
+`relying` where a relying service would read a result. They are written for the phase 3 service: one of them runs
+the scenario `review_queue_full`, which a phase 2 service refuses, so that test fails there. Start from a fresh
+database (a database made before phase 3 must be recreated anyway, for the new support references): a run uses up
+about 90 of the 500 usable test numbers, and no number is used twice against one database. The count is kept by key
+id in `.telcoguard-test-numbers/` beside the key file. Running `demo-seed` again on a used database restarts the
 count, so that too needs a fresh database.
 
 ```sh

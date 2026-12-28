@@ -7,7 +7,6 @@ const Authorization = "mock-network-authorization"
 
 // Phase of every demo_scenario in the contract that this build cannot yet honour.
 var Later = map[string]string{
-	"review_queue_full":     "phase 3 (review queue)",
 	"check_outcome_unknown": "a later phase (provider-checked codes)",
 }
 
@@ -17,5 +16,5 @@ var Known = map[string]bool{
 	"sms_unavailable": true, "voice_unavailable": true, "send_ambiguous": true, "sim_swap_detected": true,
 	"sim_swap_insufficient_history": true, "sim_swap_unavailable": true, "manual_review": true,
 	"review_missing_signals": true, "denied": true, "review_expires_quickly": true,
-	"rate_limited": true, "code_cooldown": true,
+	"rate_limited": true, "code_cooldown": true, "review_queue_full": true,
 }

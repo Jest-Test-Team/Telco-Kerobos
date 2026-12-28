@@ -2,12 +2,12 @@
 
 import { useTranslations } from 'next-intl'
 import { useEffect, useRef, useState } from 'react'
-import { newId } from '@/lib/api'
 import { reasonProblem, type Case, type Gap, type ReasonProblem, type SignalName } from '@/shared/operator'
 import { ErrorText, Masked, Live } from '../ui'
 import type { Notice } from './CaseDetail'
 import { useDash } from './context'
 import { Dialog, Icon, SIGNAL_ICON, signalClass, useTimes } from './parts'
+import { usePressIds } from './press'
 
 type Choice = 'approve' | 'reject'
 
@@ -34,7 +34,7 @@ function BeforeDeciding({ found }: { found: Case }) {
       {detected.map(([name]) => (
         <li key={name} className={signalClass('detected')}>
           <Icon>{SIGNAL_ICON.detected}</Icon>
-          {t('dash.signalState.detected')}: {t(`dash.signalName.${name}`)}
+          {t('dash.pair', { label: t('dash.signalState.detected'), value: t(`dash.signalName.${name}`) })}
         </li>
       ))}
       {gapsOf(found).map((gap) => {
@@ -43,7 +43,7 @@ function BeforeDeciding({ found }: { found: Case }) {
         return (
           <li key={gap} className="unknown">
             <Icon>{SIGNAL_ICON[state]}</Icon>
-            {t(`dash.decision.gap.${state}`)}: {t(`dash.signalName.${gap}`)}
+            {t('dash.pair', { label: t(`dash.decision.gap.${state}`), value: t(`dash.signalName.${gap}`) })}
           </li>
         )
       })}
@@ -72,7 +72,7 @@ export function Decision({ found, load, notice, setNotice, seenWaiting, reloadin
   /** The sign-in ran out under this operator, who must be told that what they typed is gone. */
   const [lapsed, setLapsed] = useState(false)
   const sending = useRef(false)
-  const press = useRef<{ of: string; id: string }>(undefined)
+  const press = usePressIds()
   const field = useRef<HTMLTextAreaElement>(null)
 
   const c = found
@@ -125,13 +125,13 @@ export function Decision({ found, load, notice, setNotice, seenWaiting, reloadin
       ...(choice === 'approve' ? { acknowledged_gaps: c.review.required_gaps ?? [] } : {}),
     }
     // The same decision tried again keeps its key, so the service can answer it as it did the first time.
-    const of = JSON.stringify(body)
-    if (press.current?.of !== of) press.current = { of, id: newId() }
+    const press_id = press.idFor(body)
     const reply = await call<Case>('POST', `verifications/${c.verification_id}/decision`, {
-      body: { ...body, press_id: press.current.id },
+      body: { ...body, press_id },
       write: true,
       deciding: true,
     })
+    press.answered(body, reply)
     const finish = () => {
       setConfirming(undefined)
       setSaving(false)
@@ -304,7 +304,7 @@ export function Decision({ found, load, notice, setNotice, seenWaiting, reloadin
       {content}
       {confirming && open && !stale && (
         <Dialog title={t(`dash.confirm.${confirming}Title`)} busy={saving} onClose={() => setConfirming(undefined)}>
-          <p><Masked value={c.phone_masked} /> · {t('dash.detail.purpose')}: {t(`dash.purpose.${c.purpose}`)}</p>
+          <p><Masked value={c.phone_masked} /> · {t('dash.pair', { label: t('dash.detail.purpose'), value: t(`dash.purpose.${c.purpose}`) })}</p>
           {confirming === 'approve' ? <p className="font-medium">{t('dash.confirm.unchanged')}</p> : <p>{t('dash.confirm.rejectBody')}</p>}
           <BeforeDeciding found={c} />
           {confirming === 'approve' && gaps.length > 0 && (

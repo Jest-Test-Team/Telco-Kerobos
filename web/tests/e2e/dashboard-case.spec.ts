@@ -137,20 +137,41 @@ for (const locale of LOCALES) {
       })
     }
 
-    test('never needed review', async ({ page, service }) => {
-      await openCase(page, locale, service, 'verified_valid')
-      await expect(page.getByTestId('history')).toContainText(t.noReview)
-      await screen(page, locale)
-    })
+    // The service leaves the history out exactly when no review was required: that is not a failed load.
+    for (const kind of ['verified_valid', 'queue_full', 'denied_sim_swap', 'unproven', 'in_progress']) {
+      test(`never needed review: ${kind}`, async ({ page, service }) => {
+        await openCase(page, locale, service, kind)
+        const history = page.getByTestId('history')
+        await expect(history).toContainText(t.noReview)
+        await expect(history).not.toContainText(t.historyFailed)
+        await expect(history.getByRole('button')).toHaveCount(0)
+        for (const name of [t.approve, t.reject, t.block]) await expect(page.getByRole('button', { name })).toHaveCount(0)
+        await screen(page, locale)
+      })
+    }
 
-    test('history failed to load: the panel is disabled until it loads', async ({ page, service }) => {
-      await service.control('fault', { operation: 'case', drop: ['review.history'] })
-      await openCase(page, locale, service, 'waiting')
-      await expect(page.getByTestId('history')).toContainText(t.historyFailed)
-      await expect(decision(page).getByRole('button')).toHaveCount(0)
-      await screen(page, locale)
-      await page.getByTestId('history').getByRole('button', { name: t.tryAgain }).click()
-      await expect(decision(page).getByRole('button', { name: t.approve })).toBeVisible()
-    })
+    // In every other state a missing history is a failed load, and nothing can be done until it has been read.
+    for (const [kind, then] of [
+      ['waiting', [t.approve, t.reject]],
+      ['approved', [t.block]],
+      ['rejected', []],
+      ['expired_review', []],
+      ['closed_sim_swap', []],
+    ] as const) {
+      test(`history failed to load: ${kind}`, async ({ page, service }) => {
+        await service.control('fault', { operation: 'case', drop: ['review.history'] })
+        await openCase(page, locale, service, kind)
+        const history = page.getByTestId('history')
+        await expect(history).toContainText(t.historyFailed)
+        await expect(history).not.toContainText(t.noReview)
+        await expect(decision(page).getByRole('button')).toHaveCount(0)
+        for (const name of [t.approve, t.reject, t.block]) await expect(page.getByRole('button', { name })).toHaveCount(0)
+        await screen(page, locale)
+        await history.getByRole('button', { name: t.tryAgain }).click()
+        await expect(history.getByRole('listitem').first()).toBeVisible()
+        await expect(history).not.toContainText(t.historyFailed)
+        for (const name of then) await expect(page.getByRole('button', { name })).toBeVisible()
+      })
+    }
   })
 }

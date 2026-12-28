@@ -137,6 +137,7 @@ type Request struct {
 	Body               any // marshalled, unless it is a string or []byte
 	Key, Binding, Idem string
 	NoIdem, NoContract bool
+	Headers            map[string]string
 }
 
 type Response struct {
@@ -193,6 +194,9 @@ func (e *Env) Do(q Request) Response {
 		}
 		req.Header.Set("Idempotency-Key", q.Idem)
 	}
+	for k, v := range q.Headers {
+		req.Header.Set(k, v)
+	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Error(err)
@@ -202,6 +206,9 @@ func (e *Env) Do(q Request) Response {
 	out := Response{Status: res.StatusCode, Header: res.Header}
 	out.Raw, _ = io.ReadAll(res.Body)
 	_ = json.Unmarshal(out.Raw, &out.Body)
+	if out.Status == 204 { // nothing to check against a schema
+		q.NoContract = true
+	}
 	path := strings.Split(q.Path, "?")[0]
 	if !q.NoContract {
 		Check(t, q.Method, path, out.Status, res.Header.Get("Content-Type"), out.Raw)
@@ -229,4 +236,52 @@ func Valid(schema string, raw []byte) error {
 		return err
 	}
 	return s.Validate(v)
+}
+
+// Validate checks a value against a schema of the contract, given as "#/components/schemas/...".
+func Validate(t testing.TB, ref string, value any) error {
+	t.Helper()
+	c, err := loadContract()
+	if err != nil {
+		t.Fatalf("contract: %v", err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	schema, err := c.compiler.Compile(contractURL + ref)
+	if err != nil {
+		t.Fatalf("contract schema %s: %v", ref, err)
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return schema.Validate(v)
+}
+
+// Example is one of the contract's response examples, as a fresh copy.
+func Example(t testing.TB, path, method, status, name string) map[string]any {
+	t.Helper()
+	c, err := loadContract()
+	if err != nil {
+		t.Fatalf("contract: %v", err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	node, ok := at(c.doc, "paths", path, method, "responses", status, "content", "application/json", "examples", name, "value")
+	if !ok {
+		t.Fatalf("no example %s of %s %s %s", name, method, path, status)
+	}
+	raw, err := json.Marshal(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }

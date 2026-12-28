@@ -7,6 +7,7 @@ import { createHash, randomBytes, randomInt } from 'node:crypto'
 import type { Gap, HistoryEntry, Signal, SignalName } from '../../shared/operator.ts'
 import type { Upstream, UpstreamRequest, UpstreamResponse } from '../upstream.ts'
 import { OperatorStandIn } from './operator.ts'
+import { supportReference } from './reference.ts'
 
 type Channel = 'sms' | 'voice'
 type Dict = Record<string, unknown>
@@ -38,6 +39,8 @@ export interface Record_ {
   binding: string
   scenario: string
   masked: string
+  /** A hash of the number, only to find waiting cases when a later check reports a SIM swap. */
+  numberHash?: string
   reference: string
   status: string
   nextActions: string[]
@@ -185,6 +188,12 @@ export class StandIn {
   readonly upstream: Upstream = async (request) => this.handle(request)
 
   handle(request: UpstreamRequest): UpstreamResponse {
+    const reply = this.route(request)
+    // The contract: no answer is to be cached.
+    return { ...reply, headers: { 'cache-control': 'no-store', ...reply.headers } }
+  }
+
+  private route(request: UpstreamRequest): UpstreamResponse {
     if (request.path.startsWith('/v1/operator/')) return this.operators.handle(request)
     if (request.method === 'GET' && request.path === '/v1/demo/inbox') return this.inbox(request.query?.['verification_id'] ?? '')
     const match = /^\/v1\/verifications(?:\/(vrf_[0-9a-f]{32}))?(?:\/(code|otp))?$/.exec(request.path)
@@ -298,7 +307,8 @@ export class StandIn {
       binding: String(body['session_binding']),
       scenario,
       masked: mask(parsed.e164),
-      reference: `TG-${randomBytes(3).toString('hex').toUpperCase()}`,
+      numberHash: createHash('sha256').update(parsed.e164).digest('base64url'),
+      reference: supportReference(),
       tenant: TENANT,
       createdAt: now,
       initiatorRef: String(body['initiator_ref']),
@@ -335,6 +345,10 @@ export class StandIn {
       record.decision = 'deny'
       if (scenario === 'denied') record.reasons.push('tenant_policy')
       this.finish(record, 'denied', ['restart'])
+    }
+    // A detection by any later check closes every case still waiting for that number.
+    if (scenario === 'sim_swap_detected') {
+      for (const other of this.waiting(record.tenant)) if (other.numberHash === record.numberHash) this.closeForSimSwap(other)
     }
     this.records.set(record.id, record)
     return { status: 201, body: this.view(record) }

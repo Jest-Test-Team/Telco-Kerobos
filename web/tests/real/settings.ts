@@ -75,3 +75,12 @@ export async function closeWaitingCases(number: string): Promise<void> {
     throw new Error(`could not close the waiting cases: ${response.status} ${String(answer.status)}`)
   }
 }
+
+/** The relying service's key: the result of a verification is for it, and the web key may not read it. */
+export function relyingKey(): string {
+  const file = JSON.parse(readFileSync(realService().keysPath, 'utf8'))
+  const tenant = file.tenants.find((t: { name: string }) => t.name === 'demo-a')
+  const key: string | undefined = tenant.keys.find((k: { name: string }) => k.name === 'relying')?.key
+  if (!key) throw new Error('TG_REAL_KEYS has no key "relying" for tenant "demo-a": run the phase 2 demo-seed')
+  return key
+}

@@ -19,9 +19,11 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/config"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/keys"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/seed"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/testenv"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/testidp"
 )
 
 var binary = struct {
@@ -79,6 +81,8 @@ type cluster struct {
 	config  string
 	tenants []seed.Tenant
 	outside func() *pgxpool.Pool // the server's own database, to take this one away
+	signIn  *config.Config       // its operator_sign_in names the test provider
+	idp     *testidp.Provider
 }
 
 func newCluster(t *testing.T) *cluster {
@@ -114,6 +118,15 @@ func newCluster(t *testing.T) *cluster {
 	}
 	s := strings.Replace(string(demo), "listen: 127.0.0.1:8080", "listen: 127.0.0.1:0", 1)
 	s = strings.Replace(s, "keys_dir: .local/keys", "keys_dir: "+filepath.Join(dir, "keys"), 1)
+	if c.signIn, err = config.Load("../../config/demo.yaml", func(string) string { return "" }); err != nil {
+		t.Fatal(err)
+	}
+	issuer := c.signIn.OperatorSignIn.Issuer
+	c.idp = testenv.Provider(t, c.signIn, time.Now)
+	s = strings.Replace(s, issuer, c.signIn.OperatorSignIn.Issuer, 1)
+	if err := seed.SeedOperators(context.Background(), cfg, c.signIn.OperatorSignIn.Issuer, c.tenants); err != nil {
+		t.Fatal(err)
+	}
 	c.config = filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(c.config, []byte(s), 0o600); err != nil {
 		t.Fatal(err)
@@ -139,7 +152,7 @@ func (c *cluster) start(crashAt string) *process {
 	if err := cmd.Start(); err != nil {
 		c.t.Fatal(err)
 	}
-	p := &process{Env: &testenv.Env{T: c.t, Tenants: c.tenants}, cmd: cmd, done: make(chan struct{})}
+	p := &process{Env: &testenv.Env{T: c.t, Tenants: c.tenants, Admin: c.admin, Cfg: c.signIn, IdP: c.idp}, cmd: cmd, done: make(chan struct{})}
 	address := make(chan string, 1)
 	var log testenv.Buffer
 	go func() {

@@ -31,7 +31,8 @@ func init() {
 }
 
 // roomy raises what a load from a handful of test numbers would otherwise trip, and nothing else.
-const roomy = `UPDATE tg.budgets SET daily_cap_minor = 1000000000, country_share_percent = 100;
+const roomy = `UPDATE tg.budgets SET country_share_percent = 100,
+	daily_cap_minor = CASE WHEN budget_id = '*' THEN 100000000000 ELSE 1000000000 END;
 	UPDATE tg.tenants SET velocity_min_sends = 1000000, velocity_rise_floor = 1000000`
 
 type measured struct {

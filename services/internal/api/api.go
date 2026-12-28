@@ -47,15 +47,16 @@ type answer struct {
 }
 
 type problem struct {
-	Type              string `json:"type"`
-	Title             string `json:"title"`
-	Status            int    `json:"status"`
-	Code              string `json:"code"`
-	Detail            string `json:"detail,omitempty"`
-	RequestID         string `json:"request_id"`
-	LimitScope        string `json:"limit_scope,omitempty"`
-	RetryAfter        int    `json:"retry_after_seconds,omitempty"`
-	AttemptsRemaining *int   `json:"attempts_remaining,omitempty"`
+	Type              string       `json:"type"`
+	Title             string       `json:"title"`
+	Status            int          `json:"status"`
+	Code              string       `json:"code"`
+	Detail            string       `json:"detail,omitempty"`
+	RequestID         string       `json:"request_id"`
+	LimitScope        string       `json:"limit_scope,omitempty"`
+	RetryAfter        int          `json:"retry_after_seconds,omitempty"`
+	AttemptsRemaining *int         `json:"attempts_remaining,omitempty"`
+	Winner            *core.Winner `json:"winning_decision,omitempty"`
 }
 
 type requestID struct{}
@@ -75,7 +76,7 @@ func (a *API) fail(ctx context.Context, err error) answer {
 	title = strings.ToUpper(title[:1]) + title[1:]
 	b, _ := json.Marshal(problem{Type: "https://telcoguard.example/problems/" + p.Code, Title: title, Status: p.Status,
 		Code: p.Code, Detail: p.Detail, RequestID: id, LimitScope: p.LimitScope, RetryAfter: p.RetryAfter,
-		AttemptsRemaining: p.AttemptsRemaining})
+		AttemptsRemaining: p.AttemptsRemaining, Winner: p.Winner})
 	return answer{p.Status, b}
 }
 
@@ -416,11 +417,7 @@ func (a *API) Handler() http.Handler {
 		w.Header().Set("Cache-Control", "public, max-age=60")
 		w.Write(b)
 	}))
-	// Later phases answer plainly, so that nothing looks as if it worked.
-	mux.HandleFunc("/v1/operator/", a.open(func(w http.ResponseWriter, r *http.Request) {
-		send(w, a.fail(r.Context(), &core.Problem{Status: 501, Code: "service_unavailable",
-			Detail: "not implemented in this build: operator endpoints are phase 3"}))
-	}))
+	a.operatorRoutes(mux)
 	a.demoRoutes(mux)
 	// includes /v1/provider-callbacks/{adapter_id}: callbacks are phase 4
 	mux.HandleFunc("/", a.open(func(w http.ResponseWriter, r *http.Request) {

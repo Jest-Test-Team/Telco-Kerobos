@@ -23,12 +23,14 @@ import (
 
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/api"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/app"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/audit"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/config"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/core"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/db"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/keys"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider/mock"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/seed"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/testidp"
 )
 
 // Epoch is where every test clock starts.
@@ -124,8 +126,13 @@ func Database(t testing.TB) *pgxpool.Config {
 	}
 	t.Cleanup(func() {
 		_ = exec(context.Background(), admin, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)")
+		_ = exec(context.Background(), admin, "DROP DATABASE IF EXISTS "+name+"_audit WITH (FORCE)")
 	})
-	return named(admin, name)
+	cfg := named(admin, name)
+	if err := audit.Setup(ctx, named(admin, name+"_audit")); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
 }
 
 // Buffer is a log sink that tests can read while the service writes.
@@ -155,7 +162,9 @@ type Env struct {
 	Tenants []seed.Tenant
 	Logs    *Buffer
 	URL     string
+	IdP     *testidp.Provider
 
+	Archive  *pgxpool.Config // the audit archive's database, as the superuser
 	database *pgxpool.Config
 	stop     func()
 
@@ -229,7 +238,12 @@ func New(t testing.TB) *Env {
 	e.Exec(`INSERT INTO tg.prices (adapter_id, channel, country, max_cost_minor)
 		SELECT a, c, k, 5 FROM unnest(ARRAY['mock-second','mock-hang']) a, unnest(ARRAY['sms','voice']) c,
 		unnest(ARRAY['GB','TW']) k ON CONFLICT DO NOTHING`)
+	e.IdP = Provider(t, e.Cfg, e.Now)
+	if err := seed.SeedOperators(ctx, cfg, e.Cfg.OperatorSignIn.Issuer, e.Tenants); err != nil {
+		t.Fatal(err)
+	}
 	e.database = cfg
+	e.Archive = named(cfg, cfg.ConnConfig.Database+"_audit")
 	e.serve()
 	t.Cleanup(func() { e.stop() })
 	return e
@@ -244,12 +258,18 @@ func (e *Env) serve() {
 	}
 	log := slog.New(slog.NewJSONHandler(e.Logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	e.Svc = &core.Service{DB: pools, Keys: e.Ring, Signer: e.Ring, Issuer: e.Cfg.Issuer,
-		Providers: app.Providers(e.Cfg, mock.Inbox(pools.App), e.Now), Timeouts: core.DefaultTimeouts(), Rates: core.DefaultRates(), Log: log}
+		Providers: app.Providers(e.Cfg, mock.Inbox(pools.App), e.Now), Timeouts: core.DefaultTimeouts(), Rates: core.DefaultRates(), Log: log, SignIn: e.Cfg.OperatorSignIn}
+	archive, err := audit.Open(context.Background(), e.Archive)
+	if err != nil {
+		e.T.Fatal(err)
+	}
+	e.Svc.Trail = app.Trail(pools, archive, e.Ring)
 	server := httptest.NewServer((&api.API{Core: e.Svc, Log: log}).Handler()) // binds 127.0.0.1
 	e.URL = server.URL
 	e.stop = func() {
 		server.Close()
 		pools.Close()
+		archive.Close()
 	}
 }
 

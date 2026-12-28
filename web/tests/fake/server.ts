@@ -64,9 +64,16 @@ createServer(async (request, response) => {
     response.writeHead(result.status, { 'Content-Type': 'text/html; charset=utf-8' })
     return response.end(result.html)
   }
-  const body = raw ? JSON.parse(raw) : undefined
+  // What is not JSON goes on as text, so that the stand-in refuses it (400) as the service does.
+  let body: any
+  try {
+    body = raw ? JSON.parse(raw) : undefined
+  } catch {
+    body = raw
+  }
   const send = (status: number, payload: unknown, headers: Record<string, string> = {}) => {
-    response.writeHead(status, { 'Content-Type': 'application/json', ...headers })
+    const type = status < 400 ? 'application/json' : 'application/problem+json'
+    response.writeHead(status, { 'Content-Type': type, ...headers })
     response.end(JSON.stringify(payload))
   }
 
@@ -88,6 +95,7 @@ createServer(async (request, response) => {
     else if (control === 'seed-one') return send(200, seed(standIn, body.kind as SeedKind, body.digits, body.minutes).id)
     else if (control === 'record') Object.assign(standIn.records.get(body.id)!, body.change)
     else if (control === 'history') Object.assign(standIn.records.get(body.id)!.review.history[body.index ?? 0]!, body.change)
+    else if (control === 'disable') standIn.operators.disable(body.account)
     else if (control === 'permissions') standIn.operators.accounts[body.account as 'viewer'].permissions = body.permissions
     else if (control === 'records') {
       return send(200, [...standIn.records.values()].map((r) => ({

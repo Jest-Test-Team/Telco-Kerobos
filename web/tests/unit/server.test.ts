@@ -2,12 +2,13 @@ import { NextRequest } from 'next/server'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { current, handle } from '../../src/server/bff'
 import { loadConfig } from '../../src/server/config'
+import { readSession } from '../../src/server/operator/bff'
 import { ContractError, sanitiseProblem, sanitiseView } from '../../src/server/sanitise'
 
 const view = {
   verification_id: `vrf_${'0'.repeat(32)}`, status: 'code_available', next_actions: ['send_sms'], phone_masked: '+44 ••••••• 123',
   method: null, network_check: { result: 'unavailable', reason: 'timeout' }, expires_at: '2026-12-27T10:15:00Z',
-  server_time: '2026-12-27T10:00:00Z', support_reference: 'TG-1', provider_mode: 'mock',
+  server_time: '2026-12-27T10:00:00Z', support_reference: 'TG-7F3K2Q', provider_mode: 'mock',
 }
 
 describe('which service answers is set by configuration only', () => {
@@ -76,5 +77,25 @@ describe('what is logged when the service cannot be read', () => {
     const response = await handle(request, current)
     expect(await response.json()).toEqual({ state: 'problem', problem: { code: 'service_unavailable' } })
     expect(logged.mock.calls).toEqual([[`verification route failed: ${words}`]])
+  })
+
+  test.each([
+    ['wrong shape', 'api', async () => new Response(SECRET)],
+    ['timed out', 'api', thrown('TimeoutError')],
+    ['unreachable', 'api', thrown('TypeError')],
+    ['unreachable', 'api', thrown(SECRET)],
+    ['bad configuration', SECRET, async () => new Response()],
+  ])('%s: our own words only, on the dashboard too', async (words, backend, answer) => {
+    vi.stubEnv('TELCOGUARD_BACKEND', backend)
+    vi.stubEnv('TELCOGUARD_API_URL', 'http://127.0.0.1:9')
+    vi.stubEnv('TELCOGUARD_API_KEY', 'test-key')
+    vi.stubGlobal('fetch', answer)
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const request = new NextRequest('http://127.0.0.1/api/operator/session', {
+      headers: { cookie: `__Host-tg_operator=${'A'.repeat(43)}` },
+    })
+    const response = await readSession(request)
+    expect(await response.json()).toEqual({ ok: false, problem: { code: 'service_unavailable' } })
+    expect(logged.mock.calls).toEqual([[`operator route failed: ${words}`]])
   })
 })

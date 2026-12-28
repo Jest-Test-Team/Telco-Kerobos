@@ -2,11 +2,11 @@
 
 import { useTranslations } from 'next-intl'
 import { useEffect, useRef, useState } from 'react'
-import { newId } from '@/lib/api'
 import { reasonProblem, type Case, type ReasonProblem } from '@/shared/operator'
 import { ErrorText, Live, Masked } from '../ui'
 import { useDash } from './context'
 import { Dialog, Icon, unknownKey, useTimes } from './parts'
+import { usePressIds } from './press'
 
 /** For a wrong approval. It is not an undo, so it sits apart from approve and reject. */
 export function BlockEvidence({ found, load, reading, unread }: {
@@ -26,7 +26,7 @@ export function BlockEvidence({ found, load, reading, unread }: {
   const [refused, setRefused] = useState(false)
   const [message, setMessage] = useState<{ text: string; warn: boolean }>()
   const sending = useRef(false)
-  const press = useRef<{ of: string; id: string }>(undefined)
+  const press = usePressIds()
   const messageLine = useRef<HTMLParagraphElement>(null)
   const unknown = message?.text === 'unknown'
   useEffect(() => {
@@ -34,8 +34,9 @@ export function BlockEvidence({ found, load, reading, unread }: {
   }, [unknown, saving, reading])
 
   const c = found
+  // Never without the decision history: whoever blocks has to see who approved, and whether it is blocked already.
   const available =
-    c.review.allowed_actions.includes('block_evidence') && c.evidence.state !== 'blocked' &&
+    !!c.review.history && c.review.allowed_actions.includes('block_evidence') && c.evidence.state !== 'blocked' &&
     session.operator.permissions.includes('review_verifications')
   const stale = refused || serverNow >= Date.parse(session.decision_auth_expires_at)
   const winner = c.review.history?.find((h) => h.decision === 'approved')
@@ -47,12 +48,13 @@ export function BlockEvidence({ found, load, reading, unread }: {
     if (wrong) return
     sending.current = true
     setSaving(true)
-    const of = reason.trim()
-    if (press.current?.of !== of) press.current = { of, id: newId() }
+    const body = { reason: reason.trim() }
+    const press_id = press.idFor(body)
     const reply = await call<{ blocked_at: string; already_consumed: boolean }>(
       'POST', `verifications/${c.verification_id}/block-evidence`,
-      { body: { reason: of, press_id: press.current.id }, write: true, deciding: true },
+      { body: { ...body, press_id }, write: true, deciding: true },
     )
+    press.answered(body, reply)
     let close = true
     if (reply.ok) {
       await load()
@@ -64,7 +66,7 @@ export function BlockEvidence({ found, load, reading, unread }: {
       setReason('')
     } else {
       const code = reply.problem.code
-      if (code === 'reason_invalid') { setFieldError('reason_invalid'); close = false }
+      if (code === 'reason_invalid' || code === 'reason_required') { setFieldError(code); close = false }
       else if (code === 'reauth_required') { setRefused(true); setReason('') }
       else if (code !== 'unauthorized') {
         const text =

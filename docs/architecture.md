@@ -95,7 +95,7 @@ language must pass the shared vectors.
 |---|---|
 | Person → tenant application | TelcoGuard never faces the browser. `session_binding` ties later calls to one browser session. |
 | Tenant → core | TLS, API key. Tenant comes only from the credential. `end_user_ip`, `initiator_ref` and `end_user_ref` are **claims by the tenant**, used for limits and self-review checks and never treated as proof. |
-| Operator → core | Separate credential type, OpenID Connect, fresh authentication for decisions, CSRF token, tenant and role read from the database on every request. |
+| Operator → core | Separate credential type, OpenID Connect, fresh authentication for decisions, CSRF token, tenant and role read from the database on every request. Disabling an operator ends all their sessions at once; lowering a role keeps the session with the new rights. |
 | Core → adapter | Mutual TLS with per-workload certificates. An adapter accepts only the core; every call carries tenant, operation id and action. Identity headers from outside are stripped at ingress. |
 | Adapter → provider | Egress limited to that provider's destination (in v1, its local stub). Replies are untrusted input. |
 | Provider → core (callbacks) | Untrusted bytes, forwarded unparsed to the owning adapter, which authenticates them. |

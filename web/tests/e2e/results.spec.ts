@@ -7,13 +7,13 @@ import {
 const W = {
   en: {
     control: 'You control', mobile: 'Mobile network', sms: 'Text message', approved: 'You can continue. You control this number',
-    approvedTitle: 'Review complete', reference: /Reference: TG-[0-9A-F]{6}/, noRefusal: "This isn't a refusal",
+    approvedTitle: 'Review complete', reference: /Reference: TG-(?![0-9A-Z]*\d{6})[0-9A-Z]{6,12}/, noRefusal: "This isn't a refusal",
     nothingWrong: 'you did nothing wrong', closes: /If no one can review it by \d\d:\d\d, it will close/,
     stale: /We couldn't check for an update\. This was the status at \d\d:\d\d/,
   },
   'zh-Hant-TW': {
     control: '您持有並可使用', mobile: '電信網路', sms: '簡訊', approved: '您可以繼續。您持有並可使用此門號',
-    approvedTitle: '審核完成', reference: /參考編號：TG-[0-9A-F]{6}/, noRefusal: '這並不代表拒絕',
+    approvedTitle: '審核完成', reference: /參考編號：TG-(?![0-9A-Z]*\d{6})[0-9A-Z]{6,12}/, noRefusal: '這並不代表拒絕',
     nothingWrong: '您也沒有做錯任何事', closes: /若 \d\d:\d\d 前無人審核，此申請將關閉/,
     stale: /無法查詢最新狀態，以下為 \d\d:\d\d 時的狀態/,
   },
@@ -230,6 +230,8 @@ for (const locale of LOCALES) {
 
     test('verification timed out', async ({ page }) => {
       await start(page, locale, 'verification_expires_quickly')
+      // The service's clock must not move until the start is answered, or it is created after the jump.
+      await expect(heading(page, t.fallbackTitle)).toBeVisible()
       await control('advance', { seconds: 16 })
       await page.reload()
       await expect(heading(page, t.timeout)).toBeVisible()

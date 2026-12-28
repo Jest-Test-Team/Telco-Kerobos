@@ -1,0 +1,213 @@
+{
+ "description": "Reasons an operator may or may not give (docs/api/openapi.yaml, ReviewReason). Read by the service tests and usable by the screens. result: accepted (kept after trimming), reason_required (422), reason_invalid (422) or invalid_request (400). A case without \"reason\" sends none.",
+ "cases": [
+  {
+   "name": "plain English",
+   "reason": "Customer confirmed by the support desk",
+   "result": "accepted"
+  },
+  {
+   "name": "plain Chinese",
+   "reason": "客戶已由客服確認身分",
+   "result": "accepted"
+  },
+  {
+   "name": "Chinese, exactly five characters",
+   "reason": "客服已確認",
+   "result": "accepted"
+  },
+  {
+   "name": "five digits in a row",
+   "reason": "Ticket 12345 checked",
+   "result": "accepted"
+  },
+  {
+   "name": "two runs of five broken by a letter",
+   "reason": "12345a67890",
+   "result": "accepted"
+  },
+  {
+   "name": "letters break a run",
+   "reason": "123 then 456 confirmed",
+   "result": "accepted"
+  },
+  {
+   "name": "Chinese characters break a run",
+   "reason": "工單123號456已確認",
+   "result": "accepted"
+  },
+  {
+   "name": "letter between full-width digits",
+   "reason": "工單１２３Ａ４５６",
+   "result": "accepted"
+  },
+  {
+   "name": "surrounding spaces do not count against the length",
+   "reason": "   xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx   ",
+   "result": "accepted"
+  },
+  {
+   "name": "exactly 200 characters",
+   "reason": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "result": "accepted"
+  },
+  {
+   "name": "exactly 200 Chinese characters",
+   "reason": "確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確",
+   "result": "accepted"
+  },
+  {
+   "name": "exactly 200 characters outside the basic plane",
+   "reason": "𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋",
+   "result": "accepted"
+  },
+  {
+   "name": "exactly five characters",
+   "reason": "valid",
+   "result": "accepted"
+  },
+  {
+   "name": "missing",
+   "result": "reason_required"
+  },
+  {
+   "name": "null",
+   "reason": null,
+   "result": "reason_required"
+  },
+  {
+   "name": "empty",
+   "reason": "",
+   "result": "reason_required"
+  },
+  {
+   "name": "only spaces",
+   "reason": "     ",
+   "result": "reason_required"
+  },
+  {
+   "name": "only ideographic, no-break and tab spaces",
+   "reason": "　 \t\n",
+   "result": "reason_required"
+  },
+  {
+   "name": "a number",
+   "reason": 12345,
+   "result": "invalid_request"
+  },
+  {
+   "name": "a boolean",
+   "reason": true,
+   "result": "invalid_request"
+  },
+  {
+   "name": "a list",
+   "reason": [
+    "Customer confirmed"
+   ],
+   "result": "invalid_request"
+  },
+  {
+   "name": "an object",
+   "reason": {
+    "text": "Customer confirmed"
+   },
+   "result": "invalid_request"
+  },
+  {
+   "name": "shorter than five",
+   "reason": "yes",
+   "result": "reason_invalid"
+  },
+  {
+   "name": "four characters after trimming",
+   "reason": "  four  ",
+   "result": "reason_invalid"
+  },
+  {
+   "name": "four Chinese characters",
+   "reason": "客服確認",
+   "result": "reason_invalid"
+  },
+  {
+   "name": "201 characters",
+   "reason": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "result": "reason_invalid"
+  },
+  {
+   "name": "201 Chinese characters",
+   "reason": "確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確確",
+   "result": "reason_invalid"
+  },
+  {
+   "name": "six digits in a row",
+   "reason": "Ticket 123456 checked",
+   "result": "reason_invalid"
+  },
+  {
+   "name": "digits split by spaces",
+   "reason": "Call 12 34 56 back",
+   "result": "reason_invalid"
+  },
+  {
+   "name": "digits split by hyphens",
+   "reason": "Call 12-34-56 back",
+   "result": "reason_invalid"
+  },
+  {
+   "name": "digits split by mixed punctuation",
+   "reason": "Ref (12).34/56 noted",
+   "result": "reason_invalid"
+  },
+  {
+   "name": "digits split by symbols",
+   "reason": "Sum 12+34+56 noted",
+   "result": "reason_invalid"
+  },
+  {
+   "name": "digits split by no-break and ideographic spaces",
+   "reason": "Call 123 456　back",
+   "result": "reason_invalid"
+  },
+  {
+   "name": "digits split by a zero-width space",
+   "reason": "Call 123​456 back",
+   "result": "reason_invalid"
+  },
+  {
+   "name": "full-width digits",
+   "reason": "電話１２３４５６已確認",
+   "result": "reason_invalid"
+  },
+  {
+   "name": "full-width digits split by a full-width hyphen",
+   "reason": "電話１２３－４５６已確認",
+   "result": "reason_invalid"
+  },
+  {
+   "name": "Arabic-Indic digits",
+   "reason": "Ticket ١٢٣٤٥٦ checked",
+   "result": "reason_invalid"
+  },
+  {
+   "name": "Chinese punctuation between digits",
+   "reason": "編號123、456已確認",
+   "result": "reason_invalid"
+  },
+  {
+   "name": "an at sign",
+   "reason": "Mail someone@example.invalid",
+   "result": "reason_invalid"
+  },
+  {
+   "name": "a full-width at sign",
+   "reason": "聯絡人＠客服確認",
+   "result": "reason_invalid"
+  },
+  {
+   "name": "a NUL character",
+   "reason": "Checked\u0000 by desk",
+   "result": "reason_invalid"
+  }
+ ]
+}

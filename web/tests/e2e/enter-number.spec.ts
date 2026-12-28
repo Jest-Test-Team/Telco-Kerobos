@@ -157,6 +157,8 @@ for (const locale of LOCALES) {
       await control('fault', { operation: 'start', delayMs: 3000, times: 2 })
       await start(page, locale, 'network_confirms')
       await expect(heading(page, t.checking)).toBeVisible()
+      // "Checking" shows as soon as the button is pressed. Reload only once the start has got through.
+      await expect.poll(async () => (await control('log')).filter((r: any) => r.operation === 'start').length).toBe(1)
       await page.reload()
       await expect(heading(page, t.checking)).toBeVisible()
       await checkScreen(page, locale)

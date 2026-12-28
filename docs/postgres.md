@@ -347,6 +347,7 @@ CREATE TABLE review_reasons (   -- operator free text, separate so it can be red
   reason_id       uuid NOT NULL DEFAULT gen_random_uuid(),
   verification_id text NOT NULL,
   reason          text CHECK (length(reason) BETWEEN 5 AND 200),
+  actor_name      text NOT NULL DEFAULT '',  -- the operator's display name as it was then
   redacted_at     timestamptz,
   created_at      timestamptz NOT NULL DEFAULT clock(),
   PRIMARY KEY (tenant_id, reason_id)
@@ -374,6 +375,15 @@ BEGIN
 END $$;
 CREATE TRIGGER audit_no_change BEFORE UPDATE OR DELETE ON audit_events
   FOR EACH ROW EXECUTE FUNCTION audit_is_append_only();
+
+-- The newest entry each tenant's trail had in the archive, written by the export only (the roles that serve requests
+-- and sweep cannot). An archive that no longer holds it has been cut.
+CREATE TABLE audit_marks (
+  tenant_id text PRIMARY KEY,
+  seq       bigint NOT NULL,
+  mac       bytea NOT NULL,
+  at        timestamptz NOT NULL DEFAULT clock()
+);
 
 CREATE TABLE outbox (
   outbox_id     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -443,6 +453,7 @@ CREATE TABLE alarms (
   tenant_id  text NOT NULL,      -- '*' for the deployment
   kind       text NOT NULL,
   opened_at  timestamptz NOT NULL DEFAULT clock(),
+  last_at    timestamptz NOT NULL DEFAULT clock(),  -- when it was last so
   cleared_at timestamptz,
   logged_at  timestamptz
 );
@@ -566,7 +577,13 @@ GRANT SELECT, INSERT, UPDATE ON tenants, api_keys, audiences, policies, operator
 GRANT SELECT, UPDATE (revoked_at) ON operator_sessions TO tg_admin;
 GRANT INSERT ON audit_events TO tg_admin;
 GRANT SELECT, INSERT ON audit_events TO tg_worker;
+GRANT SELECT, DELETE ON oidc_states TO tg_worker;
+GRANT INSERT ON alarms TO tg_worker;
+GRANT SELECT (tenant_id, max_pending_reviews) ON tenants TO tg_worker;  -- to close queue alarms
 GRANT SELECT ON audit_events TO tg_archiver;
+GRANT SELECT, INSERT, UPDATE ON audit_marks TO tg_archiver;
+GRANT SELECT (tenant_id) ON tenants TO tg_archiver;
+GRANT SELECT, DELETE ON audit_marks TO tg_admin;       -- a person clears a record after looking
 GRANT SELECT, UPDATE, DELETE ON verifications, code_sends, evidence_issues, review_cases, review_reasons, outbox,
   idempotency, limit_events, cooldowns, rate_buckets, code_stats, attack_modes, alarms, spend, callback_events,
   subscribers, subscriber_lookups, pairwise_subjects, operator_sessions, oidc_states TO tg_worker;
@@ -776,18 +793,29 @@ $$;
 REVOKE ALL ON FUNCTION remembered_swap_applies(text, timestamptz) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION remembered_swap_applies(text, timestamptz) TO tg_app;
 
--- One winner per review case; rechecks possession and SIM state in the same transaction.
+-- What an approval must acknowledge: every signal without a clean or a detected answer (contract, Gap).
+CREATE FUNCTION review_gaps(p_signals jsonb) RETURNS text[] LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE WHEN p_signals IS NULL OR p_signals = '{}' THEN ARRAY['no_risk_checks']
+    ELSE ARRAY(SELECT n FROM unnest(ARRAY['sim_swap','network_number_mismatch']) n
+                WHERE p_signals #>> ARRAY[n, 'state'] IN ('not_checked','unavailable')) END $$;
+GRANT EXECUTE ON FUNCTION review_gaps(jsonb) TO tg_app;
+
+-- One winner per review case; rechecks role, possession and SIM state in the same transaction. The operator's row
+-- is locked first, so that disabling or lowering them waits for this decision or is seen by it.
 CREATE FUNCTION decide_review(p_verification_id text, p_operator text, p_approve boolean, p_version int,
-                              p_reason text)
+                              p_reason text, p_reason_mac text DEFAULT '', p_gaps text[] DEFAULT '{}')
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
 DECLARE
   v_tenant text := current_tenant();
   c review_cases%ROWTYPE;
   v verifications%ROWTYPE;
   o operators%ROWTYPE;
+  gaps text[];
   rid uuid;
+  queued boolean;
 BEGIN
-  SELECT * INTO o FROM operators WHERE tenant_id = v_tenant AND operator_id = p_operator AND disabled_at IS NULL;
+  SELECT * INTO o FROM operators WHERE tenant_id = v_tenant AND operator_id = p_operator AND disabled_at IS NULL
+    FOR SHARE;
   IF NOT FOUND OR o.role <> 'reviewer' THEN RETURN 'forbidden'; END IF;
   SELECT * INTO v FROM verifications WHERE tenant_id = v_tenant AND verification_id = p_verification_id;
   IF NOT FOUND THEN RETURN 'not_found'; END IF;
@@ -796,8 +824,12 @@ BEGIN
     WHERE tenant_id = v_tenant AND subscriber_id = v.subscriber_id FOR NO KEY UPDATE;
   SELECT * INTO v FROM verifications WHERE tenant_id = v_tenant AND verification_id = p_verification_id FOR UPDATE;
   SELECT * INTO c FROM review_cases WHERE tenant_id = v_tenant AND verification_id = p_verification_id FOR UPDATE;
-  IF NOT FOUND THEN RETURN 'not_found'; END IF;
+  queued := FOUND;
   IF o.tenant_user_ref IN (v.initiator_ref, v.end_user_ref) THEN RETURN 'self_review_forbidden'; END IF;
+  -- a verification that was never queued has nothing to decide
+  IF NOT queued THEN
+    RETURN CASE WHEN p_approve AND v.possession <> 'verified' THEN 'possession_not_proven' ELSE 'review_not_pending' END;
+  END IF;
   IF c.state IN ('approved','rejected') THEN RETURN 'review_already_decided'; END IF;
   IF c.state <> 'pending' OR c.expires_at <= clock() THEN RETURN 'review_not_pending'; END IF;
   IF c.version <> p_version THEN RETURN 'review_version_conflict'; END IF;
@@ -809,6 +841,10 @@ BEGIN
   END IF;
   -- least() ignores NULL, which would leave only the transaction expiry, up to 24 h away: refuse instead.
   IF p_approve AND v.oldest_observed_at IS NULL THEN RETURN 'observation_missing'; END IF;
+  gaps := review_gaps(v.signals);
+  IF p_approve AND NOT (coalesce(p_gaps, '{}') @> gaps AND coalesce(p_gaps, '{}') <@ gaps) THEN
+    RETURN 'acknowledgement_required';
+  END IF;
 
   UPDATE review_cases SET state = CASE WHEN p_approve THEN 'approved' ELSE 'rejected' END, version = version + 1,
     decided_at = clock(), decided_by = p_operator
@@ -819,20 +855,70 @@ BEGIN
     completed_at = clock(),
     collect_by = CASE WHEN p_approve THEN least(txn_expires_at, oldest_observed_at + interval '30 minutes') END
     WHERE tenant_id = v_tenant AND verification_id = p_verification_id;
-  INSERT INTO review_reasons (tenant_id, verification_id, reason)
-    VALUES (v_tenant, p_verification_id, p_reason) RETURNING reason_id INTO rid;
+  INSERT INTO review_reasons (tenant_id, verification_id, reason, actor_name)
+    VALUES (v_tenant, p_verification_id, p_reason, o.display_name) RETURNING reason_id INTO rid;
   INSERT INTO audit_events (tenant_id, actor_type, actor_id, action, target_id, case_version, detail)
     VALUES (v_tenant, 'operator', p_operator, CASE WHEN p_approve THEN 'review.approved' ELSE 'review.rejected' END,
-            p_verification_id, c.version + 1, jsonb_build_object('reason_id', rid));
+            p_verification_id, c.version + 1, jsonb_build_object('reason_id', rid, 'reason_mac', p_reason_mac,
+              'from', c.state, 'to', CASE WHEN p_approve THEN 'approved' ELSE 'rejected' END,
+              'policy_version', v.policy_version, 'sim_swap', v.sim_swap_state,
+              'network_number_mismatch', v.signals #>> '{network_number_mismatch,state}', 'txn_id', v.txn_id,
+              'acknowledged_gaps', to_jsonb(CASE WHEN p_approve THEN gaps ELSE '{}' END)));
   INSERT INTO outbox (tenant_id, kind, ref_id)
     VALUES (v_tenant, 'review_event', p_verification_id || ':' || (c.version + 1));
+  -- a warning, not a refusal: one reviewer approving more than 20 cases in an hour (starting value, untested)
+  IF p_approve AND (SELECT count(*) FROM audit_events WHERE tenant_id = v_tenant AND action = 'review.approved'
+                     AND actor_id = p_operator AND occurred_at > clock() - interval '1 hour') > 20 THEN
+    INSERT INTO alarms (tenant_id, kind) VALUES (v_tenant, 'review_rate:' || p_operator)
+      ON CONFLICT (tenant_id, kind) WHERE cleared_at IS NULL DO UPDATE SET last_at = clock();
+  END IF;
   RETURN 'ok';
 END $$;
-REVOKE ALL ON FUNCTION decide_review(text, text, boolean, int, text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION decide_review(text, text, boolean, int, text) TO tg_app;
+REVOKE ALL ON FUNCTION decide_review(text, text, boolean, int, text, text, text[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION decide_review(text, text, boolean, int, text, text, text[]) TO tg_app;
+
+-- Stop evidence for an approved case. Only the first call writes anything. The verification row lock orders it
+-- against consumption (§5.5), so already_consumed is read after whichever came first.
+CREATE FUNCTION block_evidence(p_verification_id text, p_operator text, p_reason text, p_reason_mac text)
+RETURNS TABLE (result text, blocked_at timestamptz, already_consumed boolean)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
+DECLARE
+  v_tenant text := current_tenant();
+  v verifications%ROWTYPE;
+  o operators%ROWTYPE;
+  rid uuid;
+BEGIN
+  SELECT * INTO o FROM operators WHERE tenant_id = v_tenant AND operator_id = p_operator AND disabled_at IS NULL
+    FOR SHARE;
+  IF NOT FOUND OR o.role <> 'reviewer' THEN result := 'forbidden'; RETURN NEXT; RETURN; END IF;
+  SELECT * INTO v FROM verifications WHERE tenant_id = v_tenant AND verification_id = p_verification_id FOR UPDATE;
+  IF NOT FOUND THEN result := 'not_found'; RETURN NEXT; RETURN; END IF;
+  IF v.status <> 'approved' THEN result := 'invalid_state'; RETURN NEXT; RETURN; END IF;
+  blocked_at := v.evidence_blocked_at;
+  IF blocked_at IS NULL THEN
+    blocked_at := clock();
+    UPDATE verifications SET evidence_blocked_at = blocked_at, collect_by = NULL
+      WHERE tenant_id = v_tenant AND verification_id = p_verification_id;
+    INSERT INTO review_reasons (tenant_id, verification_id, reason, actor_name)
+      VALUES (v_tenant, p_verification_id, p_reason, o.display_name) RETURNING reason_id INTO rid;
+    INSERT INTO audit_events (tenant_id, actor_type, actor_id, action, target_id, case_version, detail)
+      SELECT v_tenant, 'operator', p_operator, 'evidence.blocked', p_verification_id, c.version,
+             jsonb_build_object('reason_id', rid, 'reason_mac', p_reason_mac, 'policy_version', v.policy_version)
+        FROM review_cases c WHERE c.tenant_id = v_tenant AND c.verification_id = p_verification_id;
+    INSERT INTO outbox (tenant_id, kind, ref_id)
+      VALUES (v_tenant, 'review_event', p_verification_id || ':blocked');
+  END IF;
+  result := 'ok';
+  already_consumed := EXISTS (SELECT 1 FROM evidence_issues e WHERE e.tenant_id = v_tenant
+                       AND e.verification_id = p_verification_id AND e.consumed_at IS NOT NULL);
+  RETURN NEXT;
+END $$;
+REVOKE ALL ON FUNCTION block_evidence(text, text, text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION block_evidence(text, text, text, text) TO tg_app;
 
 -- Queue a case, or end the verification without one. Called in the transaction that completes policy.
-CREATE FUNCTION queue_review(p_verification_id text, p_max_wait interval DEFAULT interval '20 minutes')
+CREATE FUNCTION queue_review(p_verification_id text, p_max_wait interval DEFAULT interval '20 minutes',
+                             p_full boolean DEFAULT false)  -- the simulation's full queue
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
 DECLARE
   v_tenant text := current_tenant();
@@ -877,11 +963,13 @@ BEGIN
     INTO waiting, by_initiator, by_session, by_address
     FROM review_cases r JOIN verifications w USING (tenant_id, verification_id)
    WHERE r.tenant_id = v_tenant AND r.state = 'pending' AND r.expires_at > clock();
-  IF waiting >= cap OR (v.initiator_ref NOT LIKE 'svc:%' AND by_initiator >= 4)
+  IF p_full OR waiting >= cap OR (v.initiator_ref NOT LIKE 'svc:%' AND by_initiator >= 4)
      OR by_session >= 4 OR by_address >= 10 THEN
     UPDATE verifications SET status = 'unavailable', completed_at = clock(), phone_ciphertext = NULL,
       decision_reasons = decision_reasons || 'review_queue_full'::text
       WHERE tenant_id = v_tenant AND verification_id = p_verification_id;
+    INSERT INTO alarms (tenant_id, kind) VALUES (v_tenant, 'review_queue_full')
+      ON CONFLICT (tenant_id, kind) WHERE cleared_at IS NULL DO UPDATE SET last_at = clock();
     RETURN 'queue_full';
   END IF;
   UPDATE verifications SET status = 'manual_review', decision = 'manual_review',
@@ -889,11 +977,18 @@ BEGIN
     WHERE tenant_id = v_tenant AND verification_id = p_verification_id;
   INSERT INTO review_cases (tenant_id, verification_id, possession, sim_swap_state, requested_at, expires_at)
     VALUES (v_tenant, p_verification_id, v.possession, v.sim_swap_state, t, until_at);
+  INSERT INTO audit_events (tenant_id, actor_type, actor_id, action, target_id, case_version, detail)
+    VALUES (v_tenant, 'system', 'policy', 'review.queued', p_verification_id, 1, jsonb_build_object(
+      'to', 'pending', 'policy_version', v.policy_version, 'reason_codes', to_jsonb(v.decision_reasons)));
   INSERT INTO outbox (tenant_id, kind, ref_id) VALUES (v_tenant, 'review_event', p_verification_id || ':1');
+  IF (waiting + 1) * 2 >= cap THEN
+    INSERT INTO alarms (tenant_id, kind) VALUES (v_tenant, 'review_queue_half')
+      ON CONFLICT (tenant_id, kind) WHERE cleared_at IS NULL DO NOTHING;
+  END IF;
   RETURN 'queued';
 END $$;
-REVOKE ALL ON FUNCTION queue_review(text, interval) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION queue_review(text, interval) TO tg_app;
+REVOKE ALL ON FUNCTION queue_review(text, interval, boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION queue_review(text, interval, boolean) TO tg_app;
 
 -- Sweeper: one case per transaction, same lock order as every other writer.
 CREATE FUNCTION expire_review(p_tenant text, p_verification_id text) RETURNS boolean
@@ -1152,6 +1247,123 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION ensure_audit_partitions() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION ensure_audit_partitions() TO tg_worker;
+
+-- The global spend cap is never below the tenants' caps together, whoever changes a cap. Judged at commit, so one
+-- transaction may change several. The advisory lock makes concurrent changes see each other.
+CREATE FUNCTION global_cap_covers() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
+DECLARE
+  global bigint;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtextextended('budget-caps', 0));
+  SELECT daily_cap_minor INTO global FROM budgets WHERE budget_id = '*';
+  IF FOUND AND global < (SELECT coalesce(sum(daily_cap_minor), 0) FROM budgets WHERE budget_id <> '*') THEN
+    RAISE EXCEPTION 'the global spend cap is lower than the tenant caps together' USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NULL;
+END $$;
+CREATE CONSTRAINT TRIGGER budgets_global_covers AFTER INSERT OR UPDATE ON budgets
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION global_cap_covers();
+
+-- Operators: every change is audited, and disabling one ends all their sessions at once.
+CREATE FUNCTION operator_changed() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
+BEGIN
+  IF NEW.disabled_at IS NOT NULL THEN
+    UPDATE operator_sessions SET revoked_at = clock()
+      WHERE tenant_id = NEW.tenant_id AND operator_id = NEW.operator_id AND revoked_at IS NULL;
+  END IF;
+  INSERT INTO audit_events (tenant_id, actor_type, actor_id, action, target_id, detail)
+    VALUES (NEW.tenant_id, 'admin', session_user, 'operator.set', NEW.operator_id,
+            jsonb_build_object('role', NEW.role, 'disabled', NEW.disabled_at IS NOT NULL));
+  RETURN NEW;
+END $$;
+CREATE TRIGGER operators_changed AFTER INSERT OR UPDATE ON operators
+  FOR EACH ROW EXECUTE FUNCTION operator_changed();
+
+-- Operator sign-in and sessions run before a tenant is known, through these functions only. No request role reads
+-- the tables. A state and a session token are stored only as keyed hashes.
+CREATE FUNCTION oidc_begin(p_state bytea, p_nonce text, p_verifier text, p_fresh boolean, p_redirect text)
+RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
+  INSERT INTO oidc_states (state_hmac, nonce, pkce_verifier, fresh_login, created_at, redirect_uri, expires_at)
+  VALUES (p_state, p_nonce, p_verifier, p_fresh, clock(), p_redirect, clock() + interval '10 minutes') $$;
+
+-- A state is taken once: whatever comes of the sign-in, it is gone.
+CREATE FUNCTION oidc_take(p_state bytea)
+RETURNS TABLE (nonce text, pkce_verifier text, fresh_login boolean, created_at timestamptz, redirect_uri text,
+               expired boolean)
+LANGUAGE sql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
+  DELETE FROM oidc_states s WHERE s.state_hmac = p_state
+  RETURNING s.nonce, s.pkce_verifier, s.fresh_login, s.created_at, s.redirect_uri, s.expires_at <= clock() $$;
+
+-- False for an account that is not a provisioned, active operator of an active tenant.
+CREATE FUNCTION operator_sign_in(p_issuer text, p_subject text, p_token bytea, p_auth_time timestamptz)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
+DECLARE
+  o operators%ROWTYPE;
+BEGIN
+  SELECT * INTO o FROM operators WHERE idp_issuer = p_issuer AND idp_subject = p_subject FOR SHARE;
+  IF NOT FOUND OR o.disabled_at IS NOT NULL
+     OR EXISTS (SELECT 1 FROM tenants WHERE tenant_id = o.tenant_id AND disabled_at IS NOT NULL) THEN
+    RETURN false;
+  END IF;
+  INSERT INTO operator_sessions (token_hmac, tenant_id, operator_id, auth_time, created_at, last_seen_at, ends_at)
+    VALUES (p_token, o.tenant_id, o.operator_id, p_auth_time, clock(), clock(), clock() + interval '8 hours');
+  INSERT INTO audit_events (tenant_id, actor_type, actor_id, action, target_id)
+    VALUES (o.tenant_id, 'operator', o.operator_id, 'operator.signed_in', o.operator_id);
+  RETURN true;
+END $$;
+
+-- The live session of a token, with the operator's role as it is now. p_touch counts the call as activity.
+CREATE FUNCTION operator_session(p_token bytea, p_touch boolean)
+RETURNS TABLE (tenant_id text, operator_id text, display_name text, role text, tenant_user_ref text,
+               auth_time timestamptz, last_seen_at timestamptz, ends_at timestamptz, at timestamptz)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
+#variable_conflict use_column
+DECLARE
+  t timestamptz := clock();
+BEGIN
+  IF p_touch THEN
+    UPDATE operator_sessions s SET last_seen_at = t WHERE s.token_hmac = p_token AND s.revoked_at IS NULL
+      AND s.ends_at > t AND s.last_seen_at > t - interval '15 minutes';
+  END IF;
+  RETURN QUERY SELECT o.tenant_id, o.operator_id, o.display_name, o.role, o.tenant_user_ref, s.auth_time,
+      s.last_seen_at, s.ends_at, t
+    FROM operator_sessions s JOIN operators o USING (tenant_id, operator_id) JOIN tenants n USING (tenant_id)
+   WHERE s.token_hmac = p_token AND s.revoked_at IS NULL AND s.ends_at > t
+     AND s.last_seen_at > t - interval '15 minutes' AND o.disabled_at IS NULL AND n.disabled_at IS NULL;
+END $$;
+
+-- Inside a transaction that changes something: is the session still live? The operator and session rows stay
+-- locked, so that a sign-out or a disabling waits for this transaction or is seen by it.
+CREATE FUNCTION operator_hold(p_token bytea) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
+BEGIN
+  PERFORM 1 FROM operators o JOIN operator_sessions s USING (tenant_id, operator_id)
+    WHERE s.token_hmac = p_token AND o.tenant_id = current_tenant() AND o.disabled_at IS NULL FOR SHARE OF o;
+  IF NOT FOUND THEN RETURN false; END IF;
+  PERFORM 1 FROM operator_sessions WHERE token_hmac = p_token AND revoked_at IS NULL AND ends_at > clock()
+    AND last_seen_at > clock() - interval '15 minutes' FOR SHARE;
+  RETURN FOUND;
+END $$;
+
+CREATE FUNCTION operator_sign_out(p_token bytea) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
+DECLARE
+  s operator_sessions%ROWTYPE;
+BEGIN
+  UPDATE operator_sessions SET revoked_at = clock() WHERE token_hmac = p_token AND revoked_at IS NULL
+    AND ends_at > clock() AND last_seen_at > clock() - interval '15 minutes' RETURNING * INTO s;
+  IF NOT FOUND THEN RETURN false; END IF;
+  INSERT INTO audit_events (tenant_id, actor_type, actor_id, action, target_id)
+    VALUES (s.tenant_id, 'operator', s.operator_id, 'operator.signed_out', s.operator_id);
+  RETURN true;
+END $$;
+
+REVOKE ALL ON FUNCTION oidc_begin(bytea, text, text, boolean, text), oidc_take(bytea),
+  operator_sign_in(text, text, bytea, timestamptz), operator_session(bytea, boolean), operator_hold(bytea),
+  operator_sign_out(bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION oidc_begin(bytea, text, text, boolean, text), oidc_take(bytea),
+  operator_sign_in(text, text, bytea, timestamptz), operator_session(bytea, boolean), operator_hold(bytea),
+  operator_sign_out(bytea) TO tg_app;
 ```
 
 `mock` is created only where providers are simulated; a production migration leaves it out, with its grants,
@@ -1243,6 +1455,11 @@ then writes case, verification, reason, audit row and outbox row together. Appro
 `expires_at`. `collect_by` is 30 minutes after `oldest_observed_at`, never after the transaction expires. A
 queued or approved verification must have `oldest_observed_at` (constraint); without it `queue_review` returns
 `observation_missing` and nothing changes, which the application answers as `internal_error`.
+
+The application judges the reason before calling `decide_review` or blocking (contract, `ReviewReason`; shared
+examples in `docs/examples/review-reasons.json`) and stores it trimmed; the column's length check is only a
+backstop. Operator role and `disabled_at` are read on every request: a disabled operator's sessions all answer
+as absent, a lowered role keeps its session with the new rights.
 
 Constraints back two rules that must survive a code bug: a case requires `possession = 'verified'` and forbids a
 detected SIM swap, and a case that has left `pending` cannot change.
@@ -1488,7 +1705,12 @@ owner or a superuser can still disable the trigger or drop a partition, so the d
 export job reads by `event_id` and copies to an archive under another administrator with object lock, and a
 daily job compares counts and a chained hash per tenant and day. Identity values can be assigned out of commit
 order, so the exporter re-reads a trailing window (5 minutes) instead of trusting the highest id seen. Detail
-holds ids and states, never free text or numbers. Export and reconciliation are P3 work and not written here.
+holds ids and states, never free text or numbers.
+
+As built (`services/internal/audit`): the archive is a second database whose login may only insert and select, and
+triggers refuse the rest. Each tenant's entries are chained by a sequence number and a MAC whose key is in neither
+database. Instead of daily counts and hashes, the check compares every row, and every review case with its event.
+`services/README.md` lists what this cannot detect.
 
 ## 11. Monitoring
 

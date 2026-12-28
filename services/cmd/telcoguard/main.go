@@ -2,7 +2,9 @@
 //
 //	telcoguard migrate
 //	telcoguard demo-seed                      (builds with -tags demo only)
+//	telcoguard test-idp                       (builds with -tags demo only)
 //	telcoguard serve --config config/demo.yaml
+//	telcoguard audit-verify                   (export, then compare the audit trail with its archive)
 package main
 
 import (
@@ -22,6 +24,7 @@ import (
 
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/api"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/app"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/audit"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/config"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/db"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/keys"
@@ -38,7 +41,7 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: telcoguard migrate | demo-seed | serve [--config file]")
+		return errors.New("usage: telcoguard migrate | demo-seed | test-idp | serve | audit-verify [--config file]")
 	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	path := fs.String("config", "config/demo.yaml", "deployment file")
@@ -52,7 +55,17 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := cfg.Allows(demoBuild); err != nil {
+		return err
+	}
+	if args[0] == "test-idp" {
+		return testIDP(ctx, cfg)
+	}
 	admin, err := db.Parse(os.Getenv("TELCOGUARD_DATABASE_URL"))
+	if err != nil {
+		return err
+	}
+	archive, err := audit.Where(admin)
 	if err != nil {
 		return err
 	}
@@ -61,28 +74,46 @@ func run(ctx context.Context, args []string) error {
 		if err := db.Migrate(ctx, admin); err != nil {
 			return err
 		}
-		fmt.Println("schema is in place")
+		if err := audit.Setup(ctx, archive); err != nil {
+			return fmt.Errorf("audit archive: %w", err)
+		}
+		fmt.Println("schema and audit archive are in place")
 		return nil
 	case "demo-seed":
 		return demoSeed(ctx, cfg, admin)
 	case "serve":
-		return serve(ctx, cfg, admin)
+		return serve(ctx, cfg, admin, archive)
+	case "audit-verify":
+		return auditVerify(ctx, cfg, admin, archive)
 	}
 	return fmt.Errorf("unknown command %q", args[0])
 }
 
-func serve(ctx context.Context, cfg *config.Config, admin *pgxpool.Config) error {
+func serve(ctx context.Context, cfg *config.Config, admin, archive *pgxpool.Config) error {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	pools, err := db.Open(ctx, admin)
 	if err != nil {
 		return err
 	}
 	defer pools.Close()
+	// a global spend cap below the tenants' caps together is a configuration error
+	if err := db.CheckCaps(ctx, pools.Worker); err != nil {
+		return fmt.Errorf("refusing to start: %w", err)
+	}
 	ring, err := keys.LoadOrCreate(cfg.KeysDir)
 	if err != nil {
 		return err
 	}
 	svc := app.Service(cfg, pools, ring, log)
+	store, err := audit.Open(ctx, archive)
+	if store == nil {
+		return err
+	}
+	defer store.Close()
+	if err != nil {
+		log.Error("audit archive not reachable; the export will retry", "error", db.Safe(err))
+	}
+	svc.Trail = app.Trail(pools, store, ring)
 	l, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return err
@@ -105,4 +136,38 @@ func serve(ctx context.Context, cfg *config.Config, admin *pgxpool.Config) error
 		defer cancel()
 		return server.Shutdown(stop)
 	}
+}
+
+// auditVerify exports what is new and compares; it fails when something does not agree.
+func auditVerify(ctx context.Context, cfg *config.Config, admin, archive *pgxpool.Config) error {
+	pools, err := db.Open(ctx, admin)
+	if err != nil {
+		return err
+	}
+	defer pools.Close()
+	ring, err := keys.LoadOrCreate(cfg.KeysDir)
+	if err != nil {
+		return err
+	}
+	store, err := audit.Open(ctx, archive)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	trail := app.Trail(pools, store, ring)
+	if err := trail.Export(ctx); err != nil {
+		return err
+	}
+	found, err := trail.Check(ctx)
+	if err != nil {
+		return err
+	}
+	for _, f := range found {
+		fmt.Println(f.Tenant, f.Kind, f.Ref)
+	}
+	if len(found) > 0 {
+		return fmt.Errorf("the audit trail and its archive disagree in %d places", len(found))
+	}
+	fmt.Println("the audit trail and its archive agree")
+	return nil
 }

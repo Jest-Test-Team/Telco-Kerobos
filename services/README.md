@@ -14,6 +14,7 @@ scripts/pg-start.sh                      # throwaway PostgreSQL 17 on 127.0.0.1:
 export TELCOGUARD_DATABASE_URL='postgres://postgres@127.0.0.1:55432/telcoguard?sslmode=disable'
 go run -tags demo ./cmd/telcoguard migrate
 go run -tags demo ./cmd/telcoguard demo-seed
+go run -tags demo ./cmd/telcoguard test-idp --config config/demo.yaml &   # test sign-in on 127.0.0.1:8081
 go run -tags demo ./cmd/telcoguard serve --config config/demo.yaml
 scripts/pg-stop.sh                       # when done; deletes the data (--keep keeps it)
 ```
@@ -24,15 +25,65 @@ scripts/pg-stop.sh                       # when done; deletes the data (--keep k
   `verifications:read`, `demo:inbox`), `relying` for the demo relying service (`results:read`, `evidence:issue`,
   `evidence:verify`), and for the tests `full` (every tenant scope) and `no-results` (all but `results:read`). Running it again replaces the keys and the file. It takes `--config` too, and
   `base_url` follows `listen` there.
+- Support references have had a new form since phase 3 (never more than five digits in a row, contract
+  `SupportReference`). There is no migration: **recreate an older demo database** (`scripts/pg-stop.sh`, delete
+  `.local/`, start again).
 - `.local/keys/` holds the generated master and signing keys. Delete `.local/` only together with the database.
-- `TELCOGUARD_DATABASE_URL` is the administrator URL, used by `migrate` and `demo-seed`. `serve` derives two
-  restricted logins from it (`telcoguard_app`, under row-level security, and `telcoguard_worker`) and refuses to
-  run as anything more powerful. The scripts use `trust` authentication, on loopback only.
-- A build without `-tags demo` has no demo inbox (404) and no `demo-seed`.
+- `TELCOGUARD_DATABASE_URL` is the administrator URL, used by `migrate` and `demo-seed`. `serve` derives three
+  restricted logins from it (`telcoguard_app`, under row-level security, `telcoguard_worker`, and
+  `telcoguard_archiver`, which only reads the audit trail) and refuses to run as anything more powerful. The scripts use `trust` authentication, on loopback only.
+- A build without `-tags demo` has no demo inbox (404), no `demo-seed` and no `test-idp`, and refuses to start with
+  a configuration that names the test provider.
 
 The process refuses to start with `production: true`, `TELCOGUARD_PRODUCTION` or a non-mock `TELCOGUARD_ENV`, an
 environment or provider mode other than `mock`, a provider address other than `inproc`, or a listen or database
-address that is not loopback.
+address that is not loopback, or when the global spend cap is lower than the tenants' caps together.
+
+## Operator review
+
+Operators sign in with the OpenID code flow (state, nonce, PKCE, exact redirect address) and get a session: only a
+keyed hash of its token is stored, it ends after 15 minutes without activity or at its absolute end, and a decision
+needs a sign-in no older than 5 minutes. Tenant, role and whether the account is active are read on every request,
+so disabling an operator signs them out everywhere at once. Every change needs the session's CSRF token.
+
+The only provider is the **test provider** (`telcoguard test-idp`, demo builds): you click a name, there is no
+password. Its "multi-factor" sign-in is a claim in the token; **real multi-factor sign-in is not proven here.**
+
+`demo-seed` makes simulated operators and a few waiting cases:
+
+| Tenant | Accounts |
+| --- | --- |
+| `demo-a` | Test Reviewer A, Test Reviewer B, Test Viewer, Test Disabled Reviewer (disabled) |
+| `demo-b` | Test Reviewer (tenant B), Test Viewer (tenant B) |
+
+One `demo-a` case names Test Reviewer A as its initiator, so they cannot decide it. A case waits at most 20 minutes;
+run `demo-seed` again (it also replaces the tenant keys) or queue more with `demo_scenario: manual_review`.
+
+The contract's `GET` routes change nothing, so reading a case or a list writes no audit event.
+
+### What the architecture tests T11 to T17 check
+
+Each test has the number in its name (`internal/api/operator_test.go`, `internal/processes/operator_test.go`).
+
+| Test | What it checks |
+| --- | --- |
+| T11 | A decision needs a live multi-factor session signed in within 5 minutes. A password-only sign-in, an old sign-in, a signed-out session and a disabled account each decide nothing. |
+| T12 | A change without the session's own CSRF token is refused (missing, another session's, altered), also from a foreign origin, and the service grants no cross-origin request. The valid request commits once. The dashboard's cookie and origin checks are tested with the dashboard. |
+| T13 | An operator sees and decides only their own tenant's cases; a foreign case answers like an absent one. A viewer, or a reviewer just lowered to viewer, decides nothing. |
+| T14 | Nobody decides a case they started, also after a role change, and both decisions need a reason. **v1 has one reviewer per case:** a second reviewer is not built. |
+| T15 | Of many simultaneous decisions on two service processes exactly one wins, with one audit event and one outbox entry; the others are told who won. A retry after a restart is a replay. |
+| T16 | A decision whose audit event cannot be written does not happen. The archive login and the service's database roles cannot change what is written; after an archive outage each event is archived once; altered, removed and slipped-in rows raise an alarm (`internal/api/audit_test.go`, with the limits below as a test too). |
+| T17 | A number never proven has no case and cannot be approved; a case that expired, changed or had a SIM swap detected since cannot either. An unknown signal stays unknown after approval or rejection. |
+
+### Other ports, and the web app
+
+To use other ports, copy `config/demo.yaml`, change the copy, and pass `--config <copy>` to **every** command,
+`migrate` included.
+
+For the dashboard and the verification screens (`../web/README.md`), start the web app with
+`TELCOGUARD_BACKEND=api`, `TELCOGUARD_API_URL=http://127.0.0.1:8080` and `TELCOGUARD_API_KEY` set to the key `web`
+of tenant `demo-a` in `.local/demo-keys.json`. Its address, followed by `/api/operator/callback`, must be one of
+`operator_sign_in.redirect_uris` (port 3000 is listed).
 
 ## Test it
 
@@ -86,10 +137,45 @@ later verifications of the number are denied too. Use a fresh number, or a fresh
 | `rate_limited` | the start itself answers 429, `limit_scope: ip`, retry in 300 s |
 | `code_cooldown` | a code is sent; for 15 minutes from then, submitting or resending on this verification answers 429 `code_checks` |
 | `send_ambiguous` | the send outcome is unknown |
+| `review_queue_full` | no SIM swap answer, and the review queue is full: `unavailable` |
+
+**A test run can block itself.** All the fictional numbers are one destination range, and more than 100 sends to it
+in 10 minutes (or 50 codes of which fewer than 1 in 10 were used) start a one-hour cooldown for that destination. To
+start over, recreate the database, or as its administrator delete the `destination` rows of `tg.cooldowns` and the
+`dest_send` rows of `tg.limit_events`.
 
 Only four cases per `initiator_ref` or `session_binding`, and ten per end-user address, may wait for review at
 once. The next one ends `unavailable` with `review_queue_full`. Cases leave the queue when they expire, so vary
 those values when you make many.
+
+## Audit archive
+
+Audit rows are written in the transaction of what they record. The sweeper copies them every 10 seconds to a second
+database (`<database>_audit`, or `TELCOGUARD_ARCHIVE_DATABASE_URL`), which `migrate` creates; the service logs in
+there as `telcoguard_archive`, which may only add and read. Each tenant's entries form a chain: each carries its
+place and a MAC over itself and the entry before, with a key from `.local/keys/`, in neither database. A day after
+the previous check (the first one a minute after start), and on `telcoguard audit-verify`, the whole trail is
+compared with the archive and every review case with its event. A disagreement is an alarm `audit_…` that stays
+open until a person closes it; 5 minutes without a successful export is `audit_lag`. Decisions do not wait for the
+archive.
+
+The export also keeps each tenant's newest place and MAC in the service's database (`tg.audit_marks`, which the
+roles that serve requests and sweep cannot write), and each daily check writes them to the log, a third copy. An
+archive that no longer holds the recorded entry is an alarm `audit_truncated`, and nothing is appended for that
+tenant: the exporter never signs again what was cut off. **To clear it:** find out what happened (compare the
+archive with `audit mark` log lines and backups), then as `tg_admin` delete that tenant's row in `tg.audit_marks`
+and set `cleared_at` on the alarm. The export then continues from what the archive still holds, so rows that were
+cut and are still in the database are archived as they are now; entries gone from both stay gone.
+
+One export has a 30 s limit per batch of 5,000 rows and runs beside the sweeper, so a silent archive holds up
+neither expiry nor alarms. It does not export with a login that can change the archive.
+
+**Not detected:** a change made before a row was first exported (up to about 10 seconds, longer while the archive
+is away); entries removed from both sides by someone who also deletes the tenant's row in `tg.audit_marks` or puts back an
+older one (only the `audit mark` lines in the log show that); a row
+the service or a database administrator adds in the ordinary way, where it contradicts no review case; anything by
+someone who holds the MAC key and can write the archive and the record. In this demonstration one PostgreSQL superuser owns both databases: **separate administration of the
+archive is a matter of deployment and is not shown here.**
 
 ## Limits and tenants
 
@@ -99,7 +185,7 @@ written, the answer is 503 and nothing is sent. An IPv4 address counts by itself
 for the caller and for `end_user_ip`.
 
 - The caller address is the TCP peer. A trusted proxy's forwarded address is not read, so behind a proxy all
-  callers count as one.
+  callers count as one. In particular every operator behind one web server shares that address's request rate.
 - Caps, prices and the kill switch are rows in `tg.budgets` and `tg.prices`; `demo-seed` sets them. The kill switch
   is `UPDATE tg.budgets SET kill_switch = true WHERE budget_id = '*'` (or a tenant id); it answers 503.
 - Values the contract leaves open, chosen here: each country may use 50% of a tenant's 24 h cap (over it: 429,
@@ -131,21 +217,27 @@ These fail clearly and never look as if they worked.
 
 | What | Answer | Phase |
 | --- | --- | --- |
-| Every `/v1/operator/...` route | 501 with problem code `service_unavailable`. **Temporary:** the contract has no 501; this goes away when the routes are built. The operator dashboard under `web/` needs these routes, so it does not work against this service | 3 |
 | `POST /v1/provider-callbacks/{adapter_id}`, every adapter | 404 | 4 |
-| `demo_scenario` `review_queue_full` | 400 naming the phase | 3 |
 | `demo_scenario` `check_outcome_unknown` | 400 naming the phase | later (provider-checked codes) |
 
 Also not built or not covered:
 
-- Administration of cooldowns, caps and prices other than by SQL; delivery of review events (written, not consumed)
-  and review queue alarms.
-- Dropping or archiving old audit partitions (they are only created ahead).
+- Administration of cooldowns, caps, prices and operators other than by SQL; delivery of review events (written,
+  not consumed).
+- Real identity providers and real multi-factor sign-in; a second reviewer for one case.
+- The daily check holds one tenant's whole trail in memory: 200,000 events took 1.5 s and about 180 MB more heap
+  here. It is not paged.
+- A list filtered by a rare status reads the whole tenant: with 200,000 verifications, `failed` or `unavailable`
+  took 150 to 200 ms at p95 here (the default page 28 ms). An index on `(tenant_id, status, created_at DESC,
+  verification_id)` would take about 25 MB per 200,000 rows, one more write on every insert, and status updates
+  could no longer be heap-only; add it when operators use such a filter often, or a tenant grows well past this.
+- Dropping old audit partitions (they are only created ahead), object lock on the archive.
 - `resend_available_at` reflects this verification's sends only; another verification of the same number can make
   the send answer 429 with a later time.
 - A counter table that was emptied, not lost, cannot be told from a quiet day.
-- The global cap is not checked against the sum of the tenants' caps; `demo-seed` sets it high enough.
-- Builds listen on loopback only, until phase 2 is accepted.
+- Money reserved for a send whose outcome stays unknown is booked as spent after 24 hours (alarm
+  `unreconciled_spend`); no provider is asked about it.
+- Builds listen on loopback only, until a trusted proxy address is built.
 
 ## Dependencies
 
@@ -156,13 +248,15 @@ Also not built or not covered:
 | `google.golang.org/protobuf` | BSD-3-Clause | needed by `phonenumbers` |
 | `go.yaml.in/yaml/v3` | MIT and Apache-2.0 | deployment file; reading the contract in tests |
 | `github.com/santhosh-tekuri/jsonschema/v6` | Apache-2.0 | tests only: responses against `openapi.yaml` |
-| `golang.org/x/text`, `golang.org/x/sync` | BSD-3-Clause | indirect |
+| `golang.org/x/text` | BSD-3-Clause | Unicode form NFKC for operator reasons |
+| `golang.org/x/sync` | BSD-3-Clause | indirect |
 
 Signatures use the standard library (`crypto/ecdsa`, `crypto/mldsa`).
 
 ## Layout
 
-`cmd/telcoguard` the command; `internal/core` flows; `internal/policy` the decision table; `internal/evidence`
+`cmd/telcoguard` the command; `internal/core` flows; `internal/policy` the decision table; `internal/audit` the archive; `internal/evidence`
 token format; `internal/keys` local keys; `internal/provider` the provider interfaces and `mock/` the simulated
-providers; `internal/api` HTTP; `internal/db` schema and roles; `internal/seed` demo data; `internal/testenv` test
+providers; `internal/oidc` the OpenID client; `internal/testidp` the test
+provider; `internal/api` HTTP; `internal/db` schema and roles; `internal/seed` demo data; `internal/testenv` test
 support.

@@ -160,6 +160,15 @@ for (const locale of LOCALES) {
       await expect(page.getByText(t.ended)).toBeVisible()
     })
 
+    test('refused on first load: says so, and shows no rows', async ({ page, service }) => {
+      await service.seed('waiting')
+      await service.control('fault', { operation: 'list', reply: problemReply(403, 'forbidden') })
+      await signIn(page, locale)
+      await expect(page.getByText(t.forbidden)).toBeVisible()
+      await expect(page.getByRole('table')).toHaveCount(0)
+      await screen(page, locale)
+    })
+
     test('pages forwards and back', async ({ page, service }) => {
       await service.seed(...Array(27).fill('verified_valid'))
       await signIn(page, locale)
