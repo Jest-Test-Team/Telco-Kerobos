@@ -14,7 +14,7 @@ let app: ReturnType<typeof spawn>
 
 // Its own copy of the app, so that everything the server prints can be read.
 test.beforeAll(async () => {
-  app = spawn(process.execPath, ['node_modules/next/dist/bin/next', 'start', '-H', '127.0.0.1', '-p', String(APP.logged)], {
+  app = spawn(process.execPath, ['--require', './preload/peer.cjs', 'node_modules/next/dist/bin/next', 'start', '-H', '127.0.0.1', '-p', String(APP.logged)], {
     env: {
       ...process.env, NEXT_TELEMETRY_DISABLED: '1', TELCOGUARD_BACKEND: 'api',
       TELCOGUARD_API_URL: `http://127.0.0.1:${FAKE_PORT}`, TELCOGUARD_API_KEY: FAKE_KEY,

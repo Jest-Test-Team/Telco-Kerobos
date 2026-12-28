@@ -37,7 +37,7 @@ async function serve(args: string[], env: Record<string, string>, url: string): 
 export interface Service {
   control: <T = unknown>(name: string, body?: unknown) => Promise<T>
   seed: (...kinds: string[]) => Promise<string[]>
-  log: () => Promise<{ operation: string; method: string; path: string; headers: Record<string, string>; body?: any; query?: Record<string, string> }[]>
+  log: () => Promise<{ operation: string; method: string; path: string; headers: Record<string, string>; body?: any; query?: Record<string, string>; forwarded: string[]; raw: string[] }[]>
 }
 
 export const test = base.extend<{ service: Service; fresh: void }, { stack: Stack }>({
@@ -52,7 +52,7 @@ export const test = base.extend<{ service: Service; fresh: void }, { stack: Stac
         children.push(await serve(['tests/fake/server.ts'], { FAKE_PORT_OVERRIDE: String(fakePort) }, `${fake}/__test/x`))
         children.push(
           await serve(
-            ['node_modules/next/dist/bin/next', 'start', '-H', '127.0.0.1', '-p', String(appPort)],
+            ['--require', './preload/peer.cjs', 'node_modules/next/dist/bin/next', 'start', '-H', '127.0.0.1', '-p', String(appPort)],
             { TELCOGUARD_BACKEND: 'api', TELCOGUARD_API_URL: fake, TELCOGUARD_API_KEY: FAKE_KEY },
             `${app}/en/dashboard`,
           ),

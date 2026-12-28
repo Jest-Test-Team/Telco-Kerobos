@@ -3,7 +3,7 @@ import { APP, FAKE_KEY, FAKE_PORT } from './tests/fake/settings.ts'
 
 const fake = `http://127.0.0.1:${FAKE_PORT}`
 const app = (port: number, env: Record<string, string>) => ({
-  command: `node node_modules/next/dist/bin/next start -H 127.0.0.1 -p ${port}`,
+  command: `node --require ./preload/peer.cjs node_modules/next/dist/bin/next start -H 127.0.0.1 -p ${port}`,
   url: `http://127.0.0.1:${port}/en/verify`,
   env: { NEXT_TELEMETRY_DISABLED: '1', TELCOGUARD_API_URL: '', TELCOGUARD_API_KEY: '', ...env },
   reuseExistingServer: false,
