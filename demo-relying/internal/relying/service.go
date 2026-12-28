@@ -8,10 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -117,14 +120,91 @@ type Service struct {
 	// lock; 90 s if zero, longer than any attempt takes. LockWait is how long
 	// finish waits for another attempt; 30 s if zero.
 	LockLease, LockWait time.Duration
+
+	// FinishWait is the overall limit for one Finish; 45 s if zero, so the
+	// answer is written before the 60 s HTTP WriteTimeout. DBWait is the limit
+	// for one database call that Finish makes; 5 s if zero.
+	FinishWait, DBWait time.Duration
 }
 
 const (
-	defaultLockLease = 90 * time.Second
-	defaultLockWait  = 30 * time.Second
-	lockPoll         = 50 * time.Millisecond
-	currentReadWait  = 5 * time.Second
+	defaultLockLease  = 90 * time.Second
+	defaultLockWait   = 30 * time.Second
+	lockPoll          = 50 * time.Millisecond
+	currentReadWait   = 5 * time.Second
+	dbCallWait        = 5 * time.Second
+	unlockWait        = 5 * time.Second
+	defaultFinishWait = 45 * time.Second
 )
+
+type finishDeadlineKey struct{}
+
+func (s *Service) finishWait() time.Duration {
+	if s.FinishWait > 0 {
+		return s.FinishWait
+	}
+	return defaultFinishWait
+}
+
+func (s *Service) dbWait() time.Duration {
+	if s.DBWait > 0 {
+		return s.DBWait
+	}
+	return dbCallWait
+}
+
+// dbCtx bounds one database call. independent keeps the call running if the
+// caller goes away, which writes already did, and still applies a deadline.
+func (s *Service) dbCtx(ctx context.Context, wait time.Duration, independent bool) (context.Context, context.CancelFunc) {
+	base := ctx
+	if independent {
+		base = context.WithoutCancel(ctx)
+	}
+	if t, ok := ctx.Value(finishDeadlineKey{}).(time.Time); ok {
+		if remain := time.Until(t); remain < wait {
+			wait = remain
+		}
+	}
+	if wait <= 0 {
+		wait = time.Millisecond
+	}
+	return context.WithTimeout(base, wait)
+}
+
+// unanswered is true when the database gave no definite result: a timeout, a
+// lost connection, or a cancelled call. A write in that state may have happened.
+func unanswered(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return false
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, part := range []string{"timeout", "deadline exceeded", "connection", "closed pool", "unexpected eof", "broken pipe", "conn closed"} {
+		if strings.Contains(msg, part) {
+			return true
+		}
+	}
+	return false
+}
+
+func unknownRead(txnID string) *Outcome {
+	return outcome(txnID, StateUnknown, "The outcome is unknown: the payment could not be read. Read the payment again before starting another.")
+}
+
+func unknownWrite(txnID string) *Outcome {
+	return outcome(txnID, StateUnknown, "The outcome is unknown: a database write did not answer. Read the payment again before starting another.")
+}
 
 // leased makes PostgreSQL end tx, and so free its locks, if this copy stops
 // talking to it.
@@ -157,7 +237,7 @@ func (s *Service) lock(ctx context.Context, txnID string) (unlock func(), err er
 		tx, got, err := s.tryLock(waiting, txnID)
 		if got {
 			return func() {
-				done, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				done, cancel := s.dbCtx(ctx, unlockWait, true)
 				defer cancel()
 				_ = tx.Rollback(done) // fails only if the lock is already gone
 			}, nil
@@ -191,7 +271,9 @@ func (s *Service) tryLock(ctx context.Context, txnID string) (pgx.Tx, bool, erro
 		err = tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))`, txnID).Scan(&got)
 	}
 	if err != nil || !got {
-		_ = tx.Rollback(context.WithoutCancel(ctx))
+		rb, cancel := s.dbCtx(ctx, unlockWait, true)
+		_ = tx.Rollback(rb)
+		cancel()
 		return nil, false, err
 	}
 	return tx, true, nil
@@ -245,15 +327,25 @@ func (s *Service) record(ctx context.Context, o *Outcome) *Outcome {
 	var tag pgconn.CommandTag
 	b, err := json.Marshal(o)
 	if err == nil {
-		tag, err = s.Pool.Exec(context.WithoutCancel(ctx), `UPDATE pending_actions SET last_outcome = $2
+		write, cancel := s.dbCtx(ctx, s.dbWait(), true)
+		tag, err = s.Pool.Exec(write, `UPDATE pending_actions SET last_outcome = $2
 			WHERE txn_id = $1 AND ($3 OR (done_at IS NULL AND (dropped_at IS NULL OR $4)))`,
 			o.TxnID, b, o.State == StatePaid, o.State == StateDropped)
+		cancel()
 	}
 	if err != nil {
 		slog.Error("could not record the outcome", "txn_id", o.TxnID, "error", err)
 	}
-	if o.State == StatePaid || (err == nil && tag.RowsAffected() == 1) {
+	if o.State == StatePaid {
 		return o
+	}
+	if err == nil && tag.RowsAffected() == 1 {
+		return o
+	}
+	if unanswered(err) {
+		u := unknownWrite(o.TxnID)
+		u.Offline, u.Online = o.Offline, o.Online
+		return u
 	}
 	return s.current(ctx, o)
 }
@@ -265,7 +357,7 @@ func (s *Service) record(ctx context.Context, o *Outcome) *Outcome {
 // limit, so a silent database connection cannot hold the answer past the HTTP
 // write timeout. Lock wait plus this read stays well below that 60 s limit.
 func (s *Service) current(ctx context.Context, o *Outcome) *Outcome {
-	read, cancel := context.WithTimeout(context.WithoutCancel(ctx), currentReadWait)
+	read, cancel := s.dbCtx(ctx, currentReadWait, true)
 	defer cancel()
 	a, err := s.Action(read, o.TxnID)
 	if err != nil {
@@ -281,13 +373,18 @@ func (s *Service) current(ctx context.Context, o *Outcome) *Outcome {
 }
 
 func (s *Service) drop(ctx context.Context, txnID, reason string) *Outcome {
-	tag, err := s.Pool.Exec(context.WithoutCancel(ctx), `UPDATE pending_actions SET dropped_at = now(), drop_reason = $2
+	write, cancel := s.dbCtx(ctx, s.dbWait(), true)
+	tag, err := s.Pool.Exec(write, `UPDATE pending_actions SET dropped_at = now(), drop_reason = $2
 		WHERE txn_id = $1 AND done_at IS NULL AND dropped_at IS NULL`, txnID, reason)
+	cancel()
 	if err != nil {
 		slog.Error("could not drop the payment", "txn_id", txnID, "error", err)
 	}
 	if err == nil && tag.RowsAffected() == 1 {
 		return outcome(txnID, StateDropped, "Nothing was paid: "+reason+". Start again with a new payment.")
+	}
+	if unanswered(err) {
+		return unknownWrite(txnID)
 	}
 	// Paid or dropped by another attempt, or the update failed.
 	return s.current(ctx, outcome(txnID, StateNotPaid, "Nothing was paid: "+reason+", but the payment could not be marked dropped. Ask again."))
@@ -348,6 +445,13 @@ func (s *Service) Finish(ctx context.Context, txnID, verificationID string) (*Ou
 	if !vrfRe.MatchString(verificationID) {
 		return nil, fmt.Errorf("%w: verification_id has the wrong form", errInput)
 	}
+	limit := s.finishWait()
+	deadline := time.Now().Add(limit)
+	var cancel context.CancelFunc
+	ctx, cancel = context.WithTimeout(ctx, limit)
+	defer cancel()
+	ctx = context.WithValue(ctx, finishDeadlineKey{}, deadline)
+
 	unlock, err := s.lock(ctx, txnID)
 	if errors.Is(err, errBusy) {
 		// Not recorded: the running attempt's outcome is the one to keep.
@@ -361,8 +465,13 @@ func (s *Service) Finish(ctx context.Context, txnID, verificationID string) (*Ou
 	}
 	defer unlock()
 
-	a, err := s.Action(ctx, txnID)
+	read, stop := s.dbCtx(ctx, s.dbWait(), false)
+	a, err := s.Action(read, txnID)
+	stop()
 	if err != nil {
+		if unanswered(err) {
+			return unknownRead(txnID), nil
+		}
 		return nil, err
 	}
 	if o := closed(a); o != nil {
@@ -396,10 +505,15 @@ func (s *Service) Finish(ctx context.Context, txnID, verificationID string) (*Ou
 
 	// A fresh nonce for every evidence request; the previous one is forgotten.
 	nonce := rand.Text()
-	tag, err := s.Pool.Exec(ctx, `UPDATE pending_actions SET nonce = $3
+	write, stopWrite := s.dbCtx(ctx, s.dbWait(), false)
+	tag, err := s.Pool.Exec(write, `UPDATE pending_actions SET nonce = $3
 		WHERE txn_id = $1 AND verification_id = $2 AND done_at IS NULL AND dropped_at IS NULL`, txnID, verificationID, nonce)
+	stopWrite()
 	if err != nil {
 		slog.Error("could not store the nonce", "txn_id", txnID, "error", err)
+		if unanswered(err) {
+			return unknownWrite(txnID), nil
+		}
 		return s.current(ctx, outcome(txnID, StateNotPaid, "Nothing was paid: the evidence request could not be stored. Ask again.")), nil
 	}
 	if tag.RowsAffected() != 1 {
@@ -466,11 +580,22 @@ func (s *Service) checkOffline(ctx context.Context, token json.RawMessage, want 
 // read from the token.
 func (s *Service) Settle(ctx context.Context, txnID, verificationID, nonce string, token json.RawMessage) (*Outcome, error) {
 	// A caller that goes away must not stop the commit after online verify has
-	// consumed the token.
+	// consumed the token. The finish deadline is kept, so settle still ends
+	// before the HTTP write timeout.
 	ctx = context.WithoutCancel(ctx)
+	if t, ok := ctx.Value(finishDeadlineKey{}).(time.Time); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, t)
+		defer cancel()
+	}
 
-	a, err := s.Action(ctx, txnID)
+	read, stop := s.dbCtx(ctx, s.dbWait(), true)
+	a, err := s.Action(read, txnID)
+	stop()
 	if err != nil {
+		if unanswered(err) {
+			return unknownRead(txnID), nil
+		}
 		return nil, err
 	}
 	if o := closed(a); o != nil {
@@ -498,24 +623,52 @@ func (s *Service) Settle(ctx context.Context, txnID, verificationID, nonce strin
 		return s.record(ctx, o), nil
 	}
 
-	tx, err := s.Pool.Begin(ctx)
+	begin, stopBegin := s.dbCtx(ctx, s.dbWait(), true)
+	tx, err := s.Pool.Begin(begin)
+	stopBegin()
 	if err != nil {
+		if unanswered(err) {
+			u := unknownWrite(txnID)
+			u.Offline = offline
+			return u, nil
+		}
 		return nil, err
 	}
-	defer tx.Rollback(ctx)
-	if err := s.leased(ctx, tx); err != nil {
+	defer func() {
+		rb, cancel := s.dbCtx(ctx, s.dbWait(), true)
+		_ = tx.Rollback(rb)
+		cancel()
+	}()
+	lease, stopLease := s.dbCtx(ctx, s.dbWait(), true)
+	err = s.leased(lease, tx)
+	stopLease()
+	if err != nil {
+		if unanswered(err) {
+			u := unknownWrite(txnID)
+			u.Offline = offline
+			return u, nil
+		}
 		return nil, err
 	}
 
-	a, err = loadAction(ctx, tx, txnID, true)
+	load, stopLoad := s.dbCtx(ctx, s.dbWait(), true)
+	a, err = loadAction(load, tx, txnID, true)
+	stopLoad()
 	if err != nil {
+		if unanswered(err) {
+			u := unknownRead(txnID)
+			u.Offline = offline
+			return u, nil
+		}
 		return nil, err
 	}
 	if o := closed(a); o != nil {
 		return o, nil
 	}
 	notPaid := func(online OnlineResult, message string) *Outcome {
-		tx.Rollback(ctx)
+		rb, cancel := s.dbCtx(ctx, s.dbWait(), true)
+		_ = tx.Rollback(rb)
+		cancel()
 		o := outcome(txnID, StateNotPaid, "Nothing was paid: "+message)
 		o.Offline, o.Online = offline, online
 		return o
@@ -555,6 +708,11 @@ func (s *Service) Settle(ctx context.Context, txnID, verificationID, nonce strin
 
 	if err := s.consume(ctx, tx, a, claims.Jti); err != nil {
 		slog.Error("pretend payment not committed", "txn_id", txnID, "error", err)
+		if unanswered(err) {
+			u := unknownWrite(txnID)
+			u.Offline, u.Online = offline, online
+			return u, nil
+		}
 		return s.record(ctx, notPaid(online, "the payment could not be committed. Online verify has used this evidence; verify again.")), nil
 	}
 	o := outcome(txnID, StatePaid, "Pretend payment made. No money moved.")
@@ -564,16 +722,21 @@ func (s *Service) Settle(ctx context.Context, txnID, verificationID, nonce strin
 
 // consume is step 11 of evidence spec section 4.
 func (s *Service) consume(ctx context.Context, tx pgx.Tx, a *Action, jti string) error {
-	tag, err := tx.Exec(ctx, `UPDATE pending_actions SET nonce_used_at = now(), done_at = now()
+	write, cancel := s.dbCtx(ctx, s.dbWait(), true)
+	tag, err := tx.Exec(write, `UPDATE pending_actions SET nonce_used_at = now(), done_at = now()
 		WHERE txn_id = $1 AND nonce = $2 AND nonce_used_at IS NULL AND done_at IS NULL
 		AND dropped_at IS NULL AND expires_at > now()`, a.TxnID, a.Nonce)
+	cancel()
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() != 1 {
 		return errors.New("the nonce is used or the payment is no longer pending")
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO used_jti (jti, txn_id, used_at) VALUES ($1, $2, now())`, jti, a.TxnID); err != nil {
+	insert, stopInsert := s.dbCtx(ctx, s.dbWait(), true)
+	_, err = tx.Exec(insert, `INSERT INTO used_jti (jti, txn_id, used_at) VALUES ($1, $2, now())`, jti, a.TxnID)
+	stopInsert()
+	if err != nil {
 		return fmt.Errorf("recording jti: %w", err)
 	}
 	if s.OnPay != nil {
@@ -581,5 +744,8 @@ func (s *Service) consume(ctx context.Context, tx pgx.Tx, a *Action, jti string)
 			return err
 		}
 	}
-	return tx.Commit(ctx)
+	commit, stopCommit := s.dbCtx(ctx, s.dbWait(), true)
+	err = tx.Commit(commit)
+	stopCommit()
+	return err
 }

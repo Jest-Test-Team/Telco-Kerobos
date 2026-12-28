@@ -101,11 +101,18 @@ TELCOGUARD_URL=http://127.0.0.1:8080 TELCOGUARD_WEB_API_KEY=tg_... go run ./cmd/
   running"); call it again. The re-read has its own limit of about 5 s and does not follow the caller's
   cancellation. If the payment cannot be read, or that read runs out, the answer is `unknown`, without
   `pretend_payment_done`.
+- Every database call that `finish` makes has its own time limit of about 5 s: the lock rollback, the payment
+  read after the lock, the outcome record, the drop, the nonce update, and the calls inside settle, including
+  commit. `finish` as a whole is limited to about 45 s, below the 60 s HTTP write timeout. A silent database
+  connection that does not close cannot hold the answer past those limits.
 - The lock is freed when the attempt ends or its copy exits. A copy that hangs, or is cut off from the database
   without the connection closing, keeps it until PostgreSQL ends the idle session after 90 s.
 - Waiting does not save evidence: if an attempt ends without paying, each `finish` that runs after it asks for
   new evidence, and after 3 the payment is dropped.
-- If the commit fails after online verify accepted the token, the person verifies again.
+- If the commit fails after online verify accepted the token, the person verifies again. If a write or the
+  commit runs out of time, or the commit succeeded but its answer was lost, the result is not known: the answer
+  is `unknown`, without `pretend_payment_done`, and it does not say that the payment was made or that nothing
+  was paid. Read the payment again before starting another. A later `finish` still pays at most once.
 - An attempt that lost its lock, and a `finish` that waited out the lock, both read the payment again before
   they answer, so they report a payment made by another attempt as `already_paid`. If the payment cannot be
   read, or that re-read runs out, the answer is `unknown`, without `pretend_payment_done`: read the payment
