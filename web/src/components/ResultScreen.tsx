@@ -94,7 +94,7 @@ function WaitingForReview({ snapshot, receive }: StepProps) {
   const t = useTranslations()
   const { clock } = useFormats()
   const now = useNow()
-  const { view, serverTime, readAt } = snapshot
+  const { view, serverTime, readAt, tookMs } = snapshot
   const closesAt = Date.parse(view.expires_at)
   const [failed, setFailed] = useState(false)
   const [checking, setChecking] = useState(false)
@@ -133,8 +133,9 @@ function WaitingForReview({ snapshot, receive }: StepProps) {
     if (document.visibilityState !== 'visible') return
     const ahead = jumped(readAt)
     // Remembered once due: an answer that was slow to arrive carries an old server time. A time reached by
-    // a jump of this device's clock does not count.
-    if (atClose.current === 'ahead' && !ahead && serverTime + since(readAt) >= closesAt) atClose.current = 'due'
+    // a jump of this device's clock does not count. This check is made only once, so it allows for the time
+    // the request took: asking before the closing time would leave the answer for the next 30-second check.
+    if (atClose.current === 'ahead' && !ahead && serverTime + since(readAt) - tookMs >= closesAt) atClose.current = 'due'
     // It waits for a check in flight and for Retry-After.
     const free = !busy.current && (!retryAfter.current || since(retryAfter.current.from) >= retryAfter.current.ms)
     const closed = atClose.current === 'due' && free
@@ -144,7 +145,7 @@ function WaitingForReview({ snapshot, receive }: StepProps) {
     if (afterJump) jumpAsked.current = readAt
     // A Retry-After still holds if a later check by the person failed without one.
     if (closed || afterJump || (free && since(nextCheck.current.from) >= nextCheck.current.ms)) void check()
-  }, [now, serverTime, readAt, closesAt, check, checking])
+  }, [now, serverTime, readAt, tookMs, closesAt, check, checking])
 
   const closingSoon = closesAt - (serverTime + since(readAt)) <= 5 * 60_000
 
