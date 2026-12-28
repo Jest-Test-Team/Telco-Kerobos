@@ -4,6 +4,7 @@ package router
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 )
@@ -12,6 +13,7 @@ const (
 	Slots     = 20               // calls of one capability an adapter carries at once
 	threshold = 5                // failures in a run that open a circuit
 	openFor   = 30 * time.Second // before the probe
+	probeGood = 2 * time.Second  // how long a probe that passed lets the one call be taken
 )
 
 // Outcome is what one call says about an adapter.
@@ -58,6 +60,9 @@ type line struct {
 	byTenant  map[string]int
 	openUntil time.Time // zero: closed
 	trial     bool      // one real call is being let through
+	opening   int       // counts the times it opened, so that a late probe cannot speak for another
+	probing   bool      // one caller is asking the adapter
+	passed    time.Time // when a probe of this opening last passed, zero: none
 
 	counted                       int
 	verifications, numbers, tries map[string]bool
@@ -91,11 +96,62 @@ func (r *Router) share() int {
 	return max(Slots*min(percent, 100)/100, 1)
 }
 
+// open (re)opens the circuit. The caller holds the router's lock.
+func (l *line) open(now time.Time) {
+	l.openUntil, l.passed = now.Add(openFor), time.Time{}
+	l.opening++
+}
+
+// Probe says whether the adapter's circuit keeps a call out. When an open circuit's time is over, one caller asks
+// probe; the others are told that it is open, without waiting. An answer that comes after the circuit has changed
+// is dropped. probe nil asks nothing.
+func (r *Router) Probe(ctx context.Context, adapter, capability string, probe func(context.Context) error) (open bool) {
+	r.mu.Lock()
+	l := r.lines[[2]string{adapter, capability}]
+	if l == nil || l.openUntil.IsZero() {
+		r.mu.Unlock()
+		return false
+	}
+	now := r.now()
+	if now.Before(l.openUntil) || l.trial || l.probing {
+		r.mu.Unlock()
+		return true
+	}
+	if probe == nil || !l.passed.IsZero() && now.Sub(l.passed) < probeGood {
+		defer r.mu.Unlock()
+		return probe == nil && (l.passed.IsZero() || now.Sub(l.passed) >= probeGood)
+	}
+	l.probing = true
+	opening := l.opening
+	r.mu.Unlock()
+	err := errors.New("the probe did not return")
+	defer func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		l.probing = false
+		switch {
+		case l.openUntil.IsZero() || l.trial || l.opening != opening: // somebody else's circuit by now
+		case err != nil:
+			l.open(r.now())
+		default:
+			l.passed = r.now()
+		}
+		open = !l.openUntil.IsZero() && (l.trial || l.passed.IsZero())
+	}()
+	err = probe(ctx)
+	return
+}
+
 // Acquire takes a slot, or says why there is none. When an open circuit's time is over, probe is asked first; only
-// if it passes is the call the one that is let through.
+// if it passes is the call the one that is let through. With probe nil nothing is asked and nothing waited for: a
+// due circuit is taken only when a probe has just passed.
 func (r *Router) Acquire(ctx context.Context, adapter, capability, tenant string,
 	probe func(context.Context) error) (*Call, error) {
+	if probe != nil {
+		r.Probe(ctx, adapter, capability, probe)
+	}
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.lines == nil {
 		r.lines = map[[2]string]*line{}
 	}
@@ -107,42 +163,20 @@ func (r *Router) Acquire(ctx context.Context, adapter, capability, tenant string
 	}
 	open := !l.openUntil.IsZero()
 	if open {
-		if wait := l.openUntil.Sub(r.now()); wait > 0 || l.trial {
-			r.mu.Unlock()
+		now := r.now()
+		if wait := l.openUntil.Sub(now); wait > 0 || l.trial || l.passed.IsZero() || now.Sub(l.passed) >= probeGood {
 			return nil, &Unavailable{Open: true, Wait: max(wait, time.Second)}
 		}
 	}
 	if l.held >= Slots || l.byTenant[tenant] >= r.share() {
-		r.mu.Unlock()
 		return nil, &Unavailable{}
 	}
 	l.held++
 	l.byTenant[tenant]++
-	l.trial = l.trial || open
-	r.mu.Unlock()
-	c := &Call{r: r, l: l, tenant: tenant, trial: open}
-	if open && probe != nil {
-		if err := probe(ctx); err != nil {
-			c.Report(Failure, Subject{})
-			c.Release()
-			return nil, &Unavailable{Open: true, Wait: openFor}
-		}
+	if open {
+		l.trial, l.passed = true, time.Time{}
 	}
-	return c, nil
-}
-
-// Probe asks probe about an adapter whose circuit's time is over, and keeps the circuit open when it fails. It is
-// for a caller that cannot wait for an answer where it takes its slot.
-func (r *Router) Probe(ctx context.Context, adapter, capability string, probe func(context.Context) error) {
-	r.mu.Lock()
-	l := r.lines[[2]string{adapter, capability}]
-	due := l != nil && !l.openUntil.IsZero() && !l.trial && !r.now().Before(l.openUntil)
-	r.mu.Unlock()
-	if due && probe != nil && probe(ctx) != nil {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		l.openUntil = r.now().Add(openFor)
-	}
+	return &Call{r: r, l: l, tenant: tenant, trial: open}, nil
 }
 
 // Report records what the call came to.
@@ -162,7 +196,7 @@ func (c *Call) Report(o Outcome, s Subject) {
 			l.openUntil = time.Time{}
 			l.reset()
 		case Failure: // whatever it was about
-			l.openUntil = c.r.now().Add(openFor)
+			l.open(c.r.now())
 		}
 	case !l.openUntil.IsZero(): // a late answer to a call made before the circuit opened
 	case o == Success:
@@ -182,7 +216,7 @@ func (c *Call) Report(o Outcome, s Subject) {
 			return
 		}
 		if l.counted++; l.counted >= threshold {
-			l.openUntil = c.r.now().Add(openFor)
+			l.open(c.r.now())
 			l.reset()
 		}
 	}

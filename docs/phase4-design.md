@@ -67,7 +67,9 @@ A failure that a `demo_scenario` asked for does not count either: five simulated
 close SIM swap for every tenant.
 
 **Probe.** 30 s after opening, the descriptor call is made; only if it passes is **one real call** let through. If
-that call fails, whatever its number, the circuit opens again.
+that call fails, whatever its number, the circuit opens again. One caller probes at a time
+and the others take the circuit as open without waiting; a probe's answer counts only for the opening it asked about.
+A send probes its adapters in order as far as the first whose circuit is not open.
 
 **Start-up and crashes.** `serve` starts when an adapter is down; that capability is unavailable. The launcher
 restarts a child that exits, with a pause that doubles up to 30 s, and never stops the others. **Callbacks** have a

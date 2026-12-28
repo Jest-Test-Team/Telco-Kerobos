@@ -24,11 +24,12 @@ func noProvider(wait time.Duration) error {
 	return &Problem{Status: 503, Code: "provider_unavailable", RetryAfter: secs}
 }
 
-// probe asks an adapter that is a process of its own what it is, before a circuit lets a call through.
+// probe asks an adapter that is a process of its own what it is, before a circuit lets a call through. A provider
+// inside this process has nothing to be asked.
 func probe(p provider.Named) func(context.Context) error {
 	c, ok := p.(*adapter.Client)
 	if !ok {
-		return nil
+		return func(context.Context) error { return nil }
 	}
 	return func(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
@@ -190,10 +191,13 @@ func (s *Service) eligible(channel, country string, allowed []string) (out []pro
 	return out
 }
 
-// probeDue asks each sender whose circuit is due what it is.
+// probeDue goes through the senders in order as far as the first whose circuit lets a call through, asking one
+// that is due what it is. Those after it are left alone: a send does not wait for them.
 func (s *Service) probeDue(ctx context.Context, channel string, senders []provider.CodeSender) {
 	for _, sender := range senders {
-		s.Router.Probe(ctx, sender.ID(), channelCapability[channel], probe(sender))
+		if !s.Router.Probe(ctx, sender.ID(), channelCapability[channel], probe(sender)) {
+			return
+		}
 	}
 }
 
