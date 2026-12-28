@@ -296,6 +296,7 @@ found and not repeated. A send that may have reached the provider is never sent 
 ```sh
 scripts/load.sh            # 60 s at 100 verification operations per second
 scripts/load.sh 15m 50     # 15 minutes at 50 per second
+TG_LOAD_FAULTY=1 scripts/load.sh 60s 100   # adapter processes, a slow and a crashing one beside the measured traffic
 scripts/load.sh timing     # known against unknown numbers, 1,000 samples each
 ```
 

@@ -104,8 +104,18 @@ func TestLoad(t *testing.T) {
 	if err != nil || rate < 4 {
 		t.Fatal("TG_LOAD_RATE")
 	}
+	// TG_LOAD_FAULTY: every adapter is a process of its own, and a third tenant's sends go to a slow one and one that
+	// keeps being killed. The measured traffic uses neither.
+	faulty := os.Getenv("TG_LOAD_FAULTY") != ""
+	if faulty {
+		tenantNames = []string{"demo-a", "demo-b", "demo-c"}
+	}
 	c := newCluster(t)
 	c.exec(roomy)
+	var beside func() (stop func())
+	if faulty {
+		beside = c.faultyAdapters()
+	}
 	// two addresses, so that the requests arrive from two caller addresses
 	first := c.start("")
 	raw, err := os.ReadFile(c.config)
@@ -120,9 +130,9 @@ func TestLoad(t *testing.T) {
 
 	m := &measured{ms: map[string][]float64{}, errors: map[string]int{}}
 	flow := func(n int) {
-		url, key := urls[n%2], c.tenants[n%len(c.tenants)].Keys[0].Key
+		url, key := urls[n%2], c.tenants[n%2].Keys[0].Key
 		// drama numbers the simulated operator has nothing special to say about: 000-199 and 700-999
-		i := n / len(c.tenants) % 500
+		i := n / 2 % 500
 		if i >= 200 {
 			i += 500
 		}
@@ -155,6 +165,10 @@ func TestLoad(t *testing.T) {
 	flows := int(duration.Seconds() * float64(rate) / 4)
 	every := duration / time.Duration(flows)
 	var wg sync.WaitGroup
+	if faulty {
+		besideURLs = urls
+		defer beside()()
+	}
 	began := time.Now()
 	for n := range flows {
 		time.Sleep(time.Until(began.Add(time.Duration(n) * every)))
