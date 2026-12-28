@@ -10,6 +10,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,24 +32,29 @@ var sessionTouch string
 //go:embed migrations/0003_keys.sql
 var keyRecords string
 
+//go:embed migrations/0004_mock_delivery.sql
+var mockDelivery string
+
 // migrations are applied in order, each once; the position is the version, from 1.
 var migrations = []string{Schema + `
 RESET ROLE;
 CREATE TABLE public.tg_schema_migrations (version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());
-`, sessionTouch, keyRecords}
+`, sessionTouch, keyRecords, mockDelivery}
 
 const (
 	AppLogin    = "telcoguard_app"
 	WorkerLogin = "telcoguard_worker"
 	ReaderLogin = "telcoguard_archiver" // reads the audit trail for export, nothing else
+	// DeliveryLogin is the simulated message adapter's: it may only add to the mock inbox.
+	DeliveryLogin = "telcoguard_delivery"
 )
 
 // Parse reads a connection URL and refuses a database that is not on this machine.
-func Parse(url string) (*pgxpool.Config, error) {
-	if url == "" {
+func Parse(conn string) (*pgxpool.Config, error) {
+	if conn == "" {
 		return nil, errors.New("TELCOGUARD_DATABASE_URL is not set")
 	}
-	cfg, err := pgxpool.ParseConfig(url)
+	cfg, err := pgxpool.ParseConfig(conn)
 	if err != nil {
 		return nil, errors.New("TELCOGUARD_DATABASE_URL is not a valid connection string")
 	}
@@ -71,6 +79,22 @@ func LoginPassword(admin *pgxpool.Config, role string) string {
 	m := hmac.New(sha256.New, []byte("telcoguard-login:"+admin.ConnConfig.Password))
 	m.Write([]byte(role))
 	return hex.EncodeToString(m.Sum(nil))
+}
+
+// DeliveryURL is the connection string of the mock inbox login, on the database admin names.
+func DeliveryURL(admin *pgxpool.Config) string {
+	u := url.URL{Scheme: "postgres", User: url.UserPassword(DeliveryLogin, LoginPassword(admin, DeliveryLogin)),
+		Path: "/" + admin.ConnConfig.Database}
+	q := url.Values{"sslmode": {"disable"}}
+	port := strconv.Itoa(int(admin.ConnConfig.Port))
+	if h := admin.ConnConfig.Host; strings.HasPrefix(h, "/") {
+		q.Set("host", h)
+		q.Set("port", port)
+	} else {
+		u.Host = net.JoinHostPort(h, port)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 // Migrate applies the schema once and makes sure the two login roles exist.
@@ -99,6 +123,7 @@ func Migrate(ctx context.Context, admin *pgxpool.Config) error {
 		{AppLogin, "tg_app", ""},
 		{WorkerLogin, "tg_worker", "ALTER ROLE " + WorkerLogin + " SET role = 'tg_worker';"},
 		{ReaderLogin, "tg_archiver", "ALTER ROLE " + ReaderLogin + " SET role = 'tg_archiver';"},
+		{DeliveryLogin, "tg_mock_delivery", ""},
 	} {
 		sql := fmt.Sprintf(`DO $$ BEGIN
   BEGIN CREATE ROLE %[1]s LOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END;

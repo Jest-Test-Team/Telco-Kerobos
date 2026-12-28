@@ -9,12 +9,18 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/config"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider/mock"
 )
 
 const demoBuild = false
 
 func testIDP(context.Context, *config.Config) error {
 	return errors.New("test-idp exists only in builds with -tags demo")
+}
+
+// inbox: builds without the demo tag have none.
+func inbox(context.Context, string) (mock.Delivery, func(), error) {
+	return mock.Discard, func() {}, nil
 }
 
 func demoSeed(context.Context, *config.Config, *pgxpool.Config) error {

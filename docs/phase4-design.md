@@ -13,7 +13,7 @@ No path, field, error code or evidence format changes.
 |---|---|---|---|
 | config `providers.*.address` | only `inproc` | `https://127.0.0.1:<port>`; `inproc` only in demo builds | whoever deploys |
 | config `providers.sms`, `.voice` | one provider | one, or a list in order of preference (the old form still loads) | whoever deploys |
-| config `adapter_tls_dir` | none | directory of the core's certificate and the CA certificate | whoever deploys |
+| config `adapter_tls_dir` | none | the directory `telcoguard certs` writes; the core reads only its `core/` part | whoever deploys |
 | config `trusted_proxies` | none | list of loopback CIDRs, default empty | whoever deploys; `web/` (frontend) sends `X-Forwarded-For` |
 | config `providers.tenant_share_percent` | none | the most of an adapter's slots one tenant holds, default 50 | whoever deploys |
 | adapter control (demo and test builds) | none | `adapter --control=127.0.0.1:<port>`: next faults and the list of requests received | `tests/` (qaqc) |

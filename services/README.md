@@ -39,6 +39,23 @@ The process refuses to start with `production: true`, `TELCOGUARD_PRODUCTION` or
 environment or provider mode other than `mock`, a provider address other than `inproc`, or a listen or database
 address that is not loopback, or when the global spend cap is lower than the tenants' caps together.
 
+## Adapters as processes of their own
+
+`config/demo.yaml` keeps the simulated providers inside the service (`inproc`, demo builds only).
+`config/demo-adapters.yaml` runs each as a process of its own, reached with mutual TLS on loopback:
+
+```sh
+go run -tags demo ./cmd/telcoguard certs --config config/demo-adapters.yaml        # once a year; demo-seed does it if there are none
+go run -tags demo ./cmd/telcoguard adapters --config config/demo-adapters.yaml &   # restarts an adapter that exits
+go run -tags demo ./cmd/telcoguard serve --config config/demo-adapters.yaml
+```
+
+Run `migrate` first: the message adapters log in with a role that can only add to the mock inbox. `adapters`
+derives that login from `TELCOGUARD_DATABASE_URL`; an adapter started by hand takes `TELCOGUARD_DELIVERY_URL`, and
+without it discards messages. The certificates are in `.local/certs`, one directory each, mode 0600; the CA key is
+not kept. **On one developer machine one user can read all of them:** keeping adapters apart needs separate users
+or containers, which this repository does not provide.
+
 ## Signing keys
 
 ```sh

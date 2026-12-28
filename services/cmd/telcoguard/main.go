@@ -3,6 +3,8 @@
 //	telcoguard migrate
 //	telcoguard demo-seed                      (builds with -tags demo only)
 //	telcoguard test-idp                       (builds with -tags demo only)
+//	telcoguard certs --config config/demo-adapters.yaml      (certificates of the core and the adapters)
+//	telcoguard adapters --config config/demo-adapters.yaml   (starts one "telcoguard adapter" each)
 //	telcoguard serve --config config/demo.yaml
 //	telcoguard audit-verify                   (export, then compare the audit trail with its archive)
 package main
@@ -45,10 +47,13 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: telcoguard migrate | demo-seed | test-idp | serve | audit-verify | keys [--config file]")
+		return errors.New("usage: telcoguard migrate | demo-seed | test-idp | serve | audit-verify | keys | certs | adapters [--config file], or adapter --id --listen --tls-dir")
 	}
-	if args[0] == "keys" {
+	switch args[0] {
+	case "keys":
 		return keyCommand(ctx, args[1:])
+	case "adapter": // reads no configuration file and no keys
+		return serveAdapter(ctx, args[1:])
 	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	path := fs.String("config", "config/demo.yaml", "deployment file")
@@ -65,8 +70,13 @@ func run(ctx context.Context, args []string) error {
 	if err := cfg.Allows(demoBuild); err != nil {
 		return err
 	}
-	if args[0] == "test-idp" {
+	switch args[0] {
+	case "test-idp":
 		return testIDP(ctx, cfg)
+	case "certs":
+		return makeCerts(cfg)
+	case "adapters":
+		return launch(ctx, cfg, *path)
 	}
 	admin, err := db.Parse(getenv("TELCOGUARD_DATABASE_URL"))
 	if err != nil {
@@ -113,7 +123,11 @@ func serve(ctx context.Context, cfg *config.Config, admin, archive *pgxpool.Conf
 	if err != nil {
 		return err
 	}
-	svc := app.Service(cfg, pools, ring, log)
+	svc, err := app.Service(cfg, pools, ring, log)
+	if err != nil {
+		return fmt.Errorf("refusing to start: %w", err)
+	}
+	app.CheckAdapters(ctx, svc.Providers, log)
 	store, err := audit.Open(ctx, archive)
 	if store == nil {
 		return err

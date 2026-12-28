@@ -10,6 +10,8 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -42,6 +44,9 @@ type Config struct {
 		SMS     Provider `yaml:"sms"`
 		Voice   Provider `yaml:"voice"`
 	} `yaml:"providers"`
+	// AdapterTLSDir is what `telcoguard certs` writes: the core reads only its core/ part, each adapter is handed
+	// only its own.
+	AdapterTLSDir string `yaml:"adapter_tls_dir"`
 	// without it there is no operator sign-in
 	OperatorSignIn *SignIn `yaml:"operator_sign_in"`
 	// TrustedProxies are the peers, as CIDRs, whose X-Forwarded-For names the caller. v1: loopback only.
@@ -71,10 +76,38 @@ func loopbackRange(cidr string) bool {
 	return p.Bits() == 128
 }
 
+// Inproc is the address of a simulated provider inside the core's own process, in demo builds only.
+const Inproc = "inproc"
+
+func (c *Config) providers() map[string]Provider {
+	return map[string]Provider{"network": c.Providers.Network, "sim_swap": c.Providers.SimSwap, "sms": c.Providers.SMS,
+		"voice": c.Providers.Voice}
+}
+
+// Adapter is one adapter process of the deployment.
+type Adapter struct{ ID, Listen string }
+
+// Adapters is every adapter that is a process of its own, once each, in the order of their names.
+func (c *Config) Adapters() []Adapter {
+	var out []Adapter
+	for _, p := range c.providers() {
+		if u, err := url.Parse(p.Address); err == nil && p.Address != Inproc {
+			out = append(out, Adapter{p.ID, u.Host})
+		}
+	}
+	slices.SortFunc(out, func(a, b Adapter) int { return strings.Compare(a.ID, b.ID) })
+	return slices.Compact(out)
+}
+
 // Allows refuses, at startup, what a build without the demo tag must not run with.
 func (c *Config) Allows(demoBuild bool) error {
 	if !demoBuild && c.OperatorSignIn != nil && c.OperatorSignIn.TestProvider {
 		return errors.New("refusing to start: the test OpenID provider exists only in demo builds")
+	}
+	for _, p := range c.providers() {
+		if !demoBuild && p.Address == Inproc {
+			return errors.New("refusing to start: a provider inside this process (inproc) exists only in demo builds")
+		}
 	}
 	return nil
 }
@@ -159,25 +192,40 @@ func (c *Config) check(getenv func(string) string) error {
 	if c.KeysDir == "" {
 		return errors.New("keys_dir is empty")
 	}
-	for name, p := range map[string]Provider{"network": c.Providers.Network, "sim_swap": c.Providers.SimSwap,
-		"sms": c.Providers.SMS, "voice": c.Providers.Voice} {
+	addresses, ids := map[string]string{}, map[string]string{}
+	for name, p := range c.providers() {
 		if p.Mode != "mock" {
 			return fmt.Errorf("provider %s: mode %q is a live provider setting; only \"mock\" is allowed", name, p.Mode)
 		}
-		if !strings.HasPrefix(p.ID, "mock-") {
+		if !idR.MatchString(p.ID) {
 			return fmt.Errorf("provider %s: id %q is not a simulated provider", name, p.ID)
 		}
-		if p.Address == "inproc" {
+		if other, ok := addresses[p.ID]; ok && other != p.Address {
+			return fmt.Errorf("provider %s: adapter %s has two addresses", name, p.ID)
+		}
+		addresses[p.ID] = p.Address
+		if p.Address == Inproc {
 			continue
 		}
 		a, err := url.Parse(p.Address)
 		if err != nil || a.Hostname() == "" || !loopbackHost(a.Hostname()) {
 			return fmt.Errorf("provider %s: address is not loopback", name)
 		}
-		return fmt.Errorf("provider %s: this build has only \"inproc\" simulated providers", name)
+		if a.Scheme != "https" || a.Port() == "" || a.Path != "" || a.RawQuery != "" || a.Fragment != "" || a.User != nil {
+			return fmt.Errorf("provider %s: the address must be \"inproc\" or https://127.0.0.1:<port>", name)
+		}
+		if other, ok := ids[a.Host]; ok && other != p.ID {
+			return fmt.Errorf("provider %s: adapters %s and %s share an address", name, p.ID, other)
+		}
+		ids[a.Host] = p.ID
+		if c.AdapterTLSDir == "" {
+			return errors.New("adapter_tls_dir is empty")
+		}
 	}
 	return nil
 }
+
+var idR = regexp.MustCompile(`^mock-[a-z0-9-]{1,40}$`)
 
 // Loopback accepts host:port only when the host is a loopback address.
 func Loopback(hostport string) error {

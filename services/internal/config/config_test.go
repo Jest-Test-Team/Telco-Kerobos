@@ -23,7 +23,7 @@ func TestDemoConfigStartsAndUnsafeSettingsAreRefused(t *testing.T) {
 		{"credential key", "address: inproc }\n  voice", "address: inproc, api_key: x }\n  voice", "field api_key"},
 		{"remote provider", "id: mock-voice,  mode: mock, address: inproc", "id: mock-voice,  mode: mock, address: \"https://api.example.com\"", "not loopback"},
 		{"private provider", "id: mock-voice,  mode: mock, address: inproc", "id: mock-voice,  mode: mock, address: \"http://10.0.0.5:80\"", "not loopback"},
-		{"loopback http provider", "id: mock-voice,  mode: mock, address: inproc", "id: mock-voice,  mode: mock, address: \"http://127.0.0.1:9\"", "only \"inproc\""},
+		{"loopback http provider", "id: mock-voice,  mode: mock, address: inproc", "id: mock-voice,  mode: mock, address: \"http://127.0.0.1:9\"", "or https://"},
 		{"all interfaces", "listen: 127.0.0.1:8080", "listen: 0.0.0.0:8080", "not loopback"},
 		{"empty host", "listen: 127.0.0.1:8080", "listen: \":8080\"", "not loopback"},
 		{"public address", "listen: 127.0.0.1:8080", "listen: 192.0.2.10:8080", "not loopback"},
@@ -64,6 +64,51 @@ func TestTrustedProxiesMustBeLoopback(t *testing.T) {
 			func(string) string { return "" })
 		if (err == nil) != ok {
 			t.Errorf("%s: %v", cidr, err)
+		}
+	}
+}
+
+func TestAdapterProcesses(t *testing.T) {
+	raw, err := os.ReadFile("../../config/demo-adapters.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	none := func(string) string { return "" }
+	c, err := Parse(raw, none)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Adapters(); len(got) != 3 || got[0] != (Adapter{"mock-camara", "127.0.0.1:8091"}) {
+		t.Error(got)
+	}
+	if err := c.Allows(true); err != nil {
+		t.Error(err)
+	}
+	plain, err := os.ReadFile("../../config/demo.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inproc, err := Parse(plain, none)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inproc.OperatorSignIn = nil
+	if err := inproc.Allows(false); err == nil || !strings.Contains(err.Error(), "inproc") {
+		t.Error("a build without the demo tag runs providers inside itself:", err)
+	}
+	for name, change := range map[string][2]string{
+		"another machine":  {"https://127.0.0.1:8092", "https://192.0.2.1:8092"},
+		"a name":           {"https://127.0.0.1:8092", "https://example.invalid:8092"},
+		"without TLS":      {"https://127.0.0.1:8092", "http://127.0.0.1:8092"},
+		"without a port":   {"https://127.0.0.1:8092", "https://127.0.0.1"},
+		"with a path":      {"https://127.0.0.1:8092", "https://127.0.0.1:8092/v1"},
+		"a shared address": {"https://127.0.0.1:8092", "https://127.0.0.1:8093"},
+		"two addresses":    {"https://127.0.0.1:8091", "https://127.0.0.1:8094"},
+		"no certificates":  {"adapter_tls_dir: .local/certs", ""},
+		"a path for an id": {"id: mock-sms,", "id: mock-../x,"},
+	} {
+		if _, err := Parse([]byte(strings.Replace(string(raw), change[0], change[1], 1)), none); err == nil {
+			t.Error("accepted: " + name)
 		}
 	}
 }
