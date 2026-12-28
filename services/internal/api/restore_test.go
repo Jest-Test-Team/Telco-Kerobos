@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -242,5 +243,46 @@ func TestARepairClosesWhatABackupMayHaveBroughtBack(t *testing.T) {
 				t.Fatalf("%+v", after)
 			}
 		})
+	}
+}
+
+// A backup may be older than a block or than the use of a token: after a restore no verification that had ended well
+// gives evidence, and a token from before fails the online check.
+func TestARestoreBlocksEvidence(t *testing.T) {
+	t.Parallel()
+	e := testenv.New(t)
+	dir := t.TempDir()
+	step(e, dir)
+	approved := e.Queue("", phone(1), nil)
+	if r := e.SignIn("a-reviewer-1").Decide(approved, "approve", 1, nil); r.Status != 200 {
+		t.Fatalf("%s", r.Raw)
+	}
+	verified := e.Verified(phone(2))
+	tokens := map[string]any{}
+	for _, id := range []string{approved, verified} {
+		r := e.Issue(id, testenv.Nonce)
+		if r.Status != 201 {
+			t.Fatalf("%s", r.Raw)
+		}
+		tokens[id] = r.Body["evidence"]
+	}
+	mark, err := counters.ReadMark(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := counters.WriteMark(dir, counters.Mark{Epoch: mark.Epoch, N: mark.N + 100}); err != nil {
+		t.Fatal(err)
+	}
+	if s := step(e, dir); s.Detected != "restored" {
+		t.Fatalf("%+v", s)
+	}
+	for id, token := range tokens {
+		if r := e.Issue(id, testenv.Nonce); r.Status != 409 || r.String("code") != "evidence_blocked" {
+			t.Errorf("issue after a restore: %d %s", r.Status, r.Raw)
+		}
+		r := e.Verify(testenv.VerifyBody(token))
+		if r.Status != 200 || r.Body["valid"] != false || !strings.Contains(string(r.Raw), "evidence_blocked") {
+			t.Errorf("online verify after a restore: %d %s", r.Status, r.Raw)
+		}
 	}
 }

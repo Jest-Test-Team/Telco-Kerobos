@@ -42,7 +42,7 @@ $$;
 
 -- One step of a copy's counter loop. p_epoch and p_n are the mark kept outside the database, read before this call
 -- and under its lock. A database behind the mark, or a missing marker, is detected here once: the markers are put
--- back, sending is held, operators are signed out and unfinished verifications closed. p_unknown ("counters resume"
+-- back, sending is held, operators are signed out, unfinished verifications closed and evidence blocked. p_unknown ("counters resume"
 -- only) says that the mark or the state row was lost, so nobody knows how new the database is: that is detected too.
 CREATE FUNCTION counter_tick(p_epoch bigint, p_n bigint, p_unknown boolean DEFAULT false)
 RETURNS TABLE (epoch bigint, n bigint, detected text, hold_until timestamptz, cause text)
@@ -79,6 +79,11 @@ BEGIN
         WHERE tenant_id = r.tenant_id AND verification_id = r.verification_id AND expires_at > clock();
       PERFORM expire_review(r.tenant_id, r.verification_id);
     END LOOP;
+    -- A verification that ended before the backup may have been blocked, or its evidence used, since: no more evidence
+    -- for it, and none already out passes the online check, as after a later SIM swap.
+    UPDATE verifications v SET evidence_blocked_at = coalesce(v.evidence_blocked_at, clock()), collect_by = NULL
+      WHERE v.collect_by > clock() OR EXISTS (SELECT 1 FROM evidence_issues e WHERE e.tenant_id = v.tenant_id
+        AND e.verification_id = v.verification_id AND e.expires_at > clock());
     INSERT INTO audit_events (tenant_id, actor_type, actor_id, action, target_id)
       VALUES ('*', 'system', 'counters', 'counters.hold', why);
   END IF;

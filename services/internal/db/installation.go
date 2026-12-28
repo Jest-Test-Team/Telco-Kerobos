@@ -65,17 +65,23 @@ func Revoked(ctx context.Context, admin *pgxpool.Config) (ids []string, err erro
 	return ids, err
 }
 
-// RecordKeyChange writes the audit event of a key command, and the revocation itself for keys.revoke.
-func RecordKeyChange(ctx context.Context, admin *pgxpool.Config, action, keySet string) error {
+// RecordKeyChange writes the audit event of a key command, and the revocation itself for keys.revoke. A change is
+// named by id: recording it again, as after a lost answer of the commit, adds nothing.
+func RecordKeyChange(ctx context.Context, admin *pgxpool.Config, id, action, keySet string, changed time.Time) error {
 	return asAdmin(ctx, admin, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('telcoguard-key-record'))"); err != nil {
+			return err
+		}
 		if action == "keys.revoke" {
 			if _, err := tx.Exec(ctx, "INSERT INTO tg.revoked_key_sets (key_set) VALUES ($1) ON CONFLICT DO NOTHING",
 				keySet); err != nil {
 				return err
 			}
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO tg.audit_events (tenant_id, actor_type, actor_id, action, target_id)
-			VALUES ('*','admin',session_user,$1,$2)`, action, keySet)
+		_, err := tx.Exec(ctx, `INSERT INTO tg.audit_events (tenant_id, actor_type, actor_id, action, target_id, detail)
+			SELECT '*','admin',session_user,$1,$2,jsonb_build_object('change_id', $3::text, 'changed_at', $4::timestamptz)
+			WHERE NOT EXISTS (SELECT 1 FROM tg.audit_events WHERE tenant_id='*' AND target_id=$2
+			                  AND detail->>'change_id' = $3)`, action, keySet, id, changed.UTC())
 		return err
 	})
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -50,7 +51,7 @@ func ring(ctx context.Context, cfg *config.Config, admin *pgxpool.Config) (*keys
 }
 
 const keysUsage = "usage: telcoguard keys list | new | activate [--emergency] <tg_ks> | retire <tg_ks> | " +
-	"revoke <tg_ks> | prune [--config file]"
+	"revoke <tg_ks> | prune | record [--config file]"
 
 func keyCommand(ctx context.Context, args []string) error {
 	usage := exit{2, errors.New(keysUsage)}
@@ -73,7 +74,7 @@ func keyCommand(ctx context.Context, args []string) error {
 	}
 	needsID := command == "activate" || command == "retire" || command == "revoke"
 	switch command {
-	case "list", "new", "prune", "activate", "retire", "revoke":
+	case "list", "new", "prune", "activate", "retire", "revoke", "record":
 		if needsID != (id != "") || *emergency && command != "activate" {
 			return usage
 		}
@@ -116,7 +117,18 @@ func keyCommand(ctx context.Context, args []string) error {
 			fmt.Printf("%s %-8s published %s retired %s revoked %s (state from the %s)\n", k.ID, status,
 				day(k.PublishedAt), day(k.RetiredAt), day(k.RevokedAt), from)
 		}
+		if left, err := keys.Unrecorded(cfg.KeysDir); err == nil && len(left) > 0 {
+			fmt.Printf("%d change(s) NOT recorded in the database: run \"telcoguard keys record --config %s\"\n",
+				len(left), *path)
+		}
 		return nil
+	}
+	// what an earlier command could not record goes first; a command goes on without the database
+	if dbErr == nil {
+		_ = recordKeyChanges(ctx, cfg.KeysDir, admin)
+	}
+	if command == "record" {
+		return unrecorded(ctx, cfg.KeysDir, admin, dbErr, *path)
 	}
 	change, err := keys.Manage(cfg.KeysDir, command, id, *emergency, commandClock(), revoked)
 	var left *keys.NotDeleted
@@ -128,23 +140,56 @@ func keyCommand(ctx context.Context, args []string) error {
 	}
 	// the change is made: it is shown and recorded before anything that went wrong afterwards
 	fmt.Println(change.Note)
-	var unrecorded error
-	if change.Action != "" {
-		admin, err := db.Parse(getenv("TELCOGUARD_DATABASE_URL"))
-		if err == nil {
-			err = db.RecordKeyChange(ctx, admin, change.Action, change.KeySet)
-		}
-		if err != nil {
-			unrecorded = fmt.Errorf("the change is in keys.json but was NOT recorded in the database (%s); "+
-				"run the command again when the database is up (%s)", db.Safe(err), change.Action)
-		}
-	}
+	notRecorded := unrecorded(ctx, cfg.KeysDir, admin, dbErr, *path)
 	var kept error
 	if left != nil {
 		kept = fmt.Errorf("the change is in keys.json, but %w; delete that file by hand: it may hold private keys", left)
 	}
-	if err := errors.Join(unrecorded, kept); err != nil {
+	if err := errors.Join(notRecorded, kept); err != nil {
 		return exit{3, err}
 	}
 	return nil
+}
+
+// recordKeyChanges writes to the database, oldest first, what keys.json says it does not have yet.
+func recordKeyChanges(ctx context.Context, dir string, admin *pgxpool.Config) error {
+	left, err := keys.Unrecorded(dir)
+	if err != nil {
+		return err
+	}
+	for _, p := range left {
+		if err := db.RecordKeyChange(ctx, admin, p.ID, p.Action, p.KeySet, time.Unix(p.ChangedAt, 0)); err != nil {
+			return errors.New(db.Safe(err))
+		}
+		recorded()
+		if err := keys.Recorded(dir, p.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// unrecorded tries once more and says what is still missing, with exit 3.
+func unrecorded(ctx context.Context, dir string, admin *pgxpool.Config, dbErr error, path string) error {
+	err := dbErr
+	if err == nil {
+		err = recordKeyChanges(ctx, dir, admin)
+	}
+	left, readErr := keys.Unrecorded(dir)
+	if readErr != nil {
+		return exit{3, readErr}
+	}
+	if len(left) == 0 {
+		return nil
+	}
+	var actions []string
+	for _, p := range left {
+		actions = append(actions, p.Action+" "+p.KeySet)
+	}
+	why := "the database was not reached"
+	if err != nil && dbErr == nil {
+		why = err.Error()
+	}
+	return exit{3, fmt.Errorf("the change is in keys.json but was NOT recorded in the database (%s: %s); when the "+
+		"database is up, run: telcoguard keys record --config %s", why, strings.Join(actions, ", "), path)}
 }

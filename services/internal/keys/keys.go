@@ -51,6 +51,8 @@ type privateKeys struct {
 type stored struct {
 	Master []byte      `json:"master"`
 	Sets   []storedSet `json:"key_sets"`
+	// changes the database does not have yet: written with the change itself, taken out once it has them
+	Unrecorded []Pending `json:"unrecorded,omitempty"`
 }
 
 // publicSet is a key set as read: what is published, and the private keys where the file holds them inline.

@@ -4,6 +4,7 @@ package main
 
 import (
 	"os"
+	"syscall"
 	"time"
 )
 
@@ -13,4 +14,12 @@ func commandClock() time.Time {
 		return t
 	}
 	return time.Now()
+}
+
+// recorded kills the process where TELCOGUARD_CRASH_AT says, as a lost answer of the commit would look.
+func recorded() {
+	if os.Getenv("TELCOGUARD_CRASH_AT") == "keys.recorded" {
+		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+		select {}
+	}
 }

@@ -216,10 +216,15 @@ longer signs, still verifies, published at least 30 days), `revoked` (verifies n
 | `retired` | refused (no private key) | refused | no change | yes | removed after 30 days |
 | `revoked` (final) | refused | refused | refused | no change, records again | never |
 
+**Recording.** A command writes its change to `keys.json` together with an entry, with an id of its own, under
+`unrecorded`, and takes the entry out once the database has the audit event (and the revocation). Every changing command
+first records what is left; `keys record` does only that, and is what the exit 3 message names; `keys list` shows that
+something is left. Recording one id twice gives one event. `retire` changes nothing in any state of the table, so it
+never ends with exit 3 for a change of its own.
+
 `new` publishes a `next` set; `activate` also retires the old `active` set in the same write; `list` reads only. Only
 a command that changes something converts an old `keys.json`. Exit codes: 0 done; 1 refused or failed, nothing
-changed; 2 wrong usage; 3 done in the file but not recorded in the database ("run the command again": repeating it
-records it). The 24 h and 30 day rules take a test clock in test builds only. Each change takes a file lock and
+changed; 2 wrong usage; 3 done in the file but not recorded in the database ("telcoguard keys record", see below). The 24 h and 30 day rules take a test clock in test builds only. Each change takes a file lock and
 renames a new file into place.
 Revoking the active set leaves nothing that signs, and the command's output says to run `activate --emergency`, which
 skips the 24 h: verifiers fetch again on an unknown set.
@@ -305,8 +310,11 @@ back an older idempotency table, so a repeated request could send again: the hol
 **On detection,** once: markers are put back, the cause is stored, `hold_until` = now + 24 h, the database's epoch is
 raised above the mark's and written to it with the restored number, **all operator sessions end and unfinished
 verifications are closed**, and an audit event is written. `reserve_spend` answers as for the kill switch while the
-hold runs, also to old copies: `503 service_unavailable` with no `Retry-After`. Evidence lives at most 120 s, so
-older evidence is over by itself.
+hold runs, also to old copies: `503 service_unavailable` with no `Retry-After`. A verification that ended well before the
+backup could give evidence again until `collect_by` (5 to 30 minutes), although it was blocked or its evidence used
+after the backup. So the detection also sets `evidence_blocked_at` and clears `collect_by` wherever evidence could
+still be asked for or is still valid, as a later SIM swap does: asking answers `evidence_blocked`, and so does the
+online check of a token issued before the backup. Offline, such a token lasts at most its 120 s.
 
 **As built.** Each tick is one call of `tg.counter_tick` with the mark read under the lock, so comparing, detecting
 and raising are one transaction. Closing includes pending review cases, which expire as if their time had run out, so

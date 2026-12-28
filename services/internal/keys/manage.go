@@ -4,6 +4,8 @@ package keys
 // into place and then deletes the private files of sets that may not sign again.
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +22,52 @@ const (
 	publishFirst = 24 * time.Hour      // a set is published this long before it signs
 	keepRetired  = 30 * 24 * time.Hour // and stays published this long after it last could
 )
+
+// Pending is a change that still has to be recorded in the database. ID makes recording it twice the same as once.
+type Pending struct {
+	ID        string `json:"id"`
+	Action    string `json:"action"`
+	KeySet    string `json:"tg_ks"`
+	ChangedAt int64  `json:"changed_at"`
+}
+
+// Unrecorded lists the changes the database does not have yet, oldest first.
+func Unrecorded(dir string) ([]Pending, error) {
+	s, _, err := read(dir)
+	return s.Unrecorded, err
+}
+
+// Recorded takes a change out of the list, after the database has it.
+func Recorded(dir, id string) error {
+	unlock, err := lockDir(dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	s, _, err := read(dir)
+	if err != nil {
+		return err
+	}
+	n := len(s.Unrecorded)
+	s.Unrecorded = slices.DeleteFunc(s.Unrecorded, func(p Pending) bool { return p.ID == id })
+	if len(s.Unrecorded) == n {
+		return nil
+	}
+	return save(dir, &s)
+}
+
+// lockDir keeps key commands from changing keys.json at the same time.
+func lockDir(dir string) (unlock func(), err error) {
+	lock, err := os.OpenFile(filepath.Join(dir, "keys.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	return func() { lock.Close() }, nil // closing releases the lock
+}
 
 // Info is one key set as a command shows it.
 type Info struct {
@@ -80,14 +128,11 @@ func Manage(dir, command, id string, emergency bool, now time.Time, revoked []st
 	if _, err := os.Stat(filepath.Join(dir, "keys.json")); err != nil {
 		return none, err
 	}
-	lock, err := os.OpenFile(filepath.Join(dir, "keys.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	unlock, err := lockDir(dir)
 	if err != nil {
 		return none, err
 	}
-	defer lock.Close() // releases the lock
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return none, err
-	}
+	defer unlock()
 	s, _, err := read(dir)
 	if err != nil {
 		return none, err
@@ -97,6 +142,12 @@ func Manage(dir, command, id string, emergency bool, now time.Time, revoked []st
 	change, write, err := apply(&s, command, id, emergency, now)
 	if err != nil {
 		return none, err
+	}
+	if change.Action != "" { // in the same write as the change
+		id := make([]byte, 16)
+		rand.Read(id)
+		s.Unrecorded = append(s.Unrecorded, Pending{hex.EncodeToString(id), change.Action, change.KeySet, now.Unix()})
+		write = true
 	}
 	if write || marked {
 		if err := save(dir, &s); err != nil {

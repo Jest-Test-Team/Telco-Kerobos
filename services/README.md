@@ -86,6 +86,7 @@ go run -tags demo ./cmd/telcoguard keys list
 go run -tags demo ./cmd/telcoguard keys new                 # publishes a "next" set
 go run -tags demo ./cmd/telcoguard keys activate <tg_ks>    # 24 h later; retires the old set
 go run -tags demo ./cmd/telcoguard keys revoke <tg_ks>      # at once, in every running copy
+go run -tags demo ./cmd/telcoguard keys record              # after exit 3: records what the database missed
 ```
 
 Running copies read `keys.json` at every use, so no restart is needed. **Revoking the active set leaves nothing that
@@ -103,7 +104,9 @@ A restored database has forgotten what was sent, so its limits and spend caps wo
 idempotency table would let a repeated request send again. Every copy therefore raises a number in the database each
 second and keeps the newest in `counter-mark` beside the keys, outside the database. When the database is behind the
 mark, or a counter table was emptied, **sending is held for 24 h** (503 `service_unavailable`), operators are signed
-out, and unfinished verifications and review cases are closed. The same is true for a copy that is still running.
+out, unfinished verifications and review cases are closed, and evidence is blocked: no new evidence for a
+verification that had ended well before, and evidence already out fails the online check (offline it lasts at most its
+120 s). The same is true for a copy that is still running.
 
 1. Stop every copy of the service.
 2. Restore the database. Do not restore or delete `counter-mark`.

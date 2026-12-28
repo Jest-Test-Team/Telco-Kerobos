@@ -4,6 +4,7 @@ package processes_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -228,5 +229,91 @@ func TestKeyCommandThatCannotDelete(t *testing.T) {
 	down := "postgres://postgres@127.0.0.1:1/telcoguard?sslmode=disable"
 	if out, _ := c.keys(down, "list"); !strings.Contains(out, "NOT asked") {
 		t.Error(out)
+	}
+}
+
+// A change the database missed is kept in keys.json and recorded later, exactly once.
+func TestAKeyChangeIsRecordedOnce(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	c.start("").stop() // makes the key file
+	const down = "postgres://postgres@127.0.0.1:1/telcoguard?sslmode=disable"
+	events := func(action, set string) string {
+		return c.one("SELECT count(*)::text FROM tg.audit_events WHERE action=$1 AND target_id=$2", action, set)
+	}
+	list, _ := c.keys(c.db, "list")
+	old := first(list)
+	// away: a command with the database gone; it must say how to record it, and nothing must be recorded yet
+	away := func(args ...string) string {
+		t.Helper()
+		out, code := c.keys(down, args...)
+		if code != 3 || !strings.Contains(out, "telcoguard keys record") {
+			t.Fatal(args, code, out)
+		}
+		if list, _ := c.keys(c.db, "list"); !strings.Contains(list, "NOT recorded") {
+			t.Fatal(list)
+		}
+		return out
+	}
+	// later is how it gets recorded: "keys record", or any other changing command (here one that changes nothing)
+	for name, later := range map[string][]string{"record": {"record"}, "the next command": {"prune"}} {
+		out, code := c.keys(c.db, "new")
+		if code != 0 {
+			t.Fatal(out)
+		}
+		spare := first(out)
+		record := func(action, set string, want int) {
+			t.Helper()
+			if got := events(action, set); got != fmt.Sprint(want-1) {
+				t.Fatal(name, action, "before:", got)
+			}
+			for range 2 {
+				if out, code := c.keys(c.db, later...); code != 0 {
+					t.Fatal(name, out)
+				}
+			}
+			if got := events(action, set); got != fmt.Sprint(want) {
+				t.Fatal(name, action, "after:", got)
+			}
+		}
+		next := first(away("new"))
+		record("keys.new", next, 1)
+		away("activate", "--emergency", next)
+		record("keys.activate", next, 1)
+		away("revoke", spare)
+		record("keys.revoke", spare, 1)
+		if got := c.one("SELECT count(*)::text FROM tg.revoked_key_sets WHERE key_set=$1", spare); got != "1" {
+			t.Fatal(name, "revocation", got)
+		}
+	}
+	// retire changes nothing in any state, so it has nothing of its own to record; it still records what is left
+	out, code := c.keys(c.db, "new")
+	if code != 0 {
+		t.Fatal(out)
+	}
+	last := first(away("new"))
+	if out, code := c.keys(c.db, "retire", old); code != 0 || events("keys.new", last) != "1" {
+		t.Fatal(code, out)
+	}
+
+	// the database has the change and the answer of the commit is lost: still one event
+	cmd := exec.CommandContext(t.Context(), binary.path, "keys", "new", "--config", c.config)
+	cmd.Env = append(os.Environ(), "TELCOGUARD_DATABASE_URL="+c.db, "TELCOGUARD_CRASH_AT=keys.recorded")
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("not killed: %s", out)
+	}
+	list, _ = c.keys(c.db, "list")
+	if !strings.Contains(list, "1 change(s) NOT recorded") {
+		t.Fatal(list)
+	}
+	if out, code := c.keys(c.db, "record"); code != 0 {
+		t.Fatal(out)
+	}
+	if got := c.one(`SELECT count(*)::text FROM (SELECT detail->>'change_id' FROM tg.audit_events
+		WHERE action LIKE 'keys.%' GROUP BY 1 HAVING count(*) > 1) x`); got != "0" {
+		t.Fatal("recorded twice:", got)
+	}
+	if list, _ = c.keys(c.db, "list"); strings.Contains(list, "NOT recorded") {
+		t.Fatal(list)
 	}
 }
