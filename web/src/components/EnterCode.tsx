@@ -54,6 +54,11 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
     })
   }, [now, serverNow, allEnds, codeExpired, view.expires_at, code.expires_at, receive])
 
+  // "The current code still works" stops being true when that code expires.
+  useEffect(() => {
+    if (codeExpired) setMessage((shown) => (shown?.key === 'cantResend' ? null : shown))
+  }, [codeExpired])
+
   const limited = (problem: Problem) => {
     if (problem.code !== 'rate_limited' || !problem.retry_after_seconds) return false
     setPause({ scope: problem.limit_scope ?? 'ip', until: Date.now() + problem.retry_after_seconds * 1000 })
@@ -163,6 +168,7 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
             <ErrorText id="code-message">
               {shownError.key === 'incorrect' ? t('code.incorrect', { count: shownError.count })
                 : shownError.key === 'outcomeUnknown' && noSends ? t('code.outcomeUnknownNoMore')
+                : shownError.key === 'cantResend' && codeExpired ? t('fallback.cantSend')
                 : t(`code.${shownError.key}`)}
             </ErrorText>
           )}

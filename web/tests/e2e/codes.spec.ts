@@ -7,7 +7,7 @@ import {
 const W = {
   en: {
     sending: 'Sending…', noSms: "We can't send texts right now", noVoice: "We can't make calls right now",
-    wrong: 'Something went wrong. Try again', sentTo: 'Sent to', calling: "We're calling", expiresIn: /Code expires in \d:\d\d/,
+    wrong: 'Something went wrong. Try again', cantSend: "We can't send a code right now. Try again later", sentTo: 'Sent to', calling: "We're calling", expiresIn: /Code expires in \d:\d\d/,
     verificationEnds: /This verification ends in \d:\d\d/, resendWait: /Send a new code \(available in 0:\d\d\)/,
     resend: 'Send a new code', recall: 'Call me again', unknownDelivery: 'We may not have reached your phone',
     text: 'Text message', call: 'Phone call', replaced: 'Replaced', empty: 'No simulated message arrived',
@@ -24,7 +24,7 @@ const W = {
   },
   'zh-Hant-TW': {
     sending: '傳送中…', noSms: '目前無法傳送簡訊', noVoice: '目前無法撥打電話',
-    wrong: '發生錯誤，請重試', sentTo: '已傳送至', calling: '我們正在撥打', expiresIn: /驗證碼將於 \d:\d\d 後過期/,
+    wrong: '發生錯誤，請重試', cantSend: '目前無法傳送驗證碼，請稍後再試', sentTo: '已傳送至', calling: '我們正在撥打', expiresIn: /驗證碼將於 \d:\d\d 後過期/,
     verificationEnds: /此驗證流程將於 \d:\d\d 後結束/, resendWait: /重新傳送驗證碼（0:\d\d 後可用）/,
     resend: '重新傳送驗證碼', recall: '重新來電', unknownDelivery: '可能未能送達您的手機',
     text: '簡訊', call: '語音來電', replaced: '已由新驗證碼取代', empty: '沒有收到模擬訊息',
@@ -91,12 +91,24 @@ for (const locale of LOCALES) {
       await control('fault', { operation: 'code', reply: problemReply(503, 'service_unavailable') })
       await start(page, locale, 'network_unavailable')
       await button(page, t.sms).click()
-      await expect(page.getByText(w.wrong)).toBeVisible()
+      await expect(page.getByText(w.cantSend, { exact: true })).toBeVisible()
+      await expect(page.getByText(w.wrong)).toHaveCount(0)
       await checkScreen(page, locale)
       await context.setOffline(true)
       await button(page, t.voice).click()
       await expect(page.getByText(w.wrong)).toBeVisible()
       await context.setOffline(false)
+    })
+
+    test('S3 by voice, a long sending pause: the same words, and nothing repeats by itself', async ({ page }) => {
+      await page.clock.install()
+      await control('fault', { operation: 'code', reply: problemReply(503, 'service_unavailable'), times: 5 })
+      await start(page, locale, 'network_unavailable')
+      await button(page, t.voice).click()
+      await expect(page.getByText(w.cantSend, { exact: true })).toBeVisible()
+      await page.clock.fastForward(120_000)
+      await expect(button(page, t.sms)).toBeEnabled()
+      expect((await control('log')).filter((r: any) => r.operation === 'code')).toHaveLength(1)
     })
 
     test('S3 code no longer allowed: moves to the result', async ({ page }) => {
@@ -248,6 +260,27 @@ for (const locale of LOCALES) {
       await control('fault', { operation: 'otp', reply: problemReply(429, 'rate_limited', { limit_scope: 'ip', retry_after_seconds: 600 }) })
       await enter(page, locale, await inboxCode(page))
       await expect(page.getByText(w.ip)).toBeVisible()
+      await checkScreen(page, locale)
+    })
+
+    test('S4 a resend that failed says the code still works, only until that code has expired', async ({ page }) => {
+      await page.clock.install()
+      await toCode(page, locale, 'network_unavailable')
+      await control('advance', { seconds: 61 }) // past the wait between sends
+      await page.clock.fastForward(61_000)
+      await control('fault', { operation: 'code', reply: problemReply(503, 'service_unavailable'), times: 2 })
+      await button(page, w.resend).click()
+      await expect(page.getByText(w.cantResend)).toBeVisible()
+      await control('advance', { seconds: 240 })
+      await page.clock.fastForward(240_000)
+      await expect(page.getByText(w.expired)).toBeVisible()
+      await expect(page.getByText(w.cantResend)).toHaveCount(0)
+      await checkScreen(page, locale)
+      // Asked again with the code expired: an answer, without a word about that code still working.
+      await button(page, w.resend).click()
+      await expect(page.getByText(w.cantSend, { exact: true })).toBeVisible()
+      await expect(page.getByText(w.cantResend)).toHaveCount(0)
+      await expect(page.getByText(w.expired)).toBeVisible()
       await checkScreen(page, locale)
     })
 

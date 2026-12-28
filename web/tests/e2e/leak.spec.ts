@@ -53,7 +53,7 @@ for (const locale of LOCALES) {
     await button(page, t.continue).click()
     await broken('code')
     await button(page, t.sms).click()
-    await normal(words.fallback.failed)
+    await normal(words.fallback.cantSend)
 
     await broken('inbox')
     await button(page, t.sms).click()

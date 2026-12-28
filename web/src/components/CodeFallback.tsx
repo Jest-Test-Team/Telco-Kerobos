@@ -14,7 +14,7 @@ export function CodeFallback({ snapshot, receive, restart }: StepProps) {
   const now = useNow()
   const pauseText = usePauseText()
   const [busy, setBusy] = useState<Channel | null>(null)
-  const [error, setError] = useState<'noSms' | 'noVoice' | 'failed' | null>(null)
+  const [error, setError] = useState<'noSms' | 'noVoice' | 'cantSend' | 'failed' | null>(null)
   const [pause, setPause] = useState<Pause | null>(null)
   const { view } = snapshot
   const waiting = pause !== null && pause.until > now
@@ -30,6 +30,8 @@ export function CodeFallback({ snapshot, receive, restart }: StepProps) {
       if (problem?.code === 'rate_limited' && problem.retry_after_seconds) {
         setPause({ scope: problem.limit_scope ?? 'ip', until: Date.now() + problem.retry_after_seconds * 1000 })
       } else if (problem?.code === 'provider_unavailable') setError(channel === 'sms' ? 'noSms' : 'noVoice')
+      // Sending may be held for up to 24 hours, so this does not suggest pressing again now.
+      else if (problem?.code === 'service_unavailable') setError('cantSend')
       else if (problem && ['invalid_state', 'verification_expired', 'attempts_exhausted', 'send_limit_reached'].includes(problem.code)) {
         receive(await api('GET'))
       } else setError('failed')
