@@ -3,13 +3,15 @@
 import { useLocale, useTranslations } from 'next-intl'
 import { useEffect, useRef, useState } from 'react'
 import { api, newId } from '@/lib/api'
-import { countdown, useNow, usePauseText, type Pause } from '@/lib/time'
+import { countdown, jumped, moment, pauseFor, pauseLeft, since, useNow, usePauseText, type Moment, type Pause } from '@/lib/time'
 import type { Channel, Problem } from '@/shared/types'
 import { SimulatedInbox } from './SimulatedInbox'
 import type { StepProps } from './VerifyFlow'
 import { ErrorText, Heading, Live, Masked } from './ui'
 
 const ASK_AGAIN_MS = 2000
+/** After a read of our own fails without a Retry-After: 2, 4, 8, 16, then every 30 seconds. */
+const backoffMs = (failures: number) => Math.min(1000 * 2 ** failures, 30_000)
 
 type Message =
   | { key: 'incomplete' | 'outcomeUnknown' | 'submitFailed' | 'cantResend' | 'expired' }
@@ -28,16 +30,19 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
   const [pause, setPause] = useState<Pause | null>(null)
   const [noMore, setNoMore] = useState(false)
   const press = useRef<{ id: string; code: string } | null>(null)
-  const asked = useRef<{ what: string; at: number } | null>(null)
+  const asked = useRef<{ what: string; at: Moment } | null>(null)
+  const reading = useRef(false)
+  /** Our own reads that failed since the answer read at `answer`, and the wait the last one set. */
+  const failed = useRef<{ answer: Moment; count: number; from: Moment; ms: number } | null>(null)
 
-  const { view, offset } = snapshot
+  const { view, serverTime, readAt } = snapshot
   const code = view.code!
-  const serverNow = now + offset
+  const serverNow = serverTime + since(readAt)
   const codeEnds = Date.parse(code.expires_at)
   const allEnds = Date.parse(view.expires_at)
   const codeExpired = serverNow >= codeEnds
   const resendWait = Date.parse(code.resend_available_at) - serverNow
-  const waiting = pause !== null && pause.until > now
+  const waiting = pause !== null && pauseLeft(pause) > 0
   const codesPaused = waiting && pause.scope === 'code_checks'
 
   // When a clock runs out, ask the service what that means rather than deciding here.
@@ -45,18 +50,29 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
   // answer that the verification is still open is not the last word: ask about its end again.
   useEffect(() => {
     const over = serverNow >= allEnds
-    const due = over ? `all ${view.expires_at}` : codeExpired ? `code ${code.expires_at}` : null
-    if (!due) return
-    if (asked.current?.what === due && !(over && now - asked.current.at >= ASK_AGAIN_MS)) return
-    asked.current = { what: due, at: now }
+    // After a jump of this device's clock the countdown may be wrong: a new answer puts it right.
+    const due = jumped(readAt) ? `jump ${readAt.wall}`
+      : over ? `all ${view.expires_at}` : codeExpired ? `code ${code.expires_at}` : null
+    if (!due || reading.current) return
+    // A newer answer, from whatever asked for it, ends the wait and the count.
+    const failure = failed.current?.answer === readAt ? failed.current : null
+    if (failure && since(failure.from) < failure.ms) return
+    if (asked.current?.what === due && !(over && since(asked.current.at) >= ASK_AGAIN_MS)) return
+    asked.current = { what: due, at: moment() }
+    reading.current = true
     void api('GET').then((reply) => {
-      if (!receive(reply)) asked.current = null
+      reading.current = false
+      if (receive(reply)) return
+      asked.current = null
+      const count = (failure?.count ?? 0) + 1
+      const retry = reply.state === 'problem' ? reply.problem.retry_after_seconds : undefined
+      failed.current = { answer: readAt, count, from: moment(), ms: retry ? retry * 1000 : backoffMs(count) }
     })
-  }, [now, serverNow, allEnds, codeExpired, view.expires_at, code.expires_at, receive])
+  }, [now, serverNow, readAt, allEnds, codeExpired, view.expires_at, code.expires_at, receive])
 
   const limited = (problem: Problem) => {
     if (problem.code !== 'rate_limited' || !problem.retry_after_seconds) return false
-    setPause({ scope: problem.limit_scope ?? 'ip', until: Date.now() + problem.retry_after_seconds * 1000 })
+    setPause(pauseFor(problem.limit_scope ?? 'ip', problem.retry_after_seconds))
     return true
   }
   const follow = async (problem: Problem) => {
@@ -177,7 +193,7 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
               : t('code.verificationExpiresIn', { time: countdown(allEnds - serverNow) })}
           </p>
         )}
-        {pause && waiting && <div role="group"><ErrorText id="pause">{pauseText(pause, now)}</ErrorText></div>}
+        {pause && waiting && <div role="group"><ErrorText id="pause">{pauseText(pause)}</ErrorText></div>}
         <button type="submit" className="btn-primary w-full" disabled={busy !== null || codesPaused}>
           {busy === 'submit' ? t('code.verifying') : t('code.verify')}
         </button>
