@@ -155,6 +155,14 @@ func TestLoad(t *testing.T) {
 			return
 		}
 		if r, ok := m.post("submit code", path+"/otp", key, binding, map[string]any{"code": code, "end_user_ip": ip}, 200); !ok {
+			var row string // what the database held, for the report of an unexpected refusal
+			if err := c.admin.QueryRow(context.Background(), `SELECT format('now %s; verification %s; sends %s', tg.clock(),
+				(SELECT status FROM tg.verifications WHERE verification_id=$1),
+				(SELECT string_agg(format('%s %s created %s expires %s superseded %s consumed %s wrong %s', adapter_id, state,
+				 created_at, code_expires_at, superseded_at, consumed_at, failed_attempts), ' | ') FROM tg.code_sends
+				 WHERE verification_id=$1))`, vid).Scan(&row); err == nil {
+				t.Log("refused submit: " + row)
+			}
 			return
 		} else if r["status"] != "verified" {
 			m.add("submit code", 0, fmt.Sprint("status ", r["status"]))
@@ -165,9 +173,10 @@ func TestLoad(t *testing.T) {
 	flows := int(duration.Seconds() * float64(rate) / 4)
 	every := duration / time.Duration(flows)
 	var wg sync.WaitGroup
+	stopBeside := func() {}
 	if faulty {
 		besideURLs = urls
-		defer beside()()
+		stopBeside = beside()
 	}
 	began := time.Now()
 	for n := range flows {
@@ -179,6 +188,7 @@ func TestLoad(t *testing.T) {
 	}
 	wg.Wait()
 	took := time.Since(began)
+	stopBeside() // the counts below are read with nothing in flight
 
 	var all []float64
 	failed := 0
