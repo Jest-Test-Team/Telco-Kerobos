@@ -105,7 +105,7 @@ func TestT05_KillSwitches(t *testing.T) {
 			}
 			e.Exec("UPDATE tg.budgets SET kill_switch = true WHERE budget_id=$1", id)
 			want(t, sendNew(e, 1, someone(1)), 503, "code", "service_unavailable")
-			if n := testenv.One[int](e, "SELECT (SELECT count(*) FROM tg.spend) + (SELECT count(*) FROM mock.demo_messages)"); n != 0 {
+			if n := testenv.One[int](e, "SELECT (SELECT count(*) FROM tg.spend WHERE tenant_id <> '-') + (SELECT count(*) FROM mock.demo_messages)"); n != 0 {
 				t.Error("something was reserved or sent")
 			}
 			if id == "*" { // every tenant
@@ -177,7 +177,7 @@ func TestT05_ReservedBeforeDispatchAndSettledByOutcome(t *testing.T) {
 			if total(e, c.state) != 5 {
 				t.Errorf("not %s: %s", c.state, tally(e))
 			}
-			counted := testenv.One[int](e, "SELECT count(*) FROM tg.limit_events WHERE scope NOT LIKE 'start%'")
+			counted := testenv.One[int](e, "SELECT count(*) FROM tg.limit_events WHERE scope NOT LIKE 'start%' AND tenant_id <> '-'")
 			if (counted > 0) != c.events {
 				t.Errorf("%d events counted", counted)
 			}
@@ -202,7 +202,7 @@ func TestT05_UnknownPriceIsRefused(t *testing.T) {
 	a := someone(1)
 	vid := open(e, 1, a)
 	want(t, sendAs(e, vid, a), 422, "code", "unsupported_number")
-	if n := testenv.One[int](e, "SELECT (SELECT count(*) FROM tg.spend) + (SELECT count(*) FROM tg.code_sends)"); n != 0 {
+	if n := testenv.One[int](e, "SELECT (SELECT count(*) FROM tg.spend WHERE tenant_id <> '-') + (SELECT count(*) FROM tg.code_sends)"); n != 0 {
 		t.Error("something was reserved or sent")
 	}
 }

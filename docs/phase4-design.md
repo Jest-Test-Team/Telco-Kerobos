@@ -308,6 +308,12 @@ verifications are closed**, and an audit event is written. `reserve_spend` answe
 hold runs, also to old copies: `503 service_unavailable` with no `Retry-After`. Evidence lives at most 120 s, so
 older evidence is over by itself.
 
+**As built.** Each tick is one call of `tg.counter_tick` with the mark read under the lock, so comparing, detecting
+and raising are one transaction. Closing includes pending review cases, which expire as if their time had run out, so
+that a case decided after the backup cannot be decided again. `resume` also repairs a mark that cannot be read and a
+missing `counter_state` row. The reason is kept in `counter_state` for `counters status`; the audit event holds its
+keyed hash only. A copy whose loop is stale answers `503` with `Retry-After: 5`.
+
 **Saying why.** The log line and `counters status` name the cause and the exact command that ends the hold:
 `telcoguard counters resume --config <file> --reason "<why>"`, which is audited. A developer who recreates only the
 demo database and keeps the old `counter-mark` is held for 24 h, so `services/README.md` says this next to the steps

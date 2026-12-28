@@ -66,8 +66,8 @@ func signed(e *testenv.Env, id string, op provider.SendOp, status string) testen
 func books(e *testenv.Env) string {
 	return testenv.One[string](e, `SELECT format('%s; %s; counted %s; verification sends %s',
 		(SELECT string_agg(state, ',' ORDER BY created_at) FROM tg.code_sends),
-		(SELECT string_agg(state || ' ' || amount_minor, ',' ORDER BY at) FROM tg.spend),
-		(SELECT count(*) FROM tg.limit_events WHERE scope NOT LIKE 'start%'),
+		(SELECT string_agg(state || ' ' || amount_minor, ',' ORDER BY at) FROM tg.spend WHERE tenant_id <> '-'),
+		(SELECT count(*) FROM tg.limit_events WHERE scope NOT LIKE 'start%' AND tenant_id <> '-'),
 		(SELECT max(send_count) FROM tg.verifications))`)
 }
 
@@ -155,7 +155,7 @@ func TestCallbackAfterTheBooking(t *testing.T) {
 	}
 	want(t, signed(e, "late", r.ops[0], "delivered"), 204)
 	if got := testenv.One[string](e, `SELECT (SELECT state FROM tg.code_sends) || ' ' ||
-		(SELECT string_agg(state || ' ' || amount_minor, ',') FROM tg.spend)`); got != "accepted spent 5" {
+		(SELECT string_agg(state || ' ' || amount_minor, ',') FROM tg.spend WHERE tenant_id <> '-')`); got != "accepted spent 5" {
 		t.Error(got)
 	}
 	e.Advance(31 * 24 * time.Hour)

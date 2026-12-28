@@ -71,8 +71,8 @@ func TestRetention_EachKindAtItsAge(t *testing.T) {
 	if n := rows(e, "tg.verifications", "phone_ciphertext IS NOT NULL"); n != 0 {
 		t.Errorf("%d numbers kept past the verification", n)
 	}
-	gone(t, e, day, start, [2]string{"tg.idempotency", "true"})
-	gone(t, e, 25*time.Hour, start, [2]string{"tg.limit_events", "true"}, [2]string{"tg.code_stats", "true"},
+	gone(t, e, day, start, [2]string{"tg.idempotency", "tenant_id <> '-'"})
+	gone(t, e, 25*time.Hour, start, [2]string{"tg.limit_events", "tenant_id <> '-'"}, [2]string{"tg.code_stats", "tenant_id <> '-'"},
 		[2]string{"tg.subscribers", "NOT has_verification"})
 	if n := rows(e, "tg.subscribers", "true"); n != subscribers-1 {
 		t.Errorf("subscribers: %d, want %d", n, subscribers-1)
@@ -87,7 +87,7 @@ func TestRetention_EachKindAtItsAge(t *testing.T) {
 		t.Error("the reviewer's words were not redacted")
 	}
 	months := start.AddDate(0, 13, 0).Sub(start)
-	gone(t, e, months, start, [2]string{"tg.spend", "true"}, [2]string{"tg.subscribers", "true"})
+	gone(t, e, months, start, [2]string{"tg.spend", "tenant_id <> '-'"}, [2]string{"tg.subscribers", "true"})
 	if rows(e, "tg.pairwise_subjects", "true")+rows(e, "tg.subscriber_lookups", "true") != 0 {
 		t.Error("what hangs from a subscriber was left")
 	}

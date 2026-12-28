@@ -72,7 +72,7 @@ func TestFailoverIsOneOperation(t *testing.T) {
 	if got := testenv.One[string](e, "SELECT adapter_id || ' ' || state FROM tg.code_sends"); got != "mock-sms accepted" {
 		t.Error(got)
 	}
-	if got := testenv.One[int](e, "SELECT count(*) FROM tg.spend"); got != 1 {
+	if got := testenv.One[int](e, "SELECT count(*) FROM tg.spend WHERE tenant_id <> '-'"); got != 1 {
 		t.Error("reservations", got)
 	}
 	second.CodeSender = another{&sender{provider.NotSent}}

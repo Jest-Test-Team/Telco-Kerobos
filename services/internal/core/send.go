@@ -221,6 +221,9 @@ func (s *Service) Send(ctx context.Context, p Principal, id, binding string, r S
 	var senders []provider.CodeSender
 	crashPoint("send.before_reserve")
 	reserved := time.Now() // the send's budget counts from before the reservation
+	if !s.counting() {
+		return nil, errUncounted
+	}
 	err = s.tx(ctx, p.TenantID, func(tx pgx.Tx) error {
 		view, refusal = nil, nil
 		if slot != nil { // the transaction is being run again
@@ -378,6 +381,7 @@ func (s *Service) claim(ctx context.Context, op provider.SendOp, adapter string,
 		var live, killed bool
 		if err := tx.QueryRow(ctx, `SELECT status IN ('code_available','code_sent') AND expires_at > tg.clock(),
 			EXISTS (SELECT 1 FROM tg.budgets WHERE budget_id IN ('*', $1) AND kill_switch)
+			OR NOT EXISTS (SELECT 1 FROM tg.counter_state WHERE hold_until IS NULL OR hold_until <= tg.clock())
 			FROM tg.verifications WHERE tenant_id=$1 AND verification_id=$2 FOR SHARE`,
 			op.Tenant, op.VerificationID).Scan(&live, &killed); err != nil {
 			return err
@@ -394,6 +398,8 @@ func (s *Service) claim(ctx context.Context, op provider.SendOp, adapter string,
 			return err
 		}
 		switch {
+		case !s.counting():
+			refused = errUncounted
 		case killed:
 			refused = errKilled
 		case !live || tag.RowsAffected() != 1:

@@ -57,7 +57,9 @@ type Service struct {
 	Log       *slog.Logger
 	SignIn    *config.SignIn // nil: no operator sign-in
 	Trail     *audit.Trail   // the audit archive
-	exported  time.Time      // the last export that worked; used by the sweeper only
+	// Counters says whether this copy's counter loop is current; nil: there is none (tests).
+	Counters interface{ Fresh() bool }
+	exported time.Time // the last export that worked; used by the sweeper only
 
 	// Router holds the slots and circuits of this copy.
 	Router router.Router

@@ -139,6 +139,7 @@ type process struct {
 	*testenv.Env
 	cmd  *exec.Cmd
 	done chan struct{}
+	log  *testenv.Buffer
 }
 
 // start runs one service process. crashAt names the step at which it will be killed, or is empty.
@@ -161,7 +162,8 @@ func (c *cluster) startWith(env ...string) *process {
 	}
 	p := &process{Env: &testenv.Env{T: c.t, Tenants: c.tenants, Admin: c.admin, Cfg: c.signIn, IdP: c.idp}, cmd: cmd, done: make(chan struct{})}
 	address := make(chan string, 1)
-	var log testenv.Buffer
+	log := &testenv.Buffer{}
+	p.log = log
 	go func() {
 		defer close(p.done)
 		for lines := bufio.NewScanner(stderr); lines.Scan(); {

@@ -203,7 +203,7 @@ func TestT04_ElevatedModeRefusesNobodyAndEndsByItself(t *testing.T) {
 		want(t, submitAs(e, s.vid, s.actor, s.code), 200, "status", "verified")
 	}
 	// the other tenant is not under attack
-	if n := testenv.One[int](e, "SELECT count(*) FROM tg.attack_modes WHERE tenant_id <> $1", e.Tenants[0].TenantID); n != 0 {
+	if n := testenv.One[int](e, "SELECT count(*) FROM tg.attack_modes WHERE tenant_id NOT IN ($1, '-')", e.Tenants[0].TenantID); n != 0 {
 		t.Error("another tenant is elevated")
 	}
 

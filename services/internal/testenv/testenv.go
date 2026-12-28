@@ -96,6 +96,21 @@ func Main(m interface{ Run() int }) {
 	os.Exit(code)
 }
 
+// Empty makes a database with nothing in it, for tests of an upgrade.
+func Empty(t testing.TB) *pgxpool.Config {
+	t.Helper()
+	admin, err := adminURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := randomName("tge_")
+	if err := exec(context.Background(), admin, "CREATE DATABASE "+name); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = exec(context.Background(), admin, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)") })
+	return named(admin, name)
+}
+
 // Database makes a migrated database with a clock frozen at Epoch.
 func Database(t testing.TB) *pgxpool.Config {
 	t.Helper()

@@ -28,7 +28,10 @@ scripts/pg-stop.sh                       # when done; deletes the data (--keep k
 - Support references have had a new form since phase 3 (never more than five digits in a row, contract
   `SupportReference`). There is no migration: **recreate an older demo database** (`scripts/pg-stop.sh`, delete
   `.local/`, start again).
-- `.local/keys/` holds the generated master and signing keys. Delete `.local/` only together with the database.
+- `.local/keys/` holds the generated master and signing keys, and `counter-mark`. Delete `.local/` only together
+  with the database. **Recreating only the demo database keeps the old mark and holds sending for 24 h**, as after a
+  restore (below). The log line `sending is held` and `counters status` say why and name the command that ends it:
+  `go run ./cmd/telcoguard counters resume --config config/demo.yaml --reason "recreated the demo database"`.
 - `TELCOGUARD_DATABASE_URL` is the administrator URL, used by `migrate` and `demo-seed`. `serve` derives three
   restricted logins from it (`telcoguard_app`, under row-level security, `telcoguard_worker`, and
   `telcoguard_archiver`, which only reads the audit trail) and refuses to run as anything more powerful. The scripts use `trust` authentication, on loopback only.
@@ -93,6 +96,29 @@ file could not be deleted (delete the named path by hand).
 Offline verifiers learn of a revocation within 60 s. The first changing command moves the private keys out of
 `keys.json`, after which an older build cannot start from that directory, and an older build that is still running
 does not see the change: upgrade every copy first.
+
+## Restoring the database
+
+A restored database has forgotten what was sent, so its limits and spend caps would allow it again, and an old
+idempotency table would let a repeated request send again. Every copy therefore raises a number in the database each
+second and keeps the newest in `counter-mark` beside the keys, outside the database. When the database is behind the
+mark, or a counter table was emptied, **sending is held for 24 h** (503 `service_unavailable`), operators are signed
+out, and unfinished verifications and review cases are closed. The same is true for a copy that is still running.
+
+1. Stop every copy of the service.
+2. Restore the database. Do not restore or delete `counter-mark`.
+3. Start the service. It logs `sending is held` with the cause and the command.
+4. `telcoguard counters status --config <file>` shows the same.
+5. Check what an old backup brings back: disabled operators, revoked API keys, and revoked key sets (revoke again).
+6. Wait 24 h, or end the hold: `telcoguard counters resume --config <file> --reason "<why>"` (audited).
+
+A copy also refuses to start when `counter-mark` cannot be read or the database has no `counter_state` row; the same
+`counters resume` repairs either. A copy that could not raise the number for 10 s stops sending until it can.
+
+**Not detected:** single rows deleted by hand while the table's marker row stays, `rate_buckets` emptied (it allows
+one burst), and database and mark restored together. A restore under a running service is seen at the next second;
+until then a copy sends on the old counters. **One machine is assumed:** several hosts need a place for the mark that
+all of them share and can only raise.
 
 ## Operator review
 

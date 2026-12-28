@@ -13,8 +13,8 @@ import (
 // nothing is everything a send that was never made may leave behind.
 func nothing(e *testenv.Env) [3]int {
 	return [3]int{testenv.One[int](e, "SELECT count(*) FROM tg.code_sends"),
-		testenv.One[int](e, "SELECT count(*) FROM tg.spend"),
-		testenv.One[int](e, "SELECT count(*) FROM tg.limit_events WHERE scope NOT LIKE 'start%'")}
+		testenv.One[int](e, "SELECT count(*) FROM tg.spend WHERE tenant_id <> '-'"),
+		testenv.One[int](e, "SELECT count(*) FROM tg.limit_events WHERE scope NOT LIKE 'start%' AND tenant_id <> '-'")}
 }
 
 // An open circuit is skipped before anything is reserved, says when it will be tried, and closes on the first

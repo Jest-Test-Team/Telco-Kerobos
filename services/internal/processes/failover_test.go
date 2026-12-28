@@ -97,7 +97,7 @@ func (c *pair) outcome() string {
 		(SELECT string_agg(state, ',' ORDER BY created_at) FROM tg.code_sends),
 		(SELECT coalesce(string_agg(attempt || ' ' || adapter_id || ' ' || coalesce(outcome, '?'), ', ' ORDER BY a.claimed_at), '-')
 			FROM tg.code_attempts a),
-		(SELECT string_agg(state, ',' ORDER BY at) FROM tg.spend),
+		(SELECT string_agg(state, ',' ORDER BY at) FROM tg.spend WHERE tenant_id <> '-'),
 		(SELECT count(*) FROM mock.demo_messages))`)
 }
 

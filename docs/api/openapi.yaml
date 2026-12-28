@@ -1525,6 +1525,9 @@ components:
         `service_unavailable`: TelcoGuard's database, limiter or signer is down. `provider_unavailable` (send code
         only): no provider can definitely take the message. Fail closed. It carries `Retry-After`: the seconds until a
         provider that was closed off after failures is tried again (1 to 30), otherwise 5.
+        Sending a code is also refused with `service_unavailable` while a kill switch is on, and for 24 h after the
+        service detects that its counter tables were restored or emptied, unless an operator of the service ends the
+        hold earlier. These two carry no `Retry-After`.
       headers:
         Retry-After: { $ref: '#/components/headers/RetryAfter' }
       content:

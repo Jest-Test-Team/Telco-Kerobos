@@ -240,7 +240,7 @@ func TestAdaptersAreProcessesOfTheirOwn(t *testing.T) {
 	if r := p.SendCode(second, "sms"); r.Status != 503 || r.String("code") != "provider_unavailable" {
 		t.Error(r.Status, string(r.Raw))
 	}
-	if got := c.one(`SELECT coalesce(string_agg(state, ',' ORDER BY state), '') FROM tg.spend`); got != "released,spent" {
+	if got := c.one(`SELECT coalesce(string_agg(state, ',' ORDER BY state), '') FROM tg.spend WHERE tenant_id <> '-'`); got != "released,spent" {
 		t.Error("spend", got)
 	}
 	if r := p.SendCode(second, "voice"); r.Status != 200 {
