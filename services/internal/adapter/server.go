@@ -107,17 +107,18 @@ func run[T any](s *Server, ctx context.Context, capability string, deadline time
 	pausePoint("adapter.call")
 	longest := time.Duration(s.Descriptor.MaxDeadlineMS) * time.Millisecond
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(time.Until(deadline), longest))
+	// Cancelled here and not by the goroutine of the call: a context cancelled along with the answer would let the
+	// wait below find both and report the answer as lost. When this returns without an answer, ctx has ended.
+	defer cancel()
 	done := make(chan *T, 1)
 	// directly before the provider call: a request that waited past its time is not carried out
 	if !time.Now().Before(deadline) {
-		cancel()
 		release()
 		return answer, wire.ReasonDeadline, false
 	}
 	go func() {
 		// the slot is held until the call has really ended
 		defer release()
-		defer cancel()
 		defer func() {
 			if recover() != nil {
 				s.Log.Error("provider call failed", "capability", capability)
@@ -127,14 +128,25 @@ func run[T any](s *Server, ctx context.Context, capability string, deadline time
 		v := call(ctx)
 		done <- &v
 	}()
+	if v := awaited(ctx, done); v != nil {
+		return *v, "", true
+	}
+	return answer, "", false
+}
+
+// awaited waits for the call's answer until ctx ends; nil: there is none. An answer that is already there is taken
+// also when ctx has ended.
+func awaited[T any](ctx context.Context, done <-chan *T) *T {
 	select {
 	case v := <-done:
-		if v == nil {
-			return answer, "", false
-		}
-		return *v, "", true
+		return v
 	case <-ctx.Done():
-		return answer, "", false
+	}
+	select {
+	case v := <-done:
+		return v
+	default:
+		return nil
 	}
 }
 
