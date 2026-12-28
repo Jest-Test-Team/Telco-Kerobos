@@ -24,6 +24,7 @@ func TestUnansweredWriteAndCommitDecision(t *testing.T) {
 		{"plain error", errors.New("driver gave up")},
 		{"local failure", localFailure{errors.New("boom")}},
 		{"nonce unused row", errNonceUsed},
+		{"missing payment", errNotFound},
 		{"unique violation", pg("23505")},
 		{"foreign key", pg("23503")},
 		{"serialization failure", pg("40001")},
@@ -40,7 +41,7 @@ func TestUnansweredWriteAndCommitDecision(t *testing.T) {
 	}
 	preWant := map[string]bool{
 		"nil": false, "deadline": true, "canceled": true, "eof": true, "plain error": true,
-		"local failure": false, "nonce unused row": false,
+		"local failure": false, "nonce unused row": false, "missing payment": false,
 		"unique violation": false, "foreign key": false, "serialization failure": false, "deadlock": false,
 		"statement completion unknown": true, "undefined table": false,
 		"connection failure": true, "transaction resolution unknown": true,
@@ -49,7 +50,7 @@ func TestUnansweredWriteAndCommitDecision(t *testing.T) {
 	}
 	commitWant := map[string]bool{
 		"nil": false, "deadline": true, "canceled": true, "eof": true, "plain error": true,
-		"local failure": false, "nonce unused row": false,
+		"local failure": false, "nonce unused row": false, "missing payment": false,
 		"unique violation": false, "foreign key": false, "serialization failure": false, "deadlock": false,
 		"statement completion unknown": true, "undefined table": true,
 		"connection failure": true, "transaction resolution unknown": true,

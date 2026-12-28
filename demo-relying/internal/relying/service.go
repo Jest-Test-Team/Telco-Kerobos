@@ -177,7 +177,9 @@ func (e localFailure) Unwrap() error { return e.err }
 
 func localDefinite(err error) bool {
 	var local localFailure
-	return errors.As(err, &local) || errors.Is(err, errNonceUsed)
+	// errNotFound is a definite answer: the database answered, and there is no
+	// such payment. It is not an unknown write or read.
+	return errors.As(err, &local) || errors.Is(err, errNonceUsed) || errors.Is(err, errNotFound)
 }
 
 func postgresError(err error) (*pgconn.PgError, bool) {
@@ -190,8 +192,9 @@ func postgresError(err error) (*pgconn.PgError, bool) {
 
 // unanswered is the rule for statements before the commit, and for reads. A
 // PostgreSQL error that leaves the connection usable is a definite no, because
-// nothing is committed without the commit. Classes 08, 53, 57, 58 and XX, and
-// code 40003, stay unknown, as does every error PostgreSQL did not report.
+// nothing is committed without the commit. A missing payment is a definite
+// answer. Classes 08, 53, 57, 58 and XX, and code 40003, stay unknown, as does
+// every error PostgreSQL did not report.
 func unanswered(err error) bool {
 	if err == nil {
 		return false

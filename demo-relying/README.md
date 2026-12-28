@@ -105,6 +105,8 @@ TELCOGUARD_URL=http://127.0.0.1:8080 TELCOGUARD_WEB_API_KEY=tg_... go run ./cmd/
   read after the lock, the outcome record, the drop, the nonce update, and the calls inside settle, including
   commit. `finish` as a whole is limited to about 45 s, below the 60 s HTTP write timeout. A silent database
   connection that does not close cannot hold the answer past those limits.
+- The lock try queries use the 30 s lock wait, not the 5 s database-call limit; `finish` as a whole is still
+  limited to about 45 s, nothing is paid during that wait, and the answer is the busy or stored-state answer.
 - The lock is freed when the attempt ends or its copy exits. A copy that hangs, or is cut off from the database
   without the connection closing, keeps it until PostgreSQL ends the idle session after 90 s.
 - Waiting does not save evidence: if an attempt ends without paying, each `finish` that runs after it asks for
