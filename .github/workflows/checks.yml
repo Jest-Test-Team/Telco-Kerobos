@@ -50,6 +50,43 @@ jobs:
       - name: Vet and test
         run: services/scripts/test.sh
 
+  # gofmt and staticcheck over both Go modules. web/ has no lint or format tool among its dependencies.
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      STATICCHECK_VERSION: v0.8.2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Use the Go toolchain from go.mod
+        working-directory: services
+        run: |
+          toolchain=$(awk '$1 == "toolchain" { print $2 }' go.mod)
+          test -n "$toolchain"
+          echo "GOTOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l services demo-relying)
+          if [ -n "$unformatted" ]; then
+            printf 'Not formatted with gofmt:\n%s\n' "$unformatted"
+            exit 1
+          fi
+      # One pinned version; the go command checks it against the Go checksum database.
+      - name: Install staticcheck
+        run: GOBIN="$RUNNER_TEMP/bin" go install "honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION"
+      - name: staticcheck the service, with and without its build tags
+        working-directory: services
+        run: |
+          "$RUNNER_TEMP/bin/staticcheck" ./...
+          "$RUNNER_TEMP/bin/staticcheck" -tags demo ./...
+          "$RUNNER_TEMP/bin/staticcheck" -tags 'demo load crashtest' ./...
+      - name: staticcheck the demo relying service
+        working-directory: demo-relying
+        run: '"$RUNNER_TEMP/bin/staticcheck" ./...'
+
   web:
     name: Web
     runs-on: ubuntu-24.04

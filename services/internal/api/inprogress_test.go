@@ -93,6 +93,44 @@ func TestRepeatWhileADecisionOrBlockRunsIsInProgress(t *testing.T) {
 	}
 }
 
+// A sign-out or a disabling during a decision waits for it: the decision, which held the session first, stands.
+func TestSignOutAndDisableWaitForARunningDecision(t *testing.T) {
+	for _, end := range []string{"sign-out", "disable"} {
+		t.Run(end, func(t *testing.T) {
+			t.Parallel()
+			e := testenv.New(t)
+			vid := e.Queue("", "+447700900821", nil)
+			o := e.SignIn("a-reviewer-1")
+			release := hold(t, e, "SELECT 1 FROM tg.verifications WHERE verification_id = $1 FOR UPDATE", vid)
+			first := make(chan testenv.Response, 1)
+			go func() { first <- o.Decide(vid, "reject", 1, nil) }()
+			blocked(t, e, 1)
+			ended := make(chan struct{})
+			go func() {
+				defer close(ended)
+				if end == "disable" {
+					e.Exec("UPDATE tg.operators SET disabled_at = tg.clock() WHERE idp_subject = 'a-reviewer-1'")
+					return
+				}
+				r := e.Do(testenv.Request{Method: "DELETE", Path: "/v1/operator/sessions/current", Key: o.Token,
+					Headers: map[string]string{"TG-CSRF-Token": o.CSRF}})
+				if r.Status != 204 {
+					t.Errorf("sign-out: %d %s", r.Status, r.Raw)
+				}
+			}()
+			blocked(t, e, 2)
+			release()
+			<-ended
+			if r := <-first; r.Status != 200 {
+				t.Errorf("decision: %d %s", r.Status, r.Raw)
+			}
+			if r := o.Case(vid); r.Status != 401 {
+				t.Errorf("afterwards: %d %s", r.Status, r.Raw)
+			}
+		})
+	}
+}
+
 // The tenant routes, with the first request held before it can finish.
 func TestRepeatWhileATenantOperationRunsIsInProgress(t *testing.T) {
 	for _, c := range idemCases {
