@@ -1,5 +1,5 @@
 /** D1: the list and the review queue, every state in the draft, in both languages. */
-import { LOCALES, TEXT, button, expect, heading, problemReply, screen, signIn, test } from './dashboard-helpers.ts'
+import { LOCALES, TEXT, anyTime, button, expect, heading, problemReply, screen, signIn, test, timeText } from './dashboard-helpers.ts'
 import type { Page } from '@playwright/test'
 
 const rows = (page: Page) => page.getByRole('table').locator('tbody tr')
@@ -141,20 +141,24 @@ for (const locale of LOCALES) {
 
     test('refresh failed: old rows are kept, with when they were read', async ({ page, service }) => {
       await service.seed('verified_valid')
+      const listed = page.waitForResponse((r) => r.url().includes('/api/operator/verifications'))
       await signIn(page, locale)
+      const readAt: string = (await (await listed).json()).data.server_time
       await expect(rows(page)).toHaveCount(1)
       await service.control('fault', { operation: 'list', reply: problemReply(503, 'service_unavailable') })
       await button(page, t.refresh).click()
-      await expect(page.getByText(t.lastUpdated)).toBeVisible()
+      await expect(page.getByText(await timeText(page, locale, t.lastUpdated, readAt))).toBeVisible()
       await expect(rows(page)).toHaveCount(1)
       await screen(page, locale)
     })
 
     test('a signed-out or refused read leads to the sign-in states', async ({ page, service }) => {
       await signIn(page, locale)
+      // Otherwise the first list, still on its way, takes the fault meant for the refresh.
+      await expect(page.getByText(t.empty)).toBeVisible()
       await service.control('fault', { operation: 'list', reply: problemReply(403, 'forbidden') })
       await button(page, t.refresh).click()
-      await expect(page.getByText(t.empty).or(page.getByText(t.lastUpdated)).first()).toBeVisible()
+      await expect(page.getByText(t.empty).or(page.getByText(anyTime(t.lastUpdated))).first()).toBeVisible()
       await service.control('fault', { operation: 'list', reply: problemReply(401, 'unauthorized') })
       await button(page, t.refresh).click()
       await expect(page.getByText(t.ended)).toBeVisible()

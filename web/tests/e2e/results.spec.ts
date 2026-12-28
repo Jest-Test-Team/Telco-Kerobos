@@ -1,21 +1,21 @@
 /** S5. */
 import { expect } from '@playwright/test'
 import {
-  LOCALES, TEXT, button, checkScreen, control, enter, heading, inboxCode, open, problemReply, start, test, toCode, toReview,
+  LOCALES, TEXT, anyTime, button, checkScreen, control, enter, heading, inboxCode, open, pageNow, problemReply, shownView, start, test, timeText, toCode, toReview,
 } from './helpers.ts'
 
 const W = {
   en: {
     control: 'You control', mobile: 'Mobile network', sms: 'Text message', approved: 'You can continue. You control this number',
     approvedTitle: 'Review complete', reference: /Reference: TG-(?![0-9A-Z]*\d{6})[0-9A-Z]{6,12}/, noRefusal: "This isn't a refusal",
-    nothingWrong: 'you did nothing wrong', closes: /If no one can review it by \d\d:\d\d, it will close/,
-    stale: /We couldn't check for an update\. This was the status at \d\d:\d\d/,
+    nothingWrong: 'you did nothing wrong', closes: 'If no one can review it by {time}, it will close',
+    stale: "We couldn't check for an update. This was the status at {time}",
   },
   'zh-Hant-TW': {
     control: '您持有並可使用', mobile: '電信網路', sms: '簡訊', approved: '您可以繼續。您持有並可使用此門號',
     approvedTitle: '審核完成', reference: /參考編號：TG-(?![0-9A-Z]*\d{6})[0-9A-Z]{6,12}/, noRefusal: '這並不代表拒絕',
-    nothingWrong: '您也沒有做錯任何事', closes: /若 \d\d:\d\d 前無人審核，此申請將關閉/,
-    stale: /無法查詢最新狀態，以下為 \d\d:\d\d 時的狀態/,
+    nothingWrong: '您也沒有做錯任何事', closes: '若 {time} 前無人審核，此申請將關閉',
+    stale: '無法查詢最新狀態，以下為 {time} 時的狀態',
   },
 }
 
@@ -46,7 +46,8 @@ for (const locale of LOCALES) {
       test(`waiting for review (${scenario}) shows no signal`, async ({ page }) => {
         await toReview(page, locale, scenario)
         await expect(heading(page, t.reviewTitle)).toBeFocused()
-        await expect(page.getByText(w.closes).first()).toBeVisible()
+        const closes: string = (await shownView(page)).expires_at
+        await expect(page.getByText(await timeText(page, locale, w.closes, closes)).first()).toBeVisible()
         await expect(button(page, t.checkAgain)).toBeVisible()
         await expect(page.locator('main')).not.toContainText(/SIM|swap|換卡/i)
         await checkScreen(page, locale)
@@ -105,7 +106,7 @@ for (const locale of LOCALES) {
       const atFiveMinutes = answered()
       await page.clock.fastForward((15 * 60 + 5) * 1000)
       await atFiveMinutes
-      await expect(announcement).toHaveText(w.closes)
+      await expect(announcement).toHaveText(await timeText(page, locale, w.closes, (await shownView(page)).expires_at))
       await checkScreen(page, locale)
       // The browser's clock passes the closing time, but the service still says waiting.
       const atClose = answered()
@@ -149,11 +150,12 @@ for (const locale of LOCALES) {
     })
 
     test('review: Retry-After is respected when closing time passes', async ({ page }) => {
+      const from = Date.now()
       await page.clock.install()
       await toReview(page, locale, 'review_expires_quickly')
       await control('fault', { operation: 'view', reply: { ...problemReply(429, 'rate_limited', { limit_scope: 'tenant', retry_after_seconds: 60 }), headers: { 'Retry-After': '60' } } })
       await button(page, t.checkAgain).click()
-      await expect(page.getByText(w.stale)).toBeVisible()
+      await expect(page.getByText(await timeText(page, locale, w.stale, from, await pageNow(page)))).toBeVisible()
       const views = async () => (await control('log')).filter((r: any) => r.operation === 'view').length
       const before = await views()
       await control('advance', { seconds: 16 })
@@ -174,11 +176,12 @@ for (const locale of LOCALES) {
     })
 
     test('review: cannot refresh keeps the last status, and obeys Retry-After', async ({ page }) => {
+      const from = Date.now()
       await page.clock.install()
       await toReview(page, locale)
       await control('fault', { operation: 'view', reply: { ...problemReply(429, 'rate_limited', { limit_scope: 'tenant', retry_after_seconds: 120 }), headers: { 'Retry-After': '120' } } })
       await button(page, t.checkAgain).click()
-      await expect(page.getByText(w.stale)).toBeVisible()
+      await expect(page.getByText(await timeText(page, locale, w.stale, from, await pageNow(page)))).toBeVisible()
       await expect(heading(page, t.reviewTitle)).toBeVisible()
       await checkScreen(page, locale)
       const views = async () => (await control('log')).filter((r: any) => r.operation === 'view').length
@@ -187,14 +190,15 @@ for (const locale of LOCALES) {
       expect(await views()).toBe(before)
       await page.clock.runFor(62_000)
       await expect.poll(views).toBeGreaterThan(before)
-      await expect(page.getByText(w.stale)).toBeHidden()
+      await expect(page.getByText(anyTime(w.stale))).toBeHidden()
     })
 
     test('review: lost connection', async ({ page, context }) => {
+      const from = Date.now()
       await toReview(page, locale)
       await context.setOffline(true)
       await button(page, t.checkAgain).click()
-      await expect(page.getByText(w.stale)).toBeVisible()
+      await expect(page.getByText(await timeText(page, locale, w.stale, from, await pageNow(page)))).toBeVisible()
       await checkScreen(page, locale)
       await context.setOffline(false)
     })

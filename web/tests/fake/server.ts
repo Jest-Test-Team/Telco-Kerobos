@@ -33,7 +33,8 @@ const port = Number(process.env['FAKE_PORT_OVERRIDE'] || FAKE_PORT)
 const fresh = () => new StandIn({ idpUrl: () => `http://127.0.0.1:${port}/idp` })
 let standIn = fresh()
 let faults: Fault[] = []
-let log: (UpstreamRequest & { operation: Operation })[] = []
+/** `forwarded` is every X-Forwarded-For line that arrived, and `raw` every header line, as they arrived. */
+let log: (UpstreamRequest & { operation: Operation; forwarded: string[]; raw: string[] })[] = []
 let lastId: string | undefined
 
 const operationOf = (method: string, path: string): Operation => {
@@ -124,7 +125,7 @@ createServer(async (request, response) => {
   const upstreamRequest: UpstreamRequest = {
     method, path: url.pathname, query: Object.fromEntries(url.searchParams), headers, body,
   }
-  log.push({ ...upstreamRequest, operation })
+  log.push({ ...upstreamRequest, operation, forwarded: request.headersDistinct['x-forwarded-for'] ?? [], raw: request.rawHeaders })
 
   const fault = faults.find((f) => f.operation === operation && f.times > 0)
   if (fault) fault.times -= 1

@@ -10,6 +10,7 @@ import type { OperatorProblem, OperatorReply } from '../../shared/operator'
 import { STATUSES } from '../../shared/types'
 import { loadConfig, type Config } from '../config'
 import { describeFailure } from '../failure'
+import { peerAddress } from '../peer'
 import type { UpstreamRequest, UpstreamResponse } from '../upstream'
 import {
   sanitiseBlock, sanitiseCase, sanitiseOperatorProblem, sanitisePage, sanitiseSession,
@@ -51,6 +52,15 @@ export function sameOrigin(request: NextRequest): boolean {
 const publicOrigin = (config: Config, request: NextRequest) =>
   config.publicOrigin ?? `${request.nextUrl.protocol}//${request.headers.get('host')}`
 
+/**
+ * The only way an operator request leaves for the service. It adds the address of the browser that made
+ * `request`, and nothing the browser said about itself; with no address seen, no header.
+ */
+function toService(config: Config, request: NextRequest, upstream: UpstreamRequest): Promise<UpstreamResponse> {
+  const address = peerAddress(request)
+  return config.operator(address ? { ...upstream, headers: { ...upstream.headers, 'X-Forwarded-For': address } } : upstream)
+}
+
 const logFailure = (error: unknown) => console.error(`operator route failed: ${describeFailure(error)}`)
 
 interface Context {
@@ -83,7 +93,7 @@ async function signedIn<T>(
       request,
       token,
       call: (upstream) =>
-        config.operator({
+        toService(config, request, {
           ...upstream,
           headers: {
             ...upstream.headers,
@@ -122,7 +132,7 @@ export async function beginSignIn(request: NextRequest): Promise<NextResponse> {
     const input = await json(request)
     const returnTo = input['return_to']
     if (typeof returnTo !== 'string' || !RETURN_PATH.test(returnTo)) return reply(fail({ code: 'invalid_request' }))
-    const response = await config.operator({
+    const response = await toService(config, request, {
       method: 'POST',
       path: '/v1/operator/sessions/authorize',
       body: {
@@ -178,7 +188,7 @@ export async function completeSignIn(request: NextRequest): Promise<NextResponse
     // a failed check (contract, "createOperatorSession"): the answer does not say which it was.
     if (!state || state !== pending.state || !code || code.length > 2048) outcome = 'failed'
     else {
-      const response = await config.operator({ method: 'POST', path: '/v1/operator/sessions', body: { state, code } })
+      const response = await toService(config, request, { method: 'POST', path: '/v1/operator/sessions', body: { state, code } })
       const body = response.body as { session_token?: unknown } | null
       if (response.status === 201 && typeof body?.session_token === 'string') {
         sanitiseSession(response.body)

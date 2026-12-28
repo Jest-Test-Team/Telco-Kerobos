@@ -1,7 +1,7 @@
 /** D2: the decision panel and blocking evidence, every state in the draft, in both languages. */
 import {
   GOOD_REASON, LOCALES, TEXT, another, button, choose, confirm, confirmButton, decision, dialog, expect, heading, openCase,
-  pick, problemReply, reasonBox, screen, signIn, test,
+  expectEvidence, pick, problemReply, reasonBox, screen, shownCase, signIn, test, timeText,
 } from './dashboard-helpers.ts'
 
 type Page = Parameters<typeof decision>[0]
@@ -98,7 +98,8 @@ for (const locale of LOCALES) {
 
     test('closing soon is shown and announced once', async ({ page, service }) => {
       await openCase(page, locale, service, 'waiting_closing')
-      await expect(panel(page).locator('[aria-live="polite"]')).toContainText(t.closing)
+      const closes = (await shownCase(page)).review.expires_at!
+      await expect(panel(page).locator('[aria-live="polite"]')).toContainText(await timeText(page, locale, t.closing, closes))
       await screen(page, locale)
     })
 
@@ -108,7 +109,9 @@ for (const locale of LOCALES) {
       await reasonBox(page, locale).fill(GOOD_REASON)
       await service.control('advance', { seconds: 4 * 60 + 1 })
       await page.clock.fastForward((4 * 60 + 1) * 1000)
-      await expect(panel(page)).toContainText(t.ranOutOpen)
+      await expect(heading(page, t.reviewExpired)).toBeVisible()
+      const closed = (await shownCase(page)).review.expires_at!
+      await expect(panel(page)).toContainText(await timeText(page, locale, t.ranOutOpen, closed))
       await expect(panel(page).getByRole('textbox')).toHaveCount(0)
       await expect(heading(page, t.reviewExpired)).toBeVisible()
       await screen(page, locale)
@@ -119,7 +122,9 @@ for (const locale of LOCALES) {
       await choose(page, locale, 'approve')
       await service.control('decide-case', { id, decision: 'sim_swap' })
       await confirm(page, locale, 'approve')
-      await expect(panel(page)).toContainText(t.closedLater)
+      await expect(heading(page, t.closedSim)).toBeVisible()
+      const found = (await shownCase(page)).review.history!.find((h) => h.decision === 'closed_sim_swap')!.decided_at
+      await expect(panel(page)).toContainText(await timeText(page, locale, t.closedLater, found))
       await expect(page.getByTestId('notice')).toContainText(t.notPending)
       await expect(heading(page, t.closedSim)).toBeVisible()
       await screen(page, locale)
@@ -550,11 +555,13 @@ for (const locale of LOCALES) {
       await service.control('fault', { operation: 'block', delayMs: 1500 })
       await press(page)
       await expect(dialog(page).getByRole('button', { name: t.saving })).toBeDisabled()
-      await expect(block(page)).toContainText(t.blocked)
+      await expect(page.getByTestId('blocked-tag')).toBeVisible()
+      const blockedAt = (await shownCase(page)).evidence.blocked_at!
+      await expect(block(page)).toContainText(await timeText(page, locale, t.blocked, blockedAt))
       await expect(block(page).getByRole('button')).toHaveCount(0)
       await expect(heading(page, t.approvedStatus)).toBeVisible()
       await expect(page.getByTestId('blocked-tag')).toBeVisible()
-      await expect(page.getByTestId('evidence')).toContainText(t.blockedAt)
+      await expectEvidence(page, locale, t.blockedAt)
       await screen(page, locale)
     })
 
@@ -562,13 +569,15 @@ for (const locale of LOCALES) {
       await openCase(page, locale, service, 'approved_consumed')
       await ask(page)
       await press(page)
-      await expect(block(page)).toContainText(t.blockedUsed)
+      await expect(page.getByTestId('blocked-tag')).toBeVisible()
+      const used = (await shownCase(page)).evidence.consumed_at!
+      await expect(block(page)).toContainText(await timeText(page, locale, t.blockedUsed, used))
       await screen(page, locale)
     })
 
     test('already blocked: no button', async ({ page, service }) => {
       await openCase(page, locale, service, 'approved_blocked')
-      await expect(page.getByTestId('evidence')).toContainText(t.blockedAt)
+      await expectEvidence(page, locale, t.blockedAt)
       await expect(block(page).getByRole('button')).toHaveCount(0)
       await screen(page, locale)
     })

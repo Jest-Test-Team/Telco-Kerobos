@@ -60,6 +60,45 @@ export async function checkScreen(page: Page, locale: Locale) {
   expect(results.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target).join(' ')}`)).toEqual([])
 }
 
+/**
+ * A time as the screens write it: the hour alone today, with the day on any other. Written by the page itself,
+ * so with its time zone and its idea of today.
+ */
+const written = (page: Page, locale: Locale, at: number) =>
+  page.evaluate(([english, at]) => {
+    const tag = english ? 'en-GB' : 'zh-Hant-TW'
+    const part = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat(tag, options).format(at)
+    const time = part({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+    if (new Date(at).toDateString() === new Date().toDateString()) return time
+    const day = part({ day: 'numeric', month: 'short' })
+    return english ? `${time} on ${day}` : `${day} ${time}`
+  }, [locale === 'en', at] as const)
+
+const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/**
+ * `sentence` with its `{time}` written for the moment `from`, or for any minute from `from` to `to` where the
+ * test can only tell between which two moments it lies. Nothing may be left of a day the screen should not show.
+ */
+export async function timeText(page: Page, locale: Locale, sentence: string, from: number | string, to: number | string = from) {
+  const [first, last] = [from, to].map((at) => (typeof at === 'string' ? Date.parse(at) : at)) as [number, number]
+  expect(Number.isFinite(first) && Number.isFinite(last), `no time for "${sentence}"`).toBe(true)
+  const times = new Set<string>()
+  for (let at = first; at < last; at += 60_000) times.add(await written(page, locale, at))
+  times.add(await written(page, locale, last))
+  const [before, after] = sentence.split('{time}') as [string, string]
+  return new RegExp(`${literal(before)}(?:${[...times].map(literal).join('|')})(?! on )${literal(after)}`)
+}
+
+/** `sentence` with anything for its `{time}`: only to say that it is not on the screen, or that some such line is. */
+export const anyTime = (sentence: string) => new RegExp(sentence.split('{time}').map(literal).join('.*'))
+
+export const pageNow = (page: Page) => page.evaluate(() => Date.now())
+
+/** The verification this page is on, as our own server gives it. */
+export const shownView = (page: Page) =>
+  page.evaluate(async () => (await (await fetch('/api/verification')).json()).view)
+
 export const heading = (page: Page, name: string) => page.getByRole('heading', { level: 1, name })
 export const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 

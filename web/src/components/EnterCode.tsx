@@ -35,7 +35,7 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
   /** Our own reads that failed since the answer read at `answer`, and the wait the last one set. */
   const failed = useRef<{ answer: Moment; count: number; from: Moment; ms: number } | null>(null)
 
-  const { view, serverTime, readAt } = snapshot
+  const { view, serverTime, readAt, late } = snapshot
   const code = view.code!
   const serverNow = serverTime + since(readAt)
   const codeEnds = Date.parse(code.expires_at)
@@ -50,8 +50,9 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
   // answer that the verification is still open is not the last word: ask about its end again.
   useEffect(() => {
     const over = serverNow >= allEnds
-    // After a jump of this device's clock the countdown may be wrong: a new answer puts it right.
-    const due = jumped(readAt) ? `jump ${readAt.wall}`
+    // After a jump of this device's clock the countdown may be wrong, and an answer taken in late may be out of
+    // date (with a steady clock that ran through the sleep, nothing jumped): a new answer puts it right.
+    const due = late || jumped(readAt) ? `jump ${readAt.wall}`
       : over ? `all ${view.expires_at}` : codeExpired ? `code ${code.expires_at}` : null
     if (!due || reading.current) return
     // A newer answer, from whatever asked for it, ends the wait and the count.
@@ -68,7 +69,12 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
       const retry = reply.state === 'problem' ? reply.problem.retry_after_seconds : undefined
       failed.current = { answer: readAt, count, from: moment(), ms: retry ? retry * 1000 : backoffMs(count) }
     })
-  }, [now, serverNow, readAt, allEnds, codeExpired, view.expires_at, code.expires_at, receive])
+  }, [now, serverNow, readAt, late, allEnds, codeExpired, view.expires_at, code.expires_at, receive])
+
+  // "The current code still works" stops being true when that code expires.
+  useEffect(() => {
+    if (codeExpired) setMessage((shown) => (shown?.key === 'cantResend' ? null : shown))
+  }, [codeExpired])
 
   const limited = (problem: Problem) => {
     if (problem.code !== 'rate_limited' || !problem.retry_after_seconds) return false
@@ -179,6 +185,7 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
             <ErrorText id="code-message">
               {shownError.key === 'incorrect' ? t('code.incorrect', { count: shownError.count })
                 : shownError.key === 'outcomeUnknown' && noSends ? t('code.outcomeUnknownNoMore')
+                : shownError.key === 'cantResend' && codeExpired ? t('fallback.cantSend')
                 : t(`code.${shownError.key}`)}
             </ErrorText>
           )}
