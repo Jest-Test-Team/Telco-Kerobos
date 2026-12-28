@@ -75,9 +75,11 @@ func (c *cluster) faultyAdapters() func() (stop func()) {
 	args := func(id string, more ...string) []string {
 		return append([]string{"adapter", "--id=" + id, "--listen=" + addresses[id], "--tls-dir=" + filepath.Join(tls, id)}, more...)
 	}
+	measuredPath := map[string]*exec.Cmd{} // the adapters the measured traffic goes through
 	for _, id := range []string{"mock-camara", "mock-sms", "mock-voice"} {
-		_, up := c.running(env, args(id)...)
+		cmd, up := c.running(env, args(id)...)
 		await(c.t, up)
+		measuredPath[id] = cmd
 	}
 	control := freePort(c.t)
 	_, up := c.running(env, args("mock-sms-slow", "--control="+control)...)
@@ -167,6 +169,9 @@ func (c *cluster) faultyAdapters() func() (stop func()) {
 		return func() {
 			cancel()
 			wg.Wait()
+			for _, id := range []string{"mock-camara", "mock-sms", "mock-voice"} {
+				c.failedCalls(id, c.logged(measuredPath[id]))
+			}
 			c.t.Logf("beside: the crashing adapter was killed %d times; %d sends asked of the two, answered %v", killed.Load(),
 				asked.Load(), answers)
 			c.t.Log("beside: attempts " + c.one(`SELECT coalesce(string_agg(x, ', '), 'none') FROM (SELECT adapter_id || ' ' ||
@@ -174,4 +179,34 @@ func (c *cluster) faultyAdapters() func() (stop func()) {
 				GROUP BY adapter_id, outcome ORDER BY 1) q`))
 		}
 	}
+}
+
+// failedCalls logs what an adapter wrote about a call that failed or was refused, with its time. An adapter writes
+// a line only for a request it has read: a connection or handshake that failed leaves none.
+func (c *cluster) failedCalls(id, output string) {
+	c.t.Helper()
+	lines, failed := 0, 0
+	for line := range strings.Lines(output) {
+		var l struct {
+			Time, Level, Msg, Capability, State, Outcome, Reason string
+			Refused                                              bool
+		}
+		if json.Unmarshal([]byte(line), &l) != nil {
+			failed++
+			c.t.Logf("%s wrote: %s", id, strings.TrimSpace(line))
+			continue
+		}
+		if l.Msg == "adapter listening" {
+			continue
+		}
+		lines++
+		if l.Level == "INFO" && (l.Msg == "send" && l.Outcome == "accepted" ||
+			(l.Msg == "sim_swap" || l.Msg == "number") && l.State != "unavailable" || l.Msg == "callback" && !l.Refused) {
+			continue
+		}
+		failed++
+		c.t.Logf("%s %s %s: %s capability %q state %q outcome %q reason %q refused %v", id, l.Time, l.Level, l.Msg,
+			l.Capability, l.State, l.Outcome, l.Reason, l.Refused)
+	}
+	c.t.Logf("%s: %d lines about calls, %d of them failed or refused", id, lines, failed)
 }

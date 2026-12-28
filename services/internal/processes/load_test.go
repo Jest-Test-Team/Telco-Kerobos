@@ -167,6 +167,15 @@ func TestLoad(t *testing.T) {
 			return
 		} else if r["status"] != "verified" {
 			m.add("submit code", 0, fmt.Sprint("status ", r["status"]))
+			// what the database holds behind the decision: names and times only, no number and no code
+			var row string
+			if err := c.admin.QueryRow(context.Background(), `SELECT format('asked %s; verification created %s status %s; sim_swap %s reason %s observed %s; network mismatch %s; decision reasons %s',
+				tg.clock(), created_at, status, sim_swap_state, signals->'sim_swap'->>'reason', signals->'sim_swap'->>'observed_at',
+				signals->'network_number_mismatch'->>'state', decision_reasons) FROM tg.verifications WHERE verification_id=$1`,
+				vid).Scan(&row); err != nil {
+				row = "not read: " + err.Error()
+			}
+			t.Logf("status %v: %s", r["status"], row)
 			return
 		}
 		m.post("issue evidence", path+"/evidence", key, "", map[string]any{"nonce": testenv.Nonce, "transaction": testenv.Txn()}, 201)
