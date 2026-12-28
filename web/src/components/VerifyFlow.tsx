@@ -83,7 +83,7 @@ export function VerifyFlow() {
         await reconnected(signal)
         if (!signal.aborted) setScreen({ kind: 'checking', offline: false })
       } else if (reply.state === 'problem' && reply.problem.code === 'idempotency_in_progress') {
-        await sleep(2000, signal)
+        await sleep(Math.max(2000, (reply.problem.retry_after_seconds ?? 0) * 1000), signal)
       } else {
         if (!receive(reply)) startFailed(reply)
         return

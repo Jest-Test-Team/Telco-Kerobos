@@ -114,8 +114,10 @@ function WaitingForReview({ snapshot, receive }: StepProps) {
     setChecking(true)
     nextCheck.current = { from: moment(), ms: POLL_MS }
     const reply = await api('GET')
-    if (receive(reply)) setFailed(false)
-    else {
+    if (receive(reply)) {
+      setFailed(false)
+      retryAfter.current = null
+    } else {
       setFailed(true)
       const retry = reply.state === 'problem' ? reply.problem.retry_after_seconds : undefined
       if (retry) {
@@ -140,7 +142,8 @@ function WaitingForReview({ snapshot, receive }: StepProps) {
     // After such a jump, ask once for the service's time rather than trust this device's.
     const afterJump = ahead && free && jumpAsked.current !== readAt
     if (afterJump) jumpAsked.current = readAt
-    if (closed || afterJump || since(nextCheck.current.from) >= nextCheck.current.ms) void check()
+    // A Retry-After still holds if a later check by the person failed without one.
+    if (closed || afterJump || (free && since(nextCheck.current.from) >= nextCheck.current.ms)) void check()
   }, [now, serverTime, readAt, closesAt, check, checking])
 
   const closingSoon = closesAt - (serverTime + since(readAt)) <= 5 * 60_000

@@ -10,6 +10,8 @@ import type { StepProps } from './VerifyFlow'
 import { ErrorText, Heading, Live, Masked } from './ui'
 
 const ASK_AGAIN_MS = 2000
+/** After a read of our own fails without a Retry-After: 2, 4, 8, 16, then every 30 seconds. */
+const backoffMs = (failures: number) => Math.min(1000 * 2 ** failures, 30_000)
 
 type Message =
   | { key: 'incomplete' | 'outcomeUnknown' | 'submitFailed' | 'cantResend' | 'expired' }
@@ -29,6 +31,9 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
   const [noMore, setNoMore] = useState(false)
   const press = useRef<{ id: string; code: string } | null>(null)
   const asked = useRef<{ what: string; at: Moment } | null>(null)
+  const reading = useRef(false)
+  /** Our own reads that failed since the answer read at `answer`, and the wait the last one set. */
+  const failed = useRef<{ answer: Moment; count: number; from: Moment; ms: number } | null>(null)
 
   const { view, serverTime, readAt } = snapshot
   const code = view.code!
@@ -48,11 +53,20 @@ export function EnterCode({ snapshot, receive, restart }: StepProps) {
     // After a jump of this device's clock the countdown may be wrong: a new answer puts it right.
     const due = jumped(readAt) ? `jump ${readAt.wall}`
       : over ? `all ${view.expires_at}` : codeExpired ? `code ${code.expires_at}` : null
-    if (!due) return
+    if (!due || reading.current) return
+    // A newer answer, from whatever asked for it, ends the wait and the count.
+    const failure = failed.current?.answer === readAt ? failed.current : null
+    if (failure && since(failure.from) < failure.ms) return
     if (asked.current?.what === due && !(over && since(asked.current.at) >= ASK_AGAIN_MS)) return
     asked.current = { what: due, at: moment() }
+    reading.current = true
     void api('GET').then((reply) => {
-      if (!receive(reply)) asked.current = null
+      reading.current = false
+      if (receive(reply)) return
+      asked.current = null
+      const count = (failure?.count ?? 0) + 1
+      const retry = reply.state === 'problem' ? reply.problem.retry_after_seconds : undefined
+      failed.current = { answer: readAt, count, from: moment(), ms: retry ? retry * 1000 : backoffMs(count) }
     })
   }, [now, serverNow, readAt, allEnds, codeExpired, view.expires_at, code.expires_at, receive])
 
