@@ -307,6 +307,11 @@ func TestT07_ARejectedNumberLooksLikeASend(t *testing.T) {
 	want(t, submitAs(e, vid, a, code), 422, "code", "code_incorrect", "attempts_remaining", "4")
 }
 
+// another is a second provider: two of one channel never share an id.
+type another struct{ *sender }
+
+func (another) ID() string { return "mock-sms" }
+
 // counted records how often a provider was asked.
 type counted struct {
 	provider.CodeSender
@@ -326,7 +331,7 @@ func TestT07_ARejectionDoesNotFailOver(t *testing.T) {
 		first provider.SendOutcome
 		asked int
 	}{{provider.Rejected, 0}, {provider.Ambiguous, 0}, {provider.NotSent, 1}} {
-		second := &counted{CodeSender: &sender{provider.Accepted}}
+		second := &counted{CodeSender: another{&sender{provider.Accepted}}}
 		e.Svc.Providers.Senders["sms"] = []provider.CodeSender{&sender{c.first}, second}
 		a := someone(40 + n)
 		vid := open(e, 40+n, a)

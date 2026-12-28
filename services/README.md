@@ -61,6 +61,11 @@ at most 20 calls at once to an adapter for one capability, one tenant at most ha
 (`providers.tenant_share_percent`), and after 5 failures in a row stops calling it for 30 s. `tg.tenants.send_adapters`
 limits who may carry a tenant's codes; empty allows all.
 
+In demo builds `adapter --control=127.0.0.1:<port>` lets a test say how the next message calls go:
+`POST /faults` with `{"next":["not_sent"]}` (`accepted`, `rejected`, `not_sent`, `ambiguous`, `slow`, `crash_before`,
+`crash_after`) and `GET /requests` for what it received (operation, attempt and time only). Anybody on the machine
+can use that port; other builds refuse the flag.
+
 ## Signing keys
 
 ```sh

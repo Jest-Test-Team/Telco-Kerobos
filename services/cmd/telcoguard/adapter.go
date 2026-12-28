@@ -45,6 +45,7 @@ func serveAdapter(ctx context.Context, args []string) error {
 	id := flags.String("id", "", "adapter id, such as mock-sms")
 	listen := flags.String("listen", "", "loopback host:port")
 	dir := flags.String("tls-dir", "", "this adapter's certificate directory")
+	control := flags.String("control", "", "demo builds: loopback host:port to say how the next calls go")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -63,6 +64,13 @@ func serveAdapter(ctx context.Context, args []string) error {
 	backend, descriptor, err := adapter.Mock(*id, delivery, time.Now)
 	if err != nil {
 		return err
+	}
+	if *control != "" {
+		var stop func()
+		if backend, stop, err = controlled(*control, backend, log); err != nil {
+			return err
+		}
+		defer stop()
 	}
 	tlsConfig, err := certs.Server(*dir, *id, time.Now())
 	if err != nil {

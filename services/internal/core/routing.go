@@ -94,8 +94,8 @@ func carry[T any](ctx context.Context, slot *router.Call, limit time.Duration, a
 
 // sendThrough hands one send to one adapter.
 func (s *Service) sendThrough(ctx context.Context, sender provider.CodeSender, slot *router.Call,
-	about router.Subject, op provider.SendOp) provider.SendOutcome {
-	return carry(ctx, slot, s.Timeouts.Send, about, op.Script, provider.Ambiguous,
+	limit time.Duration, about router.Subject, op provider.SendOp) provider.SendOutcome {
+	return carry(ctx, slot, limit, about, op.Script, provider.Ambiguous,
 		func(ctx context.Context) judged[provider.SendOutcome] {
 			if c, ok := sender.(*adapter.Client); ok {
 				o, r := c.SendResult(ctx, op)

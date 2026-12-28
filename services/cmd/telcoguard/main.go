@@ -155,7 +155,8 @@ func serve(ctx context.Context, cfg *config.Config, admin, archive *pgxpool.Conf
 	case err := <-failed:
 		return err
 	case <-ctx.Done():
-		stop, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// longer than a send's budget, so that one in flight is settled rather than left to the sweeper
+		stop, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		return server.Shutdown(stop)
 	}

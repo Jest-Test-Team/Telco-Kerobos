@@ -153,6 +153,9 @@ func (s *Service) Send(ctx context.Context, p Principal, id, binding string, r S
 			return view, err
 		}
 	}
+	if err := s.settleStale(ctx, p.TenantID, id); err != nil {
+		return nil, err
+	}
 	var v *verification
 	var number string
 	var window int
@@ -216,6 +219,7 @@ func (s *Service) Send(ctx context.Context, p Principal, id, binding string, r S
 	var view *View // set when policy blocks the send
 	var senders []provider.CodeSender
 	crashPoint("send.before_reserve")
+	reserved := time.Now() // the send's budget counts from before the reservation
 	err = s.tx(ctx, p.TenantID, func(tx pgx.Tx) error {
 		view, refusal = nil, nil
 		if err := lockSubscriber(ctx, tx, p.TenantID, v.Subscriber); err != nil {
@@ -292,7 +296,7 @@ func (s *Service) Send(ctx context.Context, p Principal, id, binding string, r S
 	crashPoint("send.reserved")
 	// once a send is recorded it is carried out, whatever happens to the request
 	ctx = context.WithoutCancel(ctx)
-	if err := s.dispatch(ctx, r.Channel, op, senders, slot); err != nil {
+	if err := s.dispatch(ctx, r.Channel, op, senders, slot, reserved); err != nil {
 		return nil, err
 	}
 	crashPoint("send.settled")
@@ -314,22 +318,19 @@ func (s *Service) sent(ctx context.Context, tenant, id string) (view *View, err 
 // provider is closed as not sent, after which the request may make a send of its own; one that may have reached
 // a provider is unknown, keeps its reservation and is answered as such.
 func (s *Service) resumeSend(ctx context.Context, p Principal, id, operation string) (view *View, again bool, err error) {
-	var state, adapter string
+	var state string
 	read := func() error {
 		return db.InTenant(ctx, s.DB.Worker, p.TenantID, func(tx pgx.Tx) error {
-			return tx.QueryRow(ctx, `SELECT state, adapter_id FROM tg.code_sends WHERE tenant_id=$1 AND operation_id=$2
-				AND verification_id=$3`, p.TenantID, operation, id).Scan(&state, &adapter)
+			return tx.QueryRow(ctx, `SELECT state FROM tg.code_sends WHERE tenant_id=$1 AND operation_id=$2
+				AND verification_id=$3`, p.TenantID, operation, id).Scan(&state)
 		})
 	}
 	if err := read(); err != nil {
 		return nil, false, err
 	}
 	op := provider.SendOp{Target: provider.Target{Tenant: p.TenantID, VerificationID: id}, OperationID: operation}
-	switch state {
-	case "pending":
-		err = s.settle(ctx, op, adapter, provider.NotSent, "pending")
-	case "sending":
-		err = s.settle(ctx, op, adapter, provider.Ambiguous, "sending")
+	if state == "pending" || state == "sending" {
+		err = s.settle(ctx, op, stale(state), state)
 	}
 	if err == nil {
 		err = read()
@@ -348,39 +349,112 @@ func (s *Service) codeMAC(v *verification, code string) []byte {
 	return s.Keys.MAC("code", v.Tenant, v.ID, v.Subscriber, v.TxnDigest, code)
 }
 
-// dispatch moves the send to "sending", calls providers and records what happened. It runs as the worker role.
-// A kill switch thrown since the reservation still stops it here.
-func (s *Service) dispatch(ctx context.Context, channel string, op provider.SendOp, senders []provider.CodeSender,
-	slot *router.Call) error {
-	tag, err := s.DB.Worker.Exec(ctx, `UPDATE tg.code_sends SET state='sending' WHERE tenant_id=$1 AND operation_id=$2
-		AND state='pending' AND NOT EXISTS (SELECT 1 FROM tg.budgets WHERE budget_id IN ('*', $1) AND kill_switch)`,
-		op.Tenant, op.OperationID)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() != 1 {
-		if err := s.settle(ctx, op, senders[0].ID(), provider.NotSent, "pending"); err != nil {
+// One send has sendBudget from its reservation; a provider is claimed only in the first claimWithin of it, and no
+// call runs past the budget. Both are below the server's write timeout.
+const (
+	claimWithin = 10 * time.Second
+	sendBudget  = 15 * time.Second
+)
+
+// claim commits that sender is about to be called, as attempt k of the operation. No call is made without it, and
+// an error, a lost answer of the commit included, means that no call may be made. refused means that nothing may be
+// sent any more: the kill switch, the verification or its code are over, or the send is too old.
+func (s *Service) claim(ctx context.Context, op provider.SendOp, adapter string, k int) (refused error, err error) {
+	err = db.InTenant(ctx, s.DB.Worker, op.Tenant, func(tx pgx.Tx) error {
+		refused = nil
+		var live, killed bool
+		if err := tx.QueryRow(ctx, `SELECT status IN ('code_available','code_sent') AND expires_at > tg.clock(),
+			EXISTS (SELECT 1 FROM tg.budgets WHERE budget_id IN ('*', $1) AND kill_switch)
+			FROM tg.verifications WHERE tenant_id=$1 AND verification_id=$2 FOR SHARE`,
+			op.Tenant, op.VerificationID).Scan(&live, &killed); err != nil {
 			return err
 		}
-		return Fail(503, "service_unavailable")
+		from := "sending"
+		if k == 1 {
+			from = "pending"
+		}
+		tag, err := tx.Exec(ctx, `UPDATE tg.code_sends SET state='sending', adapter_id=$3 WHERE tenant_id=$1
+			AND operation_id=$2 AND state=$4 AND created_at > tg.clock() - make_interval(secs => $5)
+			AND code_expires_at > tg.clock()`, op.Tenant, op.OperationID, adapter, from, claimWithin.Seconds())
+		if err != nil {
+			return err
+		}
+		switch {
+		case killed:
+			refused = errKilled
+		case !live || tag.RowsAffected() != 1:
+			refused = noProvider(0)
+		}
+		if refused != nil {
+			return errRefused // nothing of this claim is kept
+		}
+		if k > 1 { // the one before certainly did not send
+			tag, err := tx.Exec(ctx, `UPDATE tg.code_attempts SET outcome='not_sent', settled_at=tg.clock()
+				WHERE tenant_id=$1 AND operation_id=$2 AND attempt=$3 AND outcome IS NULL`, op.Tenant, op.OperationID, k-1)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() != 1 {
+				return errors.New("the send was taken over")
+			}
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO tg.code_attempts (tenant_id, operation_id, attempt, adapter_id)
+			VALUES ($1,$2,$3,$4)`, op.Tenant, op.OperationID, k, adapter)
+		return err
+	})
+	if errors.Is(err, errRefused) {
+		err = nil
 	}
-	crashPoint("send.claimed")
-	outcome, used := provider.NotSent, senders[0]
+	return refused, err
+}
+
+var errRefused = errors.New("claim refused")
+
+// dispatch calls providers and records what happened. It runs as the worker role. The next provider is called
+// only after the one before certainly did not send, each after a claim of its own, and none twice.
+func (s *Service) dispatch(ctx context.Context, channel string, op provider.SendOp, senders []provider.CodeSender,
+	slot *router.Call, reserved time.Time) error {
+	defer func() { slot.Cancel() }()
+	outcome := provider.NotSent
 	about := s.about(op.Target)
 	var wait time.Duration
+	claimed := 0
 	for i, sender := range senders {
 		if i > 0 { // the first has its slot already
-			var err error
-			if slot, err = s.acquire(ctx, sender, channelCapability[channel], op.Tenant); err != nil {
+			next, err := s.acquire(ctx, sender, channelCapability[channel], op.Tenant)
+			if err != nil {
 				var no *router.Unavailable
 				if errors.As(err, &no) && no.Open {
 					wait = no.Wait
 				}
 				continue
 			}
+			slot = next
 		}
-		used = sender
-		if outcome = s.sendThrough(ctx, sender, slot, about, op); outcome != provider.NotSent {
+		left := time.Until(reserved.Add(sendBudget))
+		if left <= 0 {
+			break
+		}
+		refused, err := s.claim(ctx, op, sender.ID(), claimed+1)
+		if err != nil {
+			return err // the row stays as it is and is settled like one a crash left
+		}
+		if refused != nil {
+			from := "sending"
+			if claimed == 0 {
+				from = "pending"
+			}
+			if err := s.settle(ctx, op, provider.NotSent, from); err != nil {
+				return err
+			}
+			return refused
+		}
+		claimed++
+		crashPoint(fmt.Sprintf("send.claimed%d", claimed))
+		op.Attempt = claimed
+		outcome = s.sendThrough(ctx, sender, slot, min(s.Timeouts.Send, left), about, op)
+		crashPoint(fmt.Sprintf("send.called%d", claimed))
+		if outcome != provider.NotSent {
 			break
 		}
 	}
@@ -390,7 +464,11 @@ func (s *Service) dispatch(ctx context.Context, channel string, op provider.Send
 		outcome = provider.Ambiguous
 	}
 	crashPoint("send.dispatched")
-	if err := s.settle(ctx, op, used.ID(), outcome, "sending"); err != nil {
+	from := "sending"
+	if claimed == 0 {
+		from = "pending"
+	}
+	if err := s.settle(ctx, op, outcome, from); err != nil {
 		return err
 	}
 	if outcome == provider.NotSent {
@@ -399,10 +477,37 @@ func (s *Service) dispatch(ctx context.Context, channel string, op provider.Send
 	return nil
 }
 
+// settleStale settles a send of this verification that a dead process left in flight, so that a resend does not
+// run into it. It calls nobody.
+func (s *Service) settleStale(ctx context.Context, tenant, id string) error {
+	var op, state string
+	err := db.InTenant(ctx, s.DB.Worker, tenant, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT operation_id::text, state FROM tg.code_sends WHERE tenant_id=$1
+			AND verification_id=$2 AND state IN ('pending','sending') AND created_at < tg.clock() - interval '30 seconds'`,
+			tenant, id).Scan(&op, &state)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.settle(ctx, provider.SendOp{Target: provider.Target{Tenant: tenant, VerificationID: id}, OperationID: op},
+		stale(state), state)
+}
+
+// stale is what a send left in flight is settled as: one never claimed was never tried, any other may have been.
+func stale(state string) provider.SendOutcome {
+	if state == "pending" {
+		return provider.NotSent
+	}
+	return provider.Ambiguous
+}
+
 // settle records the outcome of a send that is still in state from, and does nothing otherwise. Only an
 // accepted, rejected or unknown send replaces the earlier code and is counted. A send that certainly did not
 // happen gives back its money and what it counted.
-func (s *Service) settle(ctx context.Context, op provider.SendOp, adapter string, outcome provider.SendOutcome, from string) error {
+func (s *Service) settle(ctx context.Context, op provider.SendOp, outcome provider.SendOutcome, from string) error {
 	return db.InTenant(ctx, s.DB.Worker, op.Tenant, func(tx pgx.Tx) error {
 		var status string
 		if err := tx.QueryRow(ctx, `SELECT status FROM tg.verifications WHERE tenant_id=$1 AND verification_id=$2
@@ -427,9 +532,13 @@ func (s *Service) settle(ctx context.Context, op provider.SendOp, adapter string
 			}
 		}
 		// a send that finishes after the verification did leaves no usable code
-		if _, err := tx.Exec(ctx, `UPDATE tg.code_sends SET state=$3, adapter_id=$4,
-			superseded_at = CASE WHEN $5 THEN superseded_at ELSE coalesce(superseded_at, tg.clock()) END
-			WHERE tenant_id=$1 AND operation_id=$2`, op.Tenant, op.OperationID, string(outcome), adapter, live); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE tg.code_sends SET state=$3,
+			superseded_at = CASE WHEN $4 THEN superseded_at ELSE coalesce(superseded_at, tg.clock()) END
+			WHERE tenant_id=$1 AND operation_id=$2`, op.Tenant, op.OperationID, string(outcome), live); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE tg.code_attempts SET outcome=$3, settled_at=tg.clock() WHERE tenant_id=$1
+			AND operation_id=$2 AND outcome IS NULL`, op.Tenant, op.OperationID, string(outcome)); err != nil {
 			return err
 		}
 		// an ambiguous send keeps its reservation: it may have been charged

@@ -44,7 +44,7 @@ Recommended over `serve` spawning them, because the core then never handles adap
 | Call | Request | Reply |
 |---|---|---|
 | `GET /v1/descriptor` | - | id, environment, capabilities, countries, max deadline, idempotency |
-| `POST /v1/send` | operation id, tenant, verification id, channel, number, code, locale, script, deadline | operation id, `accepted`/`rejected`/`not_sent`/`ambiguous`, provider reference |
+| `POST /v1/send` | operation id, attempt number, tenant, verification id, channel, number, code, locale, script, deadline | operation id, `accepted`/`rejected`/`not_sent`/`ambiguous`, provider reference |
 | `POST /v1/sim-swap`, `/v1/number` | operation id, number, window or authorization, script, deadline | operation id and the observation |
 | `POST /v1/callbacks` | raw headers and body | delivery reports, or refused |
 

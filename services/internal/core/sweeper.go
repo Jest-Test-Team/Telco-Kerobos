@@ -17,28 +17,24 @@ import (
 func (s *Service) expire(ctx context.Context) error {
 	w := s.DB.Worker
 	// sends left behind by a crash are never repeated: "sending" becomes unknown, "pending" was never tried
-	rows, err := w.Query(ctx, `SELECT tenant_id, operation_id::text, verification_id, channel, adapter_id, state
+	rows, err := w.Query(ctx, `SELECT tenant_id, operation_id::text, verification_id, state
 		FROM tg.code_sends WHERE state IN ('pending','sending') AND created_at < tg.clock() - interval '30 seconds'`)
 	if err != nil {
 		return err
 	}
 	type stuck struct {
-		op             provider.SendOp
-		adapter, state string
+		op    provider.SendOp
+		state string
 	}
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (x stuck, err error) {
-		err = r.Scan(&x.op.Tenant, &x.op.OperationID, &x.op.VerificationID, &x.op.Channel, &x.adapter, &x.state)
+		err = r.Scan(&x.op.Tenant, &x.op.OperationID, &x.op.VerificationID, &x.state)
 		return x, err
 	})
 	if err != nil {
 		return err
 	}
 	for _, x := range list {
-		outcome := provider.Ambiguous
-		if x.state == "pending" {
-			outcome = provider.NotSent
-		}
-		if err := s.settle(ctx, x.op, x.adapter, outcome, x.state); err != nil {
+		if err := s.settle(ctx, x.op, stale(x.state), x.state); err != nil {
 			return err
 		}
 	}

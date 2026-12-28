@@ -50,6 +50,7 @@ type Descriptor struct {
 type Send struct {
 	Protocol       int       `json:"protocol"`
 	OperationID    string    `json:"operation_id"`
+	Attempt        int       `json:"attempt"`
 	Tenant         string    `json:"tenant"`
 	VerificationID string    `json:"verification_id"`
 	Channel        string    `json:"channel"`

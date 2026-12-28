@@ -99,11 +99,17 @@ func TestTimeLimit_Send5sIsAmbiguous(t *testing.T) {
 }
 
 type sender struct {
+	id      string // "": mock-second; two providers of one channel never share an id
 	outcome provider.SendOutcome
 	calls   atomic.Int32
 }
 
-func (*sender) ID() string          { return "mock-second" }
+func (s *sender) ID() string {
+	if s.id != "" {
+		return s.id
+	}
+	return "mock-second"
+}
 func (*sender) Environment() string { return "mock" }
 func (s *sender) Send(context.Context, provider.SendOp) provider.SendOutcome {
 	s.calls.Add(1)
@@ -112,7 +118,7 @@ func (s *sender) Send(context.Context, provider.SendOp) provider.SendOutcome {
 
 func TestFailoverOnlyAfterADefiniteFailure(t *testing.T) {
 	e := env(t)
-	first, second := &sender{outcome: provider.NotSent}, &sender{outcome: provider.Accepted}
+	first, second := &sender{outcome: provider.NotSent}, &sender{id: "mock-sms", outcome: provider.Accepted}
 	e.Svc.Providers.Senders["sms"] = []provider.CodeSender{first, second}
 	vid := e.Start("+447700900701", sms, nil).String("verification_id")
 	if r := e.SendCode(vid, "sms"); r.Status != 200 || first.calls.Load() != 1 || second.calls.Load() != 1 {

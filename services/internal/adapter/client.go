@@ -168,7 +168,7 @@ func (c *Client) SendResult(ctx context.Context, op provider.SendOp) (provider.S
 	deadline := deadlineOf(ctx)
 	var r wire.SendReply
 	f := c.exchange(ctx, http.MethodPost, wire.PathSend, deadline, wire.Send{Protocol: wire.Protocol,
-		OperationID: op.OperationID, Tenant: op.Tenant, VerificationID: op.VerificationID, Channel: op.Channel,
+		OperationID: op.OperationID, Attempt: op.Attempt, Tenant: op.Tenant, VerificationID: op.VerificationID, Channel: op.Channel,
 		Number: op.Number, Code: op.Code, Locale: op.Locale, Script: op.Script, Deadline: deadline.Round(0)}, &r)
 	cancelled := errors.Is(ctx.Err(), context.Canceled)
 	if f != nil {

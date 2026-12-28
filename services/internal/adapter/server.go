@@ -145,7 +145,7 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request) {
 		capability, sender = wire.CapVoice, s.Backend.Voice
 	}
 	op := provider.SendOp{Target: provider.Target{Tenant: q.Tenant, VerificationID: q.VerificationID, Number: q.Number,
-		Script: q.Script}, OperationID: q.OperationID, Channel: q.Channel, Code: q.Code, Locale: q.Locale}
+		Script: q.Script}, OperationID: q.OperationID, Attempt: q.Attempt, Channel: q.Channel, Code: q.Code, Locale: q.Locale}
 	outcome, refused, ok := run(s, r.Context(), capability, q.Deadline, func(ctx context.Context) provider.SendOutcome {
 		return sender.Send(ctx, op)
 	})

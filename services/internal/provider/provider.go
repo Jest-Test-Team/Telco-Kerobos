@@ -42,6 +42,7 @@ type SimSwapResult struct {
 type SendOp struct {
 	Target
 	OperationID, Channel, Code, Locale string
+	Attempt                            int // which call of the operation this is, from 1
 }
 
 type SendOutcome string
