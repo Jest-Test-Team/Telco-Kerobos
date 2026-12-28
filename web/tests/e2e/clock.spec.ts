@@ -44,14 +44,17 @@ for (const locale of LOCALES) {
     test('a computer that slept shows the time left after it wakes', async ({ page }) => {
       await page.clock.install()
       await toCode(page, locale, 'network_unavailable')
-      // Slept, with a steady clock that stopped: only the computer's clock has moved.
-      await control('advance', { seconds: 120 })
+      // Slept, with a steady clock that stopped: only the computer's clock has moved. The service's clock
+      // moves 30 seconds more, so that its answer can be told from this device's own count, which shows 2:5x.
+      await control('advance', { seconds: 150 })
       await changeClock(page, 120_000)
-      await expect(page.getByText(timed(m.code.expiresIn, '2:[45]\\d'))).toBeVisible()
+      // The answer is on the screen. Before that, a later move of the service's clock would leave an old
+      // answer to arrive after the next sleep.
+      await expect(page.getByText(timed(m.code.expiresIn, '2:[0-2]\\d'))).toBeVisible()
       // Slept, with a steady clock that went on.
       await control('advance', { seconds: 120 })
       await page.clock.fastForward(120_000)
-      await expect(page.getByText(timed(m.code.expiresIn, '0:[45]\\d'))).toBeVisible()
+      await expect(page.getByText(timed(m.code.expiresIn, '0:[0-2]\\d'))).toBeVisible()
     })
 
     test('clock set back: the code screen still reaches "timed out"', async ({ page }) => {
