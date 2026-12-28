@@ -3,6 +3,7 @@ package adapter_test
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"io"
 	"log"
 	"net"
@@ -99,5 +100,38 @@ func TestBadReplies(t *testing.T) {
 				t.Error("requests", n)
 			}
 		})
+	}
+}
+
+// The core bounds what an adapter reports, whatever the adapter's own parser does.
+func TestReportsAreBounded(t *testing.T) {
+	report := func(id string) string {
+		return `{"event_id":"` + id + `","tenant":"t","operation_id":"o","outcome":"accepted"}`
+	}
+	many := func(n int) string { return strings.TrimSuffix(strings.Repeat(report("e")+",", n), ",") }
+	for name, c := range map[string]struct {
+		reports string
+		taken   int
+	}{
+		"a hundred":             {many(100), 100},
+		"a hundred and one":     {many(101), 0},
+		"an id of 128":          {report(strings.Repeat("x", 128)), 1},
+		"an id of 129":          {report(strings.Repeat("x", 129)), 0},
+		"no id":                 {report(""), 0},
+		"a zero byte in the id": {report(`a\u0000`), 0},
+	} {
+		client := rogue(t, func(w http.ResponseWriter, r *http.Request) {
+			var q struct {
+				OperationID string `json:"operation_id"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&q)
+			_, _ = io.WriteString(w, `{"protocol":1,"operation_id":"`+q.OperationID+`","reports":[`+c.reports+`]}`)
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		got, err := client.Reports(ctx, nil, []byte("x"))
+		cancel()
+		if len(got) != c.taken || (err == nil) != (c.taken > 0) {
+			t.Error(name, len(got), err)
+		}
 	}
 }

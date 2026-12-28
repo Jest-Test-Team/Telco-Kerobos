@@ -37,23 +37,48 @@ type Mark struct {
 // Less is the order in which marks are raised.
 func (m Mark) Less(o Mark) bool { return m.Epoch < o.Epoch || m.Epoch == o.Epoch && m.N < o.N }
 
-// ReadMark reads the mark; no file is the zero mark of a new installation.
-func ReadMark(dir string) (m Mark, err error) {
+// ErrMark is a mark that cannot say how new the database has to be: the file is damaged, or it is gone although
+// the database has counted before.
+var ErrMark = errors.New("the counter mark is lost")
+
+// ReadMark reads the mark. A missing file gives an error that is fs.ErrNotExist.
+func ReadMark(dir string) (Mark, error) {
+	var in struct{ Epoch, N *int64 }
 	b, err := os.ReadFile(filepath.Join(dir, markFile))
-	if errors.Is(err, fs.ErrNotExist) {
-		return m, nil
-	}
 	if err == nil {
-		err = json.Unmarshal(b, &m)
+		err = json.Unmarshal(b, &in)
 	}
-	if err == nil && (m.Epoch < 0 || m.N < 1) {
+	if err == nil && (in.Epoch == nil || in.N == nil || *in.Epoch < 0 || *in.N < 0) {
 		err = errors.New("no mark in it")
 	}
 	if err != nil {
-		return Mark{}, fmt.Errorf("%s cannot be read: %w", filepath.Join(dir, markFile), err)
+		return Mark{}, fmt.Errorf("%w: %s cannot be read: %w", ErrMark, filepath.Join(dir, markFile), err)
 	}
-	return m, nil
+	return Mark{*in.Epoch, *in.N}, nil
 }
+
+// Load reads the mark and holds it against the database. Only the holder of Lock may call it. A database that has
+// never counted gets the zero mark written before its first tick, so that a missing file means a lost one from then
+// on, also after a first start that died between its tick and the write. unknown says that the mark or the state
+// row is lost; err then says which.
+func Load(ctx context.Context, q Querier, dir string) (mark Mark, unknown bool, err error) {
+	mark, markErr := ReadMark(dir)
+	var have Mark
+	err = q.QueryRow(ctx, "SELECT epoch, n FROM tg.counter_state").Scan(&have.Epoch, &have.N)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return mark, true, errNoState
+	case err != nil:
+		return mark, false, err
+	case errors.Is(markErr, fs.ErrNotExist) && have == Mark{}:
+		return Mark{}, false, WriteMark(dir, Mark{})
+	case markErr != nil:
+		return mark, true, markErr
+	}
+	return mark, false, nil
+}
+
+var errNoState = errors.New("the database has no counter_state row")
 
 // WriteMark replaces the mark. Only the holder of Lock may call it.
 func WriteMark(dir string, m Mark) error {
@@ -114,7 +139,15 @@ type State struct {
 }
 
 // Step reads the mark, then raises the database's number, then writes the mark, all under the lock.
-func Step(ctx context.Context, q Querier, dir string) (s State, err error) {
+func Step(ctx context.Context, q Querier, dir string) (State, error) { return step(ctx, q, dir, false) }
+
+// Repair is a Step that also goes on when the mark or the state row is lost. It then counts as a detection, as
+// nobody knows how new the database is, and the mark is written anew.
+func Repair(ctx context.Context, q Querier, dir string) (State, error) {
+	return step(ctx, q, dir, true)
+}
+
+func step(ctx context.Context, q Querier, dir string, repair bool) (s State, err error) {
 	ctx, cancel := context.WithTimeout(ctx, tickTimeout)
 	defer cancel()
 	unlock, err := Lock(ctx, dir)
@@ -122,13 +155,13 @@ func Step(ctx context.Context, q Querier, dir string) (s State, err error) {
 		return s, err
 	}
 	defer unlock()
-	mark, err := ReadMark(dir)
-	if err != nil {
+	mark, unknown, err := Load(ctx, q, dir)
+	if err != nil && !(unknown && repair) {
 		return s, err
 	}
 	var detected, cause *string
-	err = q.QueryRow(ctx, "SELECT epoch, n, detected, hold_until, cause FROM tg.counter_tick($1, $2)", mark.Epoch,
-		mark.N).Scan(&s.Epoch, &s.N, &detected, &s.HoldUntil, &cause)
+	err = q.QueryRow(ctx, "SELECT epoch, n, detected, hold_until, cause FROM tg.counter_tick($1, $2, $3)", mark.Epoch,
+		mark.N, unknown).Scan(&s.Epoch, &s.N, &detected, &s.HoldUntil, &cause)
 	if err != nil {
 		return s, err
 	}
@@ -138,7 +171,8 @@ func Step(ctx context.Context, q Querier, dir string) (s State, err error) {
 	if cause != nil {
 		s.Cause = *cause
 	}
-	if mark.Less(s.Mark) { // the mark never goes down
+	crashPoint("counters.before_mark")
+	if unknown || mark.Less(s.Mark) { // otherwise the mark never goes down
 		err = WriteMark(dir, s.Mark)
 	}
 	return s, err
@@ -152,6 +186,9 @@ func Explain(cause string) string {
 			"recreated beside an old " + markFile + ")"
 	case "emptied":
 		return "counter tables of the database were emptied or replaced"
+	case "unknown":
+		return "the " + markFile + " or the database's record of it was lost, so how new the database is cannot " +
+			"be checked"
 	}
 	return cause
 }
@@ -198,8 +235,7 @@ func (g *Guard) Start(ctx context.Context) error {
 // describe keeps values that a database error may carry out of what is printed.
 func describe(err error) string {
 	var path *fs.PathError
-	var syntax *json.SyntaxError
-	if errors.As(err, &path) || errors.As(err, &syntax) {
+	if errors.Is(err, ErrMark) || errors.Is(err, errNoState) || errors.As(err, &path) {
 		return err.Error()
 	}
 	return db.Safe(err)
@@ -218,6 +254,9 @@ func (g *Guard) Run(ctx context.Context) {
 		at := time.Now()
 		s, err := Step(ctx, g.Pool, g.Dir)
 		switch {
+		case errors.Is(err, ErrMark) || errors.Is(err, errNoState):
+			g.last.Store(nil) // at once: nothing says how new the database is
+			g.Log.Error("this copy sends nothing", "error", describe(err), "command", ResumeCommand(g.Config))
 		case err != nil && ctx.Err() == nil:
 			g.Log.Error("the counters could not be raised; after 10 s this copy stops sending", "error", describe(err))
 		case err == nil:

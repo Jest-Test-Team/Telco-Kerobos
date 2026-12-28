@@ -149,7 +149,7 @@ func TestAMarkOrStateThatCannotBeReadStopsTheCounting(t *testing.T) {
 	e := testenv.New(t)
 	dir := t.TempDir()
 	step(e, dir)
-	for _, bad := range []string{"", "{", `{"epoch":0,"n":0}`, `{"epoch":-1,"n":5}`} {
+	for _, bad := range []string{"", "{", "{}", `{"epoch":1}`, `{"epoch":-1,"n":5}`} {
 		if err := os.WriteFile(filepath.Join(dir, "counter-mark"), []byte(bad), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -188,5 +188,59 @@ func TestACopyThatCannotCountSendsNothing(t *testing.T) {
 	e.Svc.Counters = g
 	if r := e.SendCode(v, "sms"); r.Status != 200 {
 		t.Fatalf("%s", r.Raw)
+	}
+}
+
+// Whatever was lost, repairing it counts as a detection: nobody knows how new the database is.
+func TestARepairClosesWhatABackupMayHaveBroughtBack(t *testing.T) {
+	mark := func(dir string) string { return filepath.Join(dir, "counter-mark") }
+	for name, lose := range map[string]func(e *testenv.Env, dir string) error{
+		"an unreadable mark": func(_ *testenv.Env, dir string) error { return os.WriteFile(mark(dir), []byte("{"), 0o600) },
+		"a missing mark":     func(_ *testenv.Env, dir string) error { return os.Remove(mark(dir)) },
+		"a missing row": func(e *testenv.Env, _ string) error {
+			e.Exec("DELETE FROM tg.counter_state")
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := testenv.New(t)
+			dir := t.TempDir()
+			step(e, dir)
+			before := step(e, dir)
+			queued := e.Queue("", phone(1), nil)
+			open := e.Start(phone(2), []string{"sms_otp"}, nil).String("verification_id")
+			session := e.SignIn("a-reviewer-1")
+			if err := lose(e, dir); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := counters.Step(context.Background(), e.Svc.DB.Worker, dir); err == nil {
+				t.Fatal("counting went on")
+			}
+			s, err := counters.Repair(context.Background(), e.Svc.DB.Worker, dir)
+			if err != nil || s.Detected != "unknown" || s.HoldUntil == nil || s.Epoch <= before.Epoch {
+				t.Fatal(s, err)
+			}
+			if r := session.List("status=manual_review"); r.Status != 401 {
+				t.Fatalf("the session lives: %d %s", r.Status, r.Raw)
+			}
+			for _, id := range []string{open, queued} {
+				if got := testenv.One[string](e, "SELECT status FROM tg.verifications WHERE verification_id=$1", id); got != "expired" {
+					t.Fatal(id, "is", got)
+				}
+			}
+			if got := testenv.One[string](e, "SELECT state FROM tg.review_cases WHERE verification_id=$1", queued); got != "expired" {
+				t.Fatal("the case is", got)
+			}
+			if n := testenv.One[int](e, "SELECT count(*) FROM tg.audit_events WHERE action='counters.hold' AND target_id='unknown'"); n != 1 {
+				t.Fatal(n, "audit events")
+			}
+			if kept, err := counters.ReadMark(dir); err != nil || kept != s.Mark {
+				t.Fatal(kept, err)
+			}
+			if after := step(e, dir); after.Detected != "" {
+				t.Fatalf("%+v", after)
+			}
+		})
 	}
 }

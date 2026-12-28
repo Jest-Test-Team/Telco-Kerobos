@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"strings"
 	"time"
 
@@ -67,6 +68,10 @@ func counterStatus(ctx context.Context, conn *pgx.Conn, dir, path string) error 
 	if err != nil && !missing {
 		return err
 	}
+	// a database that has never counted needs no file yet
+	if errors.Is(markErr, fs.ErrNotExist) && have == (counters.Mark{}) && !missing {
+		markErr = nil
+	}
 	end := "end the hold with: " + counters.ResumeCommand(path)
 	switch {
 	case markErr != nil:
@@ -93,26 +98,19 @@ func counterStatus(ctx context.Context, conn *pgx.Conn, dir, path string) error 
 	return nil
 }
 
-// counterResume trusts what is there: it repairs what stops a start, lets a detection run, and ends the hold.
+// counterResume ends the hold. A lost mark or state row is repaired first, which runs the detection, so that what
+// an old backup may have brought back is closed before anything is sent.
 func counterResume(ctx context.Context, conn *pgx.Conn, cfg *config.Config, admin *pgxpool.Config, why string) error {
 	ring, err := ring(ctx, cfg, admin)
 	if err != nil {
 		return err
 	}
-	repaired, err := repairCounters(ctx, conn, cfg.KeysDir)
+	state, err := counters.Repair(ctx, conn, cfg.KeysDir)
 	if err != nil {
 		return err
 	}
-	state, err := counters.Step(ctx, conn, cfg.KeysDir)
-	if err != nil {
-		return err
-	}
-	if state.HoldUntil == nil && !repaired {
+	if state.HoldUntil == nil {
 		return errors.New("sending is not held: nothing to resume")
-	}
-	cause := state.Cause
-	if cause == "" {
-		cause = "repair"
 	}
 	err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `UPDATE tg.counter_state SET hold_until=NULL, cause=NULL, resumed_at=tg.clock(),
@@ -121,40 +119,12 @@ func counterResume(ctx context.Context, conn *pgx.Conn, cfg *config.Config, admi
 		}
 		_, err := tx.Exec(ctx, `INSERT INTO tg.audit_events (tenant_id, actor_type, actor_id, action, target_id, detail)
 			VALUES ('*','admin',session_user,'counters.resume',$1,jsonb_build_object('reason_hmac', $2::text))`,
-			cause, hex.EncodeToString(ring.MAC("reason", why)))
+			state.Cause, hex.EncodeToString(ring.MAC("reason", why)))
 		return err
 	})
 	if err != nil {
 		return err
 	}
-	if state.Cause != "" {
-		fmt.Printf("the hold has ended; it was held because %s\n", counters.Explain(state.Cause))
-	} else {
-		fmt.Println("the counter mark is repaired; sending is not held")
-	}
+	fmt.Printf("the hold has ended; it was held because %s\n", counters.Explain(state.Cause))
 	return nil
-}
-
-// repairCounters puts back a missing counter_state row or an unreadable mark, both above whatever is known.
-func repairCounters(ctx context.Context, conn *pgx.Conn, dir string) (repaired bool, err error) {
-	unlock, err := counters.Lock(ctx, dir)
-	if err != nil {
-		return false, err
-	}
-	defer unlock()
-	mark, markErr := counters.ReadMark(dir)
-	tag, err := conn.Exec(ctx, `INSERT INTO tg.counter_state (epoch, n) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-		mark.Epoch+1, mark.N)
-	if err != nil {
-		return false, err
-	}
-	if markErr == nil {
-		return tag.RowsAffected() == 1, nil
-	}
-	var m counters.Mark
-	err = conn.QueryRow(ctx, "UPDATE tg.counter_state SET epoch = epoch + 1, n = n + 1 RETURNING epoch, n").Scan(&m.Epoch, &m.N)
-	if err != nil {
-		return false, err
-	}
-	return true, counters.WriteMark(dir, m)
 }

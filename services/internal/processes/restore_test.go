@@ -230,3 +230,66 @@ func TestAnUnreadableMarkStopsTheStart(t *testing.T) {
 		t.Fatalf("after the repair: %d %s", r.Status, r.Raw)
 	}
 }
+
+// Deleting the mark does not switch the check off: no copy starts, a running one stops sending, resume repairs.
+func TestADeletedMarkStopsSending(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	p := c.start("")
+	if r := attempt(p, 1); r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Raw)
+	}
+	mark := filepath.Join(c.dir(), "counter-mark")
+	remove := func() {
+		unlock, err := counters.Lock(context.Background(), c.dir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+		if err := os.Remove(mark); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remove()
+	time.Sleep(3 * time.Second)
+	if r := attempt(p, 2); r.Status != 503 {
+		t.Fatalf("a running copy sent without a mark: %d %s", r.Status, r.Raw)
+	}
+	if _, err := os.Stat(mark); err == nil {
+		t.Fatal("the mark was written again by itself")
+	}
+	p.stop()
+	out, code := c.run("serve", "--config", c.config)
+	_, command, found := strings.Cut(out, "then run: ")
+	if code != 1 || !found {
+		t.Fatal(code, out)
+	}
+	out, code = c.run("counters", "status", "--config", c.config)
+	if code != 0 || !strings.Contains(out, "no copy can start") {
+		t.Fatal(code, out)
+	}
+	if out, code := c.follow(strings.TrimSpace(command), "the file was deleted"); code != 0 ||
+		!strings.Contains(out, "how new the database is cannot be checked") {
+		t.Fatal(code, out)
+	}
+	if r := attempt(c.start(""), 3); r.Status != 200 {
+		t.Fatalf("after the repair: %d %s", r.Status, r.Raw)
+	}
+}
+
+// A first start that dies between its first count and the write of the file must not look like a deleted mark.
+func TestAFirstStartKilledBeforeTheMarkIsWritten(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	cmd := exec.CommandContext(t.Context(), binary.path, "serve", "--config", c.config)
+	cmd.Env = append(os.Environ(), "TELCOGUARD_DATABASE_URL="+c.db, "TELCOGUARD_CRASH_AT=counters.before_mark")
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("not killed: %s", out)
+	}
+	if got := c.one("SELECT n::text FROM tg.counter_state"); got != "1" {
+		t.Fatal("counted", got)
+	}
+	if r := attempt(c.start(""), 1); r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Raw)
+	}
+}

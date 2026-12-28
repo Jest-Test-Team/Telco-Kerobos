@@ -310,8 +310,9 @@ older evidence is over by itself.
 
 **As built.** Each tick is one call of `tg.counter_tick` with the mark read under the lock, so comparing, detecting
 and raising are one transaction. Closing includes pending review cases, which expire as if their time had run out, so
-that a case decided after the backup cannot be decided again. `resume` also repairs a mark that cannot be read and a
-missing `counter_state` row. The reason is kept in `counter_state` for `counters status`; the audit event holds its
+that a case decided after the backup cannot be decided again. `resume` also repairs a mark that cannot be read or was
+deleted, and a missing `counter_state` row; a repair counts as a detection (cause `unknown`). So that a missing file
+means a lost one, a database that has never counted gets a `(0, 0)` mark written before its first tick. The reason is kept in `counter_state` for `counters status`; the audit event holds its
 keyed hash only. A copy whose loop is stale answers `503` with `Retry-After: 5`.
 
 **Saying why.** The log line and `counters status` name the cause and the exact command that ends the hold:

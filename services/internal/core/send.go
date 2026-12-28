@@ -563,6 +563,12 @@ func (s *Service) settle(ctx context.Context, op provider.SendOp, asked provider
 			return err
 		}
 		live := status == "code_available" || status == "code_sent"
+		// reports about the other attempts of this send: one that was delivered settles it, however this one ended
+		var delivered *string
+		if err := tx.QueryRow(ctx, `SELECT min(adapter_id) FROM tg.code_attempts WHERE tenant_id=$1 AND operation_id=$2
+			AND outcome IS NOT NULL AND delivery='accepted'`, op.Tenant, op.OperationID).Scan(&delivered); err != nil {
+			return err
+		}
 		var adapterID string
 		var delivery *string
 		err = tx.QueryRow(ctx, `SELECT adapter_id, delivery FROM tg.code_attempts WHERE tenant_id=$1 AND operation_id=$2
@@ -582,6 +588,14 @@ func (s *Service) settle(ctx context.Context, op provider.SendOp, asked provider
 		case outcome == provider.Ambiguous:
 			outcome = provider.Rejected
 		}
+		attempted := outcome  // what the attempt in flight came to
+		if delivered != nil { // its alarm was raised when the report came
+			outcome = provider.Accepted
+			if _, err := tx.Exec(ctx, `UPDATE tg.code_sends SET adapter_id=$3 WHERE tenant_id=$1 AND operation_id=$2`,
+				op.Tenant, op.OperationID, *delivered); err != nil {
+				return err
+			}
+		}
 		if outcome != provider.NotSent {
 			if _, err := tx.Exec(ctx, `UPDATE tg.code_sends SET superseded_at=tg.clock() WHERE tenant_id=$1
 				AND verification_id=$2 AND superseded_at IS NULL AND operation_id <> $3`,
@@ -596,7 +610,7 @@ func (s *Service) settle(ctx context.Context, op provider.SendOp, asked provider
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE tg.code_attempts SET outcome=$3, settled_at=tg.clock() WHERE tenant_id=$1
-			AND operation_id=$2 AND outcome IS NULL`, op.Tenant, op.OperationID, string(outcome)); err != nil {
+			AND operation_id=$2 AND outcome IS NULL`, op.Tenant, op.OperationID, string(attempted)); err != nil {
 			return err
 		}
 		// an ambiguous send keeps its reservation: it may have been charged

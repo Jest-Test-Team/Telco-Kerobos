@@ -604,7 +604,12 @@ paths:
                   value: {"type": "https://telcoguard.example/problems/rate_limited", "title": "Rate limited", "status": 429, "code": "rate_limited", "request_id": "req_0197f3a2", "limit_scope": "code_checks", "retry_after_seconds": 840}
         '500': { $ref: '#/components/responses/InternalError' }
         '503':
-          description: "`service_unavailable` or `provider_unavailable`. Fail closed."
+          description: |
+            `service_unavailable` or `provider_unavailable`. Fail closed. For `provider_unavailable`, `Retry-After` is
+            the seconds until a provider that was closed off after failures is tried again (1 to 30), otherwise 5.
+            Sending a code is also refused with `service_unavailable` while a kill switch is on, and for 24 h after the
+            service detects that its counter tables were restored or emptied, unless an operator of the service ends
+            the hold earlier. These two carry no `Retry-After`.
           headers:
             Retry-After: { $ref: '#/components/headers/RetryAfter' }
           content:
@@ -1523,11 +1528,7 @@ components:
     ServiceUnavailable:
       description: |
         `service_unavailable`: TelcoGuard's database, limiter or signer is down. `provider_unavailable` (send code
-        only): no provider can definitely take the message. Fail closed. It carries `Retry-After`: the seconds until a
-        provider that was closed off after failures is tried again (1 to 30), otherwise 5.
-        Sending a code is also refused with `service_unavailable` while a kill switch is on, and for 24 h after the
-        service detects that its counter tables were restored or emptied, unless an operator of the service ends the
-        hold earlier. These two carry no `Retry-After`.
+        only): no provider can definitely take the message. Fail closed.
       headers:
         Retry-After: { $ref: '#/components/headers/RetryAfter' }
       content:

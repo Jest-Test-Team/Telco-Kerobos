@@ -223,3 +223,55 @@ func TestCallbackWhileTheSendIsInFlight(t *testing.T) {
 		})
 	}
 }
+
+func TestCallbackWithAnUpperCaseOperationID(t *testing.T) {
+	e := env(t)
+	r := reports(t, e)
+	want(t, sendNew(e, 1, someone(1)), 200)
+	op := r.ops[0]
+	op.OperationID = strings.ToUpper(op.OperationID)
+	want(t, signed(e, "event-1", op, "delivered"), 204)
+	if got := books(e); !strings.HasPrefix(got, "accepted; spent 5;") {
+		t.Error(got)
+	}
+}
+
+// during is a second provider that lets something happen while it is being called.
+type during struct{ do func() }
+
+func (during) ID() string          { return "mock-second" }
+func (during) Environment() string { return "mock" }
+func (d during) Send(context.Context, provider.SendOp) provider.SendOutcome {
+	d.do()
+	return provider.NotSent
+}
+
+// The first attempt was recorded not sent and the second runs, when the first turns out to have delivered. Then the
+// second sends nothing: the send is accepted all the same, its money stays booked and its code works.
+func TestDeliveredByAnEarlierAttempt(t *testing.T) {
+	e := env(t)
+	var r *reporting
+	r = reports(t, e, during{func() {
+		if got := signed(e, "first", r.ops[0], "delivered"); got.Status != 204 {
+			t.Error(got.Status, string(got.Raw))
+		}
+	}})
+	r.send = func(provider.SendOp) provider.SendOutcome { return provider.NotSent }
+	sent := sendNew(e, 1, someone(1))
+	want(t, sent, 200, "status", "code_sent")
+	if got := books(e); !strings.HasPrefix(got, "accepted; spent 5;") || !strings.HasSuffix(got, "sends 1") {
+		t.Error(got)
+	}
+	if got := attempts(e); got != "1 mock-sms not_sent, 2 mock-second not_sent" {
+		t.Error(got)
+	}
+	if got := testenv.One[string](e, "SELECT adapter_id FROM tg.code_sends"); got != "mock-sms" {
+		t.Error(got)
+	}
+	if n := testenv.One[int](e, "SELECT count(*) FROM tg.audit_events WHERE action='send.delivered_after_not_sent'"); n != 1 || raised(e) != 1 {
+		t.Error("audit", n, "alarms", raised(e))
+	}
+	if got := testenv.One[bool](e, "SELECT superseded_at IS NULL FROM tg.code_sends"); !got {
+		t.Error("the code the person has is void")
+	}
+}

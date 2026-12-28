@@ -61,7 +61,11 @@ func TestUpgradeFromPhaseThree(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pools.Close)
-	s, err := counters.Step(ctx, pools.Worker, t.TempDir())
+	dir := t.TempDir() // phase 3 had no mark: it is written before the first count
+	s, err := counters.Step(ctx, pools.Worker, dir)
+	if mark, markErr := counters.ReadMark(dir); markErr != nil || mark != s.Mark {
+		t.Fatal(mark, markErr)
+	}
 	if err != nil || s.Detected != "" || s.HoldUntil != nil {
 		t.Fatal("an upgrade trusts what is there:", s, err)
 	}

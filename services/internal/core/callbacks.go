@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"errors"
+	"regexp"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -58,16 +60,23 @@ func (s *Service) Callback(ctx context.Context, adapterID string, headers []prov
 	return nil
 }
 
+var uuidR = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
+
 // report records one authenticated report, once, with its effect in the same transaction. It takes the locks in
 // the order settle does.
 func (s *Service) report(ctx context.Context, adapterID string, r provider.Report) error {
+	if !uuidR.MatchString(r.OperationID) { // no dispatch has such an id
+		s.Log.Warn("callback about no dispatch of this adapter", "adapter", adapterID)
+		return nil
+	}
+	r.OperationID = strings.ToLower(r.OperationID)
 	return db.InTenant(ctx, s.DB.Worker, r.Tenant, func(tx pgx.Tx) error {
 		var verification, state string
 		var attempt int
 		var outcome *string
 		// matched to the dispatch: this adapter was called for this tenant's operation
 		err := tx.QueryRow(ctx, `SELECT c.verification_id FROM tg.code_sends c JOIN tg.code_attempts a
-			USING (tenant_id, operation_id) WHERE c.tenant_id=$1 AND c.operation_id::text=$2 AND a.adapter_id=$3`,
+			USING (tenant_id, operation_id) WHERE c.tenant_id=$1 AND c.operation_id=$2 AND a.adapter_id=$3`,
 			r.Tenant, r.OperationID, adapterID).Scan(&verification)
 		if errors.Is(err, pgx.ErrNoRows) {
 			s.Log.Warn("callback about no dispatch of this adapter", "adapter", adapterID)

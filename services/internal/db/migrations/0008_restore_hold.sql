@@ -8,7 +8,7 @@ CREATE TABLE counter_state (
   epoch      bigint NOT NULL DEFAULT 0,   -- raised at every detection
   n          bigint NOT NULL DEFAULT 0,   -- raised every second by every copy
   hold_until timestamptz,
-  cause      text CHECK (cause IN ('restored','emptied')),
+  cause      text CHECK (cause IN ('restored','emptied','unknown')),
   resumed_at     timestamptz,
   resumed_reason text          -- the last "counters resume", for counters status
 );
@@ -42,8 +42,9 @@ $$;
 
 -- One step of a copy's counter loop. p_epoch and p_n are the mark kept outside the database, read before this call
 -- and under its lock. A database behind the mark, or a missing marker, is detected here once: the markers are put
--- back, sending is held, operators are signed out and unfinished verifications closed.
-CREATE FUNCTION counter_tick(p_epoch bigint, p_n bigint)
+-- back, sending is held, operators are signed out and unfinished verifications closed. p_unknown ("counters resume"
+-- only) says that the mark or the state row was lost, so nobody knows how new the database is: that is detected too.
+CREATE FUNCTION counter_tick(p_epoch bigint, p_n bigint, p_unknown boolean DEFAULT false)
 RETURNS TABLE (epoch bigint, n bigint, detected text, hold_until timestamptz, cause text)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = tg, pg_temp AS $$
 #variable_conflict use_column
@@ -53,8 +54,14 @@ DECLARE
   r record;
 BEGIN
   SELECT * INTO s FROM counter_state FOR UPDATE;
-  IF NOT FOUND THEN RAISE EXCEPTION 'counter_state has no row' USING ERRCODE = 'no_data_found'; END IF;
-  IF (s.epoch, s.n) < (p_epoch, p_n) THEN
+  IF NOT FOUND THEN
+    IF NOT p_unknown THEN RAISE EXCEPTION 'counter_state has no row' USING ERRCODE = 'no_data_found'; END IF;
+    INSERT INTO counter_state DEFAULT VALUES ON CONFLICT DO NOTHING;
+    SELECT * INTO s FROM counter_state FOR UPDATE;
+  END IF;
+  IF p_unknown THEN
+    why := 'unknown';
+  ELSIF (s.epoch, s.n) < (p_epoch, p_n) THEN
     why := 'restored';
   ELSIF NOT counters_marked() THEN
     why := 'emptied';
@@ -80,8 +87,8 @@ BEGIN
   RETURN QUERY SELECT s.epoch, s.n, why, CASE WHEN s.hold_until > clock() THEN s.hold_until END,
     CASE WHEN s.hold_until > clock() THEN s.cause END;
 END $$;
-REVOKE ALL ON FUNCTION put_counter_markers(), counters_marked(), counter_tick(bigint, bigint) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION counter_tick(bigint, bigint) TO tg_worker;
+REVOKE ALL ON FUNCTION put_counter_markers(), counters_marked(), counter_tick(bigint, bigint, boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION counter_tick(bigint, bigint, boolean) TO tg_worker;
 GRANT SELECT ON counter_state TO tg_worker;  -- a claim looks at the hold
 
 CREATE OR REPLACE FUNCTION reserve_spend(p_operation uuid, p_country text, p_amount int, p_commit boolean)

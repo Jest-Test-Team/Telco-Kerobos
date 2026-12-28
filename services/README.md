@@ -112,8 +112,10 @@ out, and unfinished verifications and review cases are closed. The same is true 
 5. Check what an old backup brings back: disabled operators, revoked API keys, and revoked key sets (revoke again).
 6. Wait 24 h, or end the hold: `telcoguard counters resume --config <file> --reason "<why>"` (audited).
 
-A copy also refuses to start when `counter-mark` cannot be read or the database has no `counter_state` row; the same
-`counters resume` repairs either. A copy that could not raise the number for 10 s stops sending until it can.
+A copy also refuses to start, and a running one stops sending, when `counter-mark` cannot be read, is gone although
+the database has counted before, or the database has no `counter_state` row. The same `counters resume` repairs each;
+as nobody then knows how new the database is, the repair signs operators out and closes what is unfinished, as a
+detection does. A copy that could not raise the number for 10 s stops sending until it can.
 
 **Not detected:** single rows deleted by hand while the table's marker row stays, `rate_buckets` emptied (it allows
 one burst), and database and mark restored together. A restore under a running service is seen at the next second;

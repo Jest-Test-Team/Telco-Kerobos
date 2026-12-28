@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -268,6 +269,11 @@ var (
 	ErrBusy = errors.New("adapter busy")
 )
 
+const (
+	maxReports = 100
+	maxEventID = 128
+)
+
 // Reports asks the adapter to authenticate and read a callback.
 func (c *Client) Reports(ctx context.Context, headers []provider.Header, body []byte) ([]provider.Report, error) {
 	deadline, id := deadlineOf(ctx), rand.Text()
@@ -288,8 +294,15 @@ func (c *Client) Reports(ctx context.Context, headers []provider.Header, body []
 	case r.Refused:
 		return nil, ErrRefused
 	}
+	// the core's own limits: it does not rely on the adapter's parser for them
+	if len(r.Reports) > maxReports {
+		return nil, errors.New("adapter " + c.Name + " reports too much at once")
+	}
 	var out []provider.Report
 	for _, x := range r.Reports {
+		if x.EventID == "" || len(x.EventID) > maxEventID || strings.ContainsRune(x.EventID+x.Tenant, 0) {
+			return nil, errors.New("adapter " + c.Name + " reports an unusable event id or tenant")
+		}
 		o := provider.SendOutcome(x.Outcome)
 		if o != provider.Accepted && o != provider.Rejected {
 			return nil, errors.New("adapter " + c.Name + " reports an unknown outcome")
