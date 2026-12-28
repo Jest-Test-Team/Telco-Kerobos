@@ -49,6 +49,13 @@ jobs:
       # vet with and without the demo tag, race tests on PostgreSQL 17, and the NoDemo test.
       - name: Vet and test
         run: services/scripts/test.sh
+      # The suite's own dialer refuses anything but loopback; code that dialled by itself would get past that. Here the
+      # compiled suite runs where there is no network at all but loopback.
+      - name: The adapter suite in a network namespace with loopback only
+        working-directory: services
+        run: |
+          go test -c -o "$RUNNER_TEMP/adapter.test" ./internal/adapter
+          sudo unshare --net sh -c 'ip link set lo up && exec "$0" -test.count=1' "$RUNNER_TEMP/adapter.test"
 
   # gofmt and staticcheck over both Go modules. web/ has no lint or format tool among its dependencies.
   lint:
