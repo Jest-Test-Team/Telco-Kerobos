@@ -7,6 +7,9 @@ import { moment, type Moment } from './time'
  */
 export type Result = (ApiReply | { state: 'network' }) & { sentAt: Moment }
 
+/** A request still unanswered after this long is given up. */
+export const TIMEOUT_MS = 10_000
+
 /** Talks to our own server only. `network` means no usable answer arrived. */
 export async function api(
   method: 'GET' | 'POST' | 'DELETE',
@@ -15,7 +18,7 @@ export async function api(
   signal?: AbortSignal,
 ): Promise<Result> {
   const sentAt = moment()
-  const timeout = AbortSignal.timeout(10_000)
+  const timeout = AbortSignal.timeout(TIMEOUT_MS)
   try {
     const response = await fetch(`/api/verification${path}`, {
       method,

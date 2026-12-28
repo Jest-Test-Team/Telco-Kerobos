@@ -2,8 +2,8 @@
 
 import { useTranslations } from 'next-intl'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, newId, type Result as ApiResult } from '@/lib/api'
-import { pauseFor, type Moment, type Pause } from '@/lib/time'
+import { api, newId, TIMEOUT_MS, type Result as ApiResult } from '@/lib/api'
+import { pauseFor, since, type Moment, type Pause } from '@/lib/time'
 import type { VerificationView } from '@/shared/types'
 import { Checking } from './Checking'
 import { CodeFallback } from './CodeFallback'
@@ -20,6 +20,8 @@ export interface Snapshot {
   readAt: Moment
   /** How long the answer then took. */
   tookMs: number
+  /** The answer was taken in later than a request can run: this computer slept, and it may be out of date. */
+  late: boolean
 }
 
 type Screen =
@@ -55,7 +57,9 @@ export function VerifyFlow() {
   /** Shows what our server said. Returns false when the answer says nothing about the verification. */
   const receive = useCallback((reply: ApiResult): boolean => {
     if (reply.state === 'view') {
-      setScreen({ kind: 'view', snapshot: { view: reply.view, serverTime: Date.parse(reply.view.server_time), readAt: reply.sentAt, tookMs: performance.now() - reply.sentAt.steady } })
+      const tookMs = performance.now() - reply.sentAt.steady
+      const late = since(reply.sentAt) > TIMEOUT_MS
+      setScreen({ kind: 'view', snapshot: { view: reply.view, serverTime: Date.parse(reply.view.server_time), readAt: reply.sentAt, tookMs, late } })
     } else if (reply.state === 'session_ended' || reply.state === 'not_found') setScreen({ kind: reply.state })
     else if (reply.state === 'none') setScreen({ kind: 'form' })
     else return false
