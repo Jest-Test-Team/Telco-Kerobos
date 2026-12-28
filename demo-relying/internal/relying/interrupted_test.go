@@ -8,8 +8,11 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -345,6 +348,228 @@ func TestBusyAnswerWhenThePaymentCannotBeRead(t *testing.T) {
 	if o.State != relying.StateUnknown || strings.Contains(string(b), "Nothing was paid") ||
 		strings.Contains(string(b), "pretend_payment_done") || !strings.Contains(o.Message, "unknown") {
 		t.Fatalf("%s", b)
+	}
+}
+
+// silentProxy forwards a Unix-socket PostgreSQL connection until silence is
+// called. After that, reads and writes wait and the sockets stay open.
+type silentProxy struct {
+	dir     string
+	backend string
+	ln      net.Listener
+	mu      sync.Mutex
+	silent  bool
+	wake    chan struct{}
+	conns   []net.Conn
+}
+
+func dbSocketDir(t *testing.T) string {
+	t.Helper()
+	for _, field := range strings.Fields(databaseURL) {
+		if strings.HasPrefix(field, "host=") {
+			dir := strings.TrimPrefix(field, "host=")
+			if strings.HasPrefix(dir, "/") {
+				return dir
+			}
+		}
+	}
+	t.Skip("silent-connection test needs the private Unix-socket PostgreSQL")
+	return ""
+}
+
+func startSilentProxy(t *testing.T) *silentProxy {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "relying-silent-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", filepath.Join(dir, ".s.PGSQL.5432"))
+	if err != nil {
+		os.RemoveAll(dir)
+		t.Fatal(err)
+	}
+	p := &silentProxy{
+		dir: dir, backend: filepath.Join(dbSocketDir(t), ".s.PGSQL.5432"),
+		ln: ln, wake: make(chan struct{}),
+	}
+	go p.serve()
+	return p
+}
+
+func (p *silentProxy) url() string {
+	return "host=" + p.dir + " user=relying dbname=postgres"
+}
+
+func (p *silentProxy) serve() {
+	for {
+		client, err := p.ln.Accept()
+		if err != nil {
+			return
+		}
+		backend, err := net.Dial("unix", p.backend)
+		if err != nil {
+			client.Close()
+			continue
+		}
+		p.mu.Lock()
+		p.conns = append(p.conns, client, backend)
+		p.mu.Unlock()
+		go p.copy(backend, client)
+		go p.copy(client, backend)
+	}
+}
+
+func (p *silentProxy) copy(dst, src net.Conn) {
+	buf := make([]byte, 32*1024)
+	for {
+		p.waitIfSilent()
+		n, err := src.Read(buf)
+		if n > 0 {
+			p.waitIfSilent()
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (p *silentProxy) waitIfSilent() {
+	for {
+		p.mu.Lock()
+		if !p.silent {
+			p.mu.Unlock()
+			return
+		}
+		wake := p.wake
+		p.mu.Unlock()
+		<-wake
+	}
+}
+
+func (p *silentProxy) silence() {
+	p.mu.Lock()
+	p.silent = true
+	p.mu.Unlock()
+}
+
+func (p *silentProxy) close() {
+	p.ln.Close()
+	p.mu.Lock()
+	p.silent = false
+	close(p.wake)
+	for _, c := range p.conns {
+		c.Close()
+	}
+	p.mu.Unlock()
+	os.RemoveAll(p.dir)
+}
+
+func poolThrough(t *testing.T, url string) *pgxpool.Pool {
+	t.Helper()
+	pool, err := pgxpool.New(context.Background(), url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if _, err := pool.Exec(context.Background(), "SELECT 1"); err != nil {
+		t.Fatal(err)
+	}
+	return pool
+}
+
+func finishWithin(t *testing.T, s *relying.Service, txnID, vrf string, limit time.Duration) *relying.Outcome {
+	t.Helper()
+	done := make(chan *relying.Outcome, 1)
+	go func() {
+		o, err := s.Finish(context.Background(), txnID, vrf)
+		if err != nil {
+			t.Error(err)
+		}
+		done <- o
+	}()
+	select {
+	case o := <-done:
+		if o == nil {
+			t.Fatal("no outcome")
+		}
+		return o
+	case <-time.After(limit):
+		t.Fatal("finish gave no answer")
+		return nil
+	}
+}
+
+func wantUnknown(t *testing.T, o *relying.Outcome) {
+	t.Helper()
+	b, err := json.Marshal(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.State != relying.StateUnknown || strings.Contains(string(b), "Nothing was paid") ||
+		strings.Contains(string(b), "pretend_payment_done") || !strings.Contains(o.Message, "unknown") {
+		t.Fatalf("%s", b)
+	}
+}
+
+// After the busy wait, current() reads the payment. If that connection goes
+// silent without closing, finish must still answer, and must not say that
+// nothing was paid.
+func TestBusyAnswerWhenThePaymentReadGoesSilent(t *testing.T) {
+	e := newEnv(t)
+	a, vrf := e.begin()
+	if o := e.finish(a.TxnID, vrf); o.State != relying.StatePaid {
+		t.Fatalf("%+v", o)
+	}
+	proxy := startSilentProxy(t)
+	e.svc.Pool = poolThrough(t, proxy.url())
+	t.Cleanup(proxy.close) // after the pool, so Close is not left waiting on a silent read
+	release := e.holdAdvisoryLock(a.TxnID)
+	defer release()
+	proxy.silence()
+	e.svc.LockWait = 300 * time.Millisecond
+	started := time.Now()
+	o := finishWithin(t, e.svc, a.TxnID, vrf, 8*time.Second)
+	if time.Since(started) < e.svc.LockWait {
+		t.Fatal("finish answered before the lock wait ended")
+	}
+	wantUnknown(t, o)
+}
+
+func TestLockWaitWhenTheDatabaseGoesSilent(t *testing.T) {
+	e := newEnv(t)
+	a, vrf := e.begin()
+	proxy := startSilentProxy(t)
+	e.svc.Locks = poolThrough(t, proxy.url())
+	t.Cleanup(proxy.close)
+	release := e.holdAdvisoryLock(a.TxnID)
+	defer release()
+	e.svc.LockWait = 800 * time.Millisecond
+	done := make(chan *relying.Outcome, 1)
+	go func() {
+		o, err := e.svc.Finish(context.Background(), a.TxnID, vrf)
+		if err != nil {
+			t.Error(err)
+		}
+		done <- o
+	}()
+	time.Sleep(150 * time.Millisecond) // let lock attempts start while the connection still answers
+	proxy.silence()
+	started := time.Now()
+	select {
+	case o := <-done:
+		if o == nil {
+			t.Fatal("no outcome")
+		}
+		elapsed := time.Since(started) + 150*time.Millisecond
+		t.Logf("lock wait after the lock connection went silent answered in %s: %s %s", elapsed, o.State, o.Message)
+		if elapsed > 6*time.Second {
+			t.Fatalf("lock wait was not bounded: %s", elapsed)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("lock wait gave no answer after the database went silent")
 	}
 }
 

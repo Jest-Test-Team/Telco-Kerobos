@@ -123,6 +123,7 @@ const (
 	defaultLockLease = 90 * time.Second
 	defaultLockWait  = 30 * time.Second
 	lockPoll         = 50 * time.Millisecond
+	currentReadWait  = 5 * time.Second
 )
 
 // leased makes PostgreSQL end tx, and so free its locks, if this copy stops
@@ -260,8 +261,13 @@ func (s *Service) record(ctx context.Context, o *Outcome) *Outcome {
 // current checks an outcome that paid nothing against the stored payment. It
 // returns the stored state if the payment is closed otherwise than o says, o if
 // it is not, and an unknown outcome if the payment cannot be read.
+// The read is independent of the caller's cancellation and has its own time
+// limit, so a silent database connection cannot hold the answer past the HTTP
+// write timeout. Lock wait plus this read stays well below that 60 s limit.
 func (s *Service) current(ctx context.Context, o *Outcome) *Outcome {
-	a, err := s.Action(context.WithoutCancel(ctx), o.TxnID)
+	read, cancel := context.WithTimeout(context.WithoutCancel(ctx), currentReadWait)
+	defer cancel()
+	a, err := s.Action(read, o.TxnID)
 	if err != nil {
 		slog.Error("could not read the payment", "txn_id", o.TxnID, "error", err)
 		u := outcome(o.TxnID, StateUnknown, "The outcome is unknown: the payment could not be read. Read the payment again before starting another.")

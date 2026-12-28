@@ -98,7 +98,8 @@ TELCOGUARD_URL=http://127.0.0.1:8080 TELCOGUARD_WEB_API_KEY=tg_... go run ./cmd/
   other's evidence. Another `finish` waits up to 30 s, then reads the payment before it answers. If the payment
   is already paid, the answer is `already_paid`. If it is dropped, the answer is `dropped`. If it is still
   pending, the answer is `not_paid` and says that this request did not pay ("another attempt is still
-  running"); call it again. If the payment cannot be read, the answer is `unknown`, without
+  running"); call it again. The re-read has its own limit of about 5 s and does not follow the caller's
+  cancellation. If the payment cannot be read, or that read runs out, the answer is `unknown`, without
   `pretend_payment_done`.
 - The lock is freed when the attempt ends or its copy exits. A copy that hangs, or is cut off from the database
   without the connection closing, keeps it until PostgreSQL ends the idle session after 90 s.
@@ -107,7 +108,7 @@ TELCOGUARD_URL=http://127.0.0.1:8080 TELCOGUARD_WEB_API_KEY=tg_... go run ./cmd/
 - If the commit fails after online verify accepted the token, the person verifies again.
 - An attempt that lost its lock, and a `finish` that waited out the lock, both read the payment again before
   they answer, so they report a payment made by another attempt as `already_paid`. If the payment cannot be
-  read, the answer is `unknown`, without `pretend_payment_done`: read the payment again before starting a new
-  one. Never treat a busy or unknown answer as proof that nothing was paid.
+  read, or that re-read runs out, the answer is `unknown`, without `pretend_payment_done`: read the payment
+  again before starting a new one. Never treat a busy or unknown answer as proof that nothing was paid.
 - `manual_review` is not polled by the service: call `finish` again later.
 - Specification points found while building this are in `SPEC-FINDINGS.md`.
