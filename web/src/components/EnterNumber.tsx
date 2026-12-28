@@ -2,7 +2,7 @@
 
 import { useLocale, useTranslations } from 'next-intl'
 import { useEffect, useRef } from 'react'
-import { useNow, usePauseText, type Pause } from '@/lib/time'
+import { pauseLeft, useNow, usePauseText, type Pause } from '@/lib/time'
 import { COUNTRIES, DEMO_SCENARIOS, type Country, type DemoScenario } from '@/shared/types'
 import { ErrorText, Heading, Live } from './ui'
 
@@ -27,11 +27,11 @@ export function EnterNumber({ values, onChange, error, pause, onPauseOver, onSub
   const now = useNow()
   const pauseText = usePauseText()
   const phone = useRef<HTMLInputElement>(null)
-  const waiting = pause !== null && pause.until > now
+  const waiting = pause !== null && pauseLeft(pause) > 0
   const fieldError = error === 'invalid_number' || error === 'unsupported_number'
 
   useEffect(() => { if (fieldError) phone.current?.focus() }, [fieldError, error])
-  useEffect(() => { if (pause && pause.until <= now) onPauseOver() }, [pause, now, onPauseOver])
+  useEffect(() => { if (pause && pauseLeft(pause) <= 0) onPauseOver() }, [pause, now, onPauseOver])
 
   return (
     <form
@@ -69,7 +69,7 @@ export function EnterNumber({ values, onChange, error, pause, onPauseOver, onSub
         {error === 'start_failed' && <ErrorText>{t('form.startFailed')}</ErrorText>}
       </Live>
       {/* Not live: a countdown must not be read out every second. */}
-      {pause && waiting && <div role="group"><ErrorText id="pause">{pauseText(pause, now)}</ErrorText></div>}
+      {pause && waiting && <div role="group"><ErrorText id="pause">{pauseText(pause)}</ErrorText></div>}
       <button type="submit" className="btn-primary w-full" disabled={waiting} aria-describedby={waiting ? 'pause' : undefined}>{t('form.continue')}</button>
       <div className="border-t border-slate-300 pt-4">
         <label htmlFor="scenario" className="mb-1 block font-medium">{t('form.scenario')}</label>

@@ -3,7 +3,7 @@
 import { useTranslations } from 'next-intl'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '@/lib/api'
-import { useFormats, useNow } from '@/lib/time'
+import { jumped, moment, since, useFormats, useNow, type Moment } from '@/lib/time'
 import type { StepProps } from './VerifyFlow'
 import { ErrorText, Heading, Live, Masked } from './ui'
 
@@ -94,30 +94,35 @@ function WaitingForReview({ snapshot, receive }: StepProps) {
   const t = useTranslations()
   const { clock } = useFormats()
   const now = useNow()
-  const { view, offset, receivedAt } = snapshot
+  const { view, serverTime, readAt } = snapshot
   const closesAt = Date.parse(view.expires_at)
   const [failed, setFailed] = useState(false)
   const [checking, setChecking] = useState(false)
-  const nextCheck = useRef(receivedAt + POLL_MS)
+  /** When the next check of our own is due: so long after a moment. */
+  const nextCheck = useRef({ from: readAt, ms: POLL_MS })
   /** The one extra check at closing time. */
   const atClose = useRef<'ahead' | 'due' | 'asked'>('ahead')
   const busy = useRef(false)
   /** Retry-After of the last answer: no check of our own before this. */
-  const retryUntil = useRef(0)
+  const retryAfter = useRef<{ from: Moment; ms: number } | null>(null)
+  /** The answer already asked about after a jump of this device's clock. */
+  const jumpAsked = useRef<Moment | null>(null)
 
   const check = useCallback(async () => {
     if (busy.current) return
     busy.current = true
     setChecking(true)
-    nextCheck.current = Date.now() + POLL_MS
+    nextCheck.current = { from: moment(), ms: POLL_MS }
     const reply = await api('GET')
-    if (receive(reply)) setFailed(false)
-    else {
+    if (receive(reply)) {
+      setFailed(false)
+      retryAfter.current = null
+    } else {
       setFailed(true)
       const retry = reply.state === 'problem' ? reply.problem.retry_after_seconds : undefined
       if (retry) {
-        retryUntil.current = Date.now() + retry * 1000
-        nextCheck.current = Date.now() + Math.max(retry * 1000, POLL_MS)
+        retryAfter.current = { from: moment(), ms: retry * 1000 }
+        nextCheck.current = { from: moment(), ms: Math.max(retry * 1000, POLL_MS) }
       }
     }
     setChecking(false)
@@ -126,15 +131,22 @@ function WaitingForReview({ snapshot, receive }: StepProps) {
 
   useEffect(() => {
     if (document.visibilityState !== 'visible') return
-    // Remembered once due: an answer that was slow to arrive carries an old server time.
-    if (atClose.current === 'ahead' && now + offset >= closesAt) atClose.current = 'due'
+    const ahead = jumped(readAt)
+    // Remembered once due: an answer that was slow to arrive carries an old server time. A time reached by
+    // a jump of this device's clock does not count.
+    if (atClose.current === 'ahead' && !ahead && serverTime + since(readAt) >= closesAt) atClose.current = 'due'
     // It waits for a check in flight and for Retry-After.
-    const closed = atClose.current === 'due' && !busy.current && Date.now() >= retryUntil.current
+    const free = !busy.current && (!retryAfter.current || since(retryAfter.current.from) >= retryAfter.current.ms)
+    const closed = atClose.current === 'due' && free
     if (closed) atClose.current = 'asked'
-    if (closed || now >= nextCheck.current) void check()
-  }, [now, offset, closesAt, check, checking])
+    // After such a jump, ask once for the service's time rather than trust this device's.
+    const afterJump = ahead && free && jumpAsked.current !== readAt
+    if (afterJump) jumpAsked.current = readAt
+    // A Retry-After still holds if a later check by the person failed without one.
+    if (closed || afterJump || (free && since(nextCheck.current.from) >= nextCheck.current.ms)) void check()
+  }, [now, serverTime, readAt, closesAt, check, checking])
 
-  const closingSoon = closesAt - (now + offset) <= 5 * 60_000
+  const closingSoon = closesAt - (serverTime + since(readAt)) <= 5 * 60_000
 
   return (
     <div className="space-y-4">
@@ -145,9 +157,9 @@ function WaitingForReview({ snapshot, receive }: StepProps) {
       <dl className="grid grid-cols-[auto_1fr] gap-x-4">
         <dt className="font-medium">{t('review.number')}</dt><dd><Masked value={view.phone_masked} /></dd>
         <dt className="font-medium">{t('review.reference')}</dt><dd>{view.support_reference}</dd>
-        <dt className="font-medium">{t('review.checked')}</dt><dd data-testid="last-checked">{clock(receivedAt)}</dd>
+        <dt className="font-medium">{t('review.checked')}</dt><dd data-testid="last-checked">{clock(readAt.wall)}</dd>
       </dl>
-      <Live>{failed && <ErrorText>{t('review.stale', { time: clock(receivedAt) })}</ErrorText>}</Live>
+      <Live>{failed && <ErrorText>{t('review.stale', { time: clock(readAt.wall) })}</ErrorText>}</Live>
       {/* Announced once, when five minutes are left. */}
       <div aria-live="polite" className="sr-only" data-testid="closing-announcement">
         {closingSoon ? t('review.closes', { time: clock(closesAt) }) : ''}

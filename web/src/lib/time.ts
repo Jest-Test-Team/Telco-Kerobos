@@ -30,6 +30,12 @@ export const NEVER: Moment = { wall: 0, steady: 0 }
  */
 export const since = (then: Moment) => Math.max(Date.now() - then.wall, performance.now() - then.steady)
 
+/**
+ * The computer's clock has run ahead of the steady one since then: it was set forward, or the computer slept.
+ * Which of the two cannot be told here, so a screen that counts down asks the service for its time again.
+ */
+export const jumped = (then: Moment) => Date.now() - then.wall - (performance.now() - then.steady) > 5000
+
 export const countdown = (ms: number) => {
   const seconds = Math.max(0, Math.ceil(ms / 1000))
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
@@ -53,20 +59,25 @@ export function useFormats() {
 
 export interface Pause {
   scope: LimitScope
-  /** Local time, ms. */
-  until: number
+  from: Moment
+  /** How long it lasts from then. */
+  ms: number
 }
+
+export const pauseFor = (scope: LimitScope, seconds: number): Pause => ({ scope, from: moment(), ms: seconds * 1000 })
+export const pauseLeft = (pause: Pause) => pause.ms - since(pause.from)
 
 /** The wording follows `limit_scope` and never suggests the person is suspected. */
 export function usePauseText() {
   const t = useTranslations('wait')
   const { clock } = useFormats()
-  return (pause: Pause, now: number): string => {
+  return (pause: Pause): string => {
     if (pause.scope === 'tenant' || pause.scope === 'global' || pause.scope === 'destination') return t('service')
     const family = pause.scope === 'code_checks' ? 'codeChecks' : pause.scope === 'number' ? 'number' : 'source'
-    const left = pause.until - now
+    const left = pauseLeft(pause)
     return left < 120_000
       ? t(`${family}In`, { time: countdown(left) })
-      : t(`${family}At`, { time: clock(pause.until) })
+      // The time to come back at is a time on this device's clock, whatever that clock says now.
+      : t(`${family}At`, { time: clock(Date.now() + left) })
   }
 }
