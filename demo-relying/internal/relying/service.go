@@ -345,7 +345,10 @@ func (s *Service) Finish(ctx context.Context, txnID, verificationID string) (*Ou
 	unlock, err := s.lock(ctx, txnID)
 	if errors.Is(err, errBusy) {
 		// Not recorded: the running attempt's outcome is the one to keep.
-		return outcome(txnID, StateNotPaid, "Nothing was paid by this request: another attempt is still running. Ask again."), nil
+		// The lock may still be held after that attempt has already paid or
+		// dropped the payment, so the stored state is read before answering.
+		busy := outcome(txnID, StateNotPaid, "Nothing was paid by this request: another attempt is still running. Ask again.")
+		return s.current(ctx, busy), nil
 	}
 	if err != nil {
 		return nil, err

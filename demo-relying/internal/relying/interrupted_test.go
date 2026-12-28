@@ -252,6 +252,102 @@ func TestUnreadablePaymentIsReportedAsUnknown(t *testing.T) {
 	}
 }
 
+// holdAdvisoryLock takes the same per-payment lock that finish uses, and keeps
+// it until the returned function is called. This is the hang that leaves the
+// lock held after a payment is already closed.
+func (e *env) holdAdvisoryLock(txnID string) (release func()) {
+	e.t.Helper()
+	ctx := context.Background()
+	tx, err := e.pool.Begin(ctx)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var got bool
+	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))`, txnID).Scan(&got); err != nil || !got {
+		_ = tx.Rollback(ctx)
+		e.t.Fatal("could not take the payment lock", err, got)
+	}
+	return sync.OnceFunc(func() { _ = tx.Rollback(context.Background()) })
+}
+
+func (e *env) finishPastLockWait(txnID, vrf string) *relying.Outcome {
+	e.t.Helper()
+	e.svc.LockWait = 300 * time.Millisecond
+	started := time.Now()
+	o := e.finish(txnID, vrf)
+	if time.Since(started) < e.svc.LockWait {
+		e.t.Fatal("finish answered before the lock wait ended")
+	}
+	return o
+}
+
+// qaqc: hold the advisory lock on an already paid payment, then call finish
+// and wait past the lock wait. The old code answered not_paid.
+func TestBusyAnswerOnAPaidPayment(t *testing.T) {
+	e := newEnv(t)
+	a, vrf := e.begin()
+	if o := e.finish(a.TxnID, vrf); o.State != relying.StatePaid {
+		t.Fatalf("%+v", o)
+	}
+	release := e.holdAdvisoryLock(a.TxnID)
+	defer release()
+	o := e.finishPastLockWait(a.TxnID, vrf)
+	wantAlreadyPaid(t, e, a.TxnID, o)
+	release()
+	if again := e.finish(a.TxnID, vrf); again.State != relying.StateAlreadyPaid {
+		t.Fatalf("after the lock is free: %+v", again)
+	}
+}
+
+func TestBusyAnswerOnADroppedPayment(t *testing.T) {
+	e := newEnv(t)
+	a, vrf := e.begin()
+	e.sql(`UPDATE pending_actions SET dropped_at = now(), drop_reason = 'held for the busy answer' WHERE txn_id = '` + a.TxnID + `'`)
+	release := e.holdAdvisoryLock(a.TxnID)
+	defer release()
+	o := e.finishPastLockWait(a.TxnID, vrf)
+	if o.State != relying.StateDropped || o.Paid || !strings.Contains(o.Message, "held for the busy answer") {
+		t.Fatalf("%+v", o)
+	}
+	e.wantPayments(0)
+}
+
+func TestBusyAnswerOnAPendingPaymentDoesNotClaimThePaymentWasNotMade(t *testing.T) {
+	e := newEnv(t)
+	a, vrf := e.begin()
+	release := e.holdAdvisoryLock(a.TxnID)
+	defer release()
+	o := e.finishPastLockWait(a.TxnID, vrf)
+	if o.State != relying.StateNotPaid || o.Paid || !strings.Contains(o.Message, "this request") ||
+		!strings.Contains(o.Message, "still running") {
+		t.Fatalf("%+v", o)
+	}
+	if strings.HasPrefix(o.Message, "Nothing was paid:") {
+		t.Fatalf("claimed the payment itself was not made: %s", o.Message)
+	}
+	e.wantNoPayment(o)
+}
+
+func TestBusyAnswerWhenThePaymentCannotBeRead(t *testing.T) {
+	e := newEnv(t)
+	a, vrf := e.begin()
+	release := e.holdAdvisoryLock(a.TxnID)
+	defer release()
+	restore := func() { e.pool.Exec(context.Background(), "ALTER TABLE IF EXISTS hidden RENAME TO pending_actions") }
+	t.Cleanup(restore)
+	e.sql("ALTER TABLE pending_actions RENAME TO hidden")
+	o := e.finishPastLockWait(a.TxnID, vrf)
+	restore()
+	b, err := json.Marshal(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.State != relying.StateUnknown || strings.Contains(string(b), "Nothing was paid") ||
+		strings.Contains(string(b), "pretend_payment_done") || !strings.Contains(o.Message, "unknown") {
+		t.Fatalf("%s", b)
+	}
+}
+
 func TestClosedPaymentIsNotDescribedAsSomethingElse(t *testing.T) {
 	e := newEnv(t)
 	a, vrf := e.begin()
