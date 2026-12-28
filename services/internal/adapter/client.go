@@ -260,3 +260,41 @@ func (c *Client) VerifyNumber(ctx context.Context, op provider.NetworkOp) provid
 	r, _ := c.NetworkResult(ctx, op)
 	return r
 }
+
+var (
+	// ErrRefused is a callback that its adapter did not find authentic.
+	ErrRefused = errors.New("callback refused")
+	// ErrBusy is an adapter with every callback slot taken.
+	ErrBusy = errors.New("adapter busy")
+)
+
+// Reports asks the adapter to authenticate and read a callback.
+func (c *Client) Reports(ctx context.Context, headers []provider.Header, body []byte) ([]provider.Report, error) {
+	deadline, id := deadlineOf(ctx), rand.Text()
+	q := wire.Callback{Protocol: wire.Protocol, OperationID: id, Body: body, Deadline: deadline.Round(0),
+		Headers: []wire.Header{}}
+	for _, h := range headers {
+		q.Headers = append(q.Headers, wire.Header{Name: h.Name, Value: h.Value})
+	}
+	var r wire.CallbackReply
+	if f := c.exchange(ctx, http.MethodPost, wire.PathCallbacks, deadline, q, &r); f != nil {
+		return nil, errors.New("adapter " + c.Name + " does not answer")
+	}
+	switch {
+	case r.Protocol != wire.Protocol || r.OperationID != id:
+		return nil, errors.New("adapter " + c.Name + " answers as something else")
+	case r.Reason == wire.ReasonBusy:
+		return nil, ErrBusy
+	case r.Refused:
+		return nil, ErrRefused
+	}
+	var out []provider.Report
+	for _, x := range r.Reports {
+		o := provider.SendOutcome(x.Outcome)
+		if o != provider.Accepted && o != provider.Rejected {
+			return nil, errors.New("adapter " + c.Name + " reports an unknown outcome")
+		}
+		out = append(out, provider.Report{EventID: x.EventID, Tenant: x.Tenant, OperationID: x.OperationID, Outcome: o})
+	}
+	return out, nil
+}

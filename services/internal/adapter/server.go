@@ -25,6 +25,7 @@ type Backend struct {
 	SimSwap provider.SimSwapChecker
 	SMS     provider.CodeSender
 	Voice   provider.CodeSender
+	Reports provider.ReportParser
 }
 
 // Slots is how many calls of one capability an adapter carries at once. There is no queue.
@@ -53,6 +54,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST "+wire.PathSend, s.send)
 	m.HandleFunc("POST "+wire.PathSimSwap, s.simSwap)
 	m.HandleFunc("POST "+wire.PathNumber, s.number)
+	m.HandleFunc("POST "+wire.PathCallbacks, s.callback)
 	return m
 }
 
@@ -63,7 +65,11 @@ func reply(w http.ResponseWriter, v any) {
 
 // read takes a request. A refused one has reached no provider.
 func read(w http.ResponseWriter, r *http.Request, into any, protocol *int, operation *string, deadline *time.Time) bool {
-	err := wire.Decode(r.Body, into)
+	limit := wire.MaxBody
+	if r.URL.Path == wire.PathCallbacks {
+		limit = wire.MaxCallback
+	}
+	err := wire.DecodeUpTo(r.Body, limit, into)
 	switch {
 	case errors.Is(err, wire.ErrTooLarge):
 		http.Error(w, "too large", http.StatusRequestEntityTooLarge)
@@ -201,5 +207,39 @@ func (s *Server) number(w http.ResponseWriter, r *http.Request) {
 	})
 	out := observation(q.OperationID, refused, ok, got.Result, got.Reason, got.ObservedAt, nil)
 	s.Log.Info("number", "operation_id", q.OperationID, "state", out.State, "reason", out.Reason)
+	reply(w, out)
+}
+
+// callback authenticates a provider's report. It has slots of its own.
+func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
+	var q wire.Callback
+	if !read(w, r, &q, &q.Protocol, &q.OperationID, &q.Deadline) {
+		return
+	}
+	headers := make([]provider.Header, len(q.Headers))
+	for i, h := range q.Headers {
+		headers[i] = provider.Header{Name: h.Name, Value: h.Value}
+	}
+	type parsed struct {
+		reports []provider.Report
+		err     error
+	}
+	got, refused, ok := run(s, r.Context(), wire.CapReports, q.Deadline, func(context.Context) parsed {
+		reports, err := s.Backend.Reports.Parse(headers, q.Body)
+		return parsed{reports, err}
+	})
+	out := wire.CallbackReply{Protocol: wire.Protocol, OperationID: q.OperationID}
+	switch {
+	case refused != "":
+		out.Refused, out.Reason = true, refused
+	case !ok || got.err != nil:
+		out.Refused = true
+	default:
+		for _, x := range got.reports {
+			out.Reports = append(out.Reports, wire.Report{EventID: x.EventID, Tenant: x.Tenant, OperationID: x.OperationID,
+				Outcome: string(x.Outcome)})
+		}
+	}
+	s.Log.Info("callback", "refused", out.Refused, "reason", out.Reason, "reports", len(out.Reports))
 	reply(w, out)
 }

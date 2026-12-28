@@ -187,7 +187,9 @@ and never cause a call. One that arrives while the row is `sending` is kept on t
 `ambiguous` to `accepted` books the reserved amount as spent; `ambiguous` to `rejected` does what a direct
 `rejected` does; after the 24 h booking only the status changes; never a second booking. A report "delivered" for an
 attempt recorded `not_sent` is stored, raises an alarm and an audit event and changes no money: **it is the only sign
-of a double send.**
+of a double send.** Where it
+arrives while that send is still in flight, the send is not recorded as not sent: it is recorded as accepted, with
+the same alarm, and no further provider is claimed.
 
 **Counting.** A verification's 2 sends: `accepted`, `rejected` and `ambiguous` count, `not_sent` does not. A send in
 flight is covered by the 60 s limit per number, counted at reserve. A failed-over send is one operation: one limit

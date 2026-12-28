@@ -3,8 +3,11 @@ package processes_test
 import (
 	"bufio"
 	"context"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,7 +19,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/certs"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/db"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider/mock"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/testenv"
 )
 
@@ -172,6 +177,34 @@ func TestAdaptersAreProcessesOfTheirOwn(t *testing.T) {
 	}
 	if r := p.Submit(first, c.code(first)); r.String("status") != "verified" {
 		t.Fatal(string(r.Raw))
+	}
+
+	// the adapter process authenticates a delivery report with the secret in its own directory
+	raw, err := os.ReadFile(filepath.Join(tls, "mock-sms", certs.CallbackKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := hex.DecodeString(string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := fmt.Sprintf(`{"events":[{"event_id":"e1","tenant":%q,"operation_id":%q,"status":"delivered"}]}`,
+		c.one("SELECT tenant_id FROM tg.code_sends"), c.one("SELECT operation_id::text FROM tg.code_sends"))
+	for want, signature := range map[int]string{204: mock.Sign(secret, time.Now(), []byte(report)),
+		401: mock.Sign([]byte("another"), time.Now(), []byte(report))} {
+		req, err := http.NewRequest("POST", p.URL+"/v1/provider-callbacks/mock-sms", strings.NewReader(report))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(mock.SignatureHeader, signature)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != want {
+			t.Error("callback", res.StatusCode, want)
+		}
 	}
 
 	// the message adapter's login can add to the inbox and nothing else

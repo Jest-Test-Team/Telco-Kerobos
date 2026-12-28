@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -67,6 +68,14 @@ func Make(dir string, adapters []string, now time.Time) error {
 		if err := leaf(id, t); err != nil {
 			return err
 		}
+		// what the simulated provider signs its callbacks with; only this adapter's directory has it
+		secret := make([]byte, 32)
+		if _, err := rand.Read(secret); err != nil {
+			return err
+		}
+		if err := replace(filepath.Join(dir, id, CallbackKey), []byte(hex.EncodeToString(secret))); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -94,17 +103,23 @@ func write(dir string, ca, cert, key []byte) error {
 		"cert.pem": {Type: "CERTIFICATE", Bytes: cert},
 		"key.pem":  {Type: "PRIVATE KEY", Bytes: key},
 	} {
-		path := filepath.Join(dir, name)
-		// a file that is there keeps its mode when written over, so it is removed first
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+		if err := replace(filepath.Join(dir, name), pem.EncodeToMemory(block)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
+
+func replace(path string, content []byte) error {
+	// a file that is there keeps its mode when written over, so it is removed first
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.WriteFile(path, content, 0o600)
+}
+
+// CallbackKey is the file in an adapter's directory that holds its callback secret, in hex.
+const CallbackKey = "callback.key"
 
 func template(name string, now time.Time) *x509.Certificate {
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))

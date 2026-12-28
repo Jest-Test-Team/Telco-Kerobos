@@ -66,6 +66,16 @@ In demo builds `adapter --control=127.0.0.1:<port>` lets a test say how the next
 `crash_after`) and `GET /requests` for what it received (operation, attempt and time only). Anybody on the machine
 can use that port; other builds refuse the flag.
 
+### Delivery reports
+
+A simulated message adapter accepts `POST /v1/provider-callbacks/<adapter_id>` signed with the secret that `certs`
+wrote into its directory (`callback.key`): header `TG-Mock-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of
+"<t>.<body>">`, at most 5 minutes old, body
+`{"events":[{"event_id":"…","tenant":"…","operation_id":"…","status":"delivered"}]}` (or `rejected`). A report can
+finish a send whose result is unknown; it never causes a call. **The alarm `delivered_after_not_sent`** means a
+message was delivered that was recorded as not sent: it may have been sent twice. A provider `inproc` takes none.
+Certificates made before this have no `callback.key`: make them again.
+
 ## Signing keys
 
 ```sh

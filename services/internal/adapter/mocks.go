@@ -28,5 +28,10 @@ func Mock(id string, delivery mock.Delivery, operatorNow func() time.Time) (Back
 	default:
 		return b, d, fmt.Errorf("there is no simulated adapter %q", id)
 	}
+	if b.SMS != nil || b.Voice != nil {
+		// without its secret, which the process reads from its certificate directory, every callback is refused
+		b.Reports = &mock.Reports{}
+		d.Capabilities = append(d.Capabilities, wire.CapReports)
+	}
 	return b, d, nil
 }

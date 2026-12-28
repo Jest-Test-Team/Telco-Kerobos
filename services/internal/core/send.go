@@ -388,7 +388,8 @@ func (s *Service) claim(ctx context.Context, op provider.SendOp, adapter string,
 		}
 		tag, err := tx.Exec(ctx, `UPDATE tg.code_sends SET state='sending', adapter_id=$3 WHERE tenant_id=$1
 			AND operation_id=$2 AND state=$4 AND created_at > tg.clock() - make_interval(secs => $5)
-			AND code_expires_at > tg.clock()`, op.Tenant, op.OperationID, adapter, from, claimWithin.Seconds())
+			AND code_expires_at > tg.clock() AND NOT EXISTS (SELECT 1 FROM tg.code_attempts a WHERE a.tenant_id=$1
+			AND a.operation_id=$2 AND a.delivery='accepted')`, op.Tenant, op.OperationID, adapter, from, claimWithin.Seconds())
 		if err != nil {
 			return err
 		}
@@ -533,9 +534,9 @@ func stale(state string) provider.SendOutcome {
 }
 
 // settle records the outcome of a send that is still in state from, and otherwise changes nothing and returns the
-// state the row is in. Only an
-// accepted, rejected or unknown send replaces the earlier code and is counted. A send that certainly did not
-// happen gives back its money and what it counted.
+// state the row is in. What a provider reported while the send was in flight is applied here; the outcome as
+// recorded is returned. Only an accepted, rejected or unknown send replaces the earlier code and is counted. A send
+// that certainly did not happen gives back its money and what it counted.
 func (s *Service) settle(ctx context.Context, op provider.SendOp, asked provider.SendOutcome, from string) (provider.SendOutcome, error) {
 	var outcome provider.SendOutcome
 	err := db.InTenant(ctx, s.DB.Worker, op.Tenant, func(tx pgx.Tx) error {
@@ -556,6 +557,25 @@ func (s *Service) settle(ctx context.Context, op provider.SendOp, asked provider
 			return err
 		}
 		live := status == "code_available" || status == "code_sent"
+		var adapterID string
+		var delivery *string
+		err = tx.QueryRow(ctx, `SELECT adapter_id, delivery FROM tg.code_attempts WHERE tenant_id=$1 AND operation_id=$2
+			AND outcome IS NULL`, op.Tenant, op.OperationID).Scan(&adapterID, &delivery)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		switch {
+		case delivery == nil:
+		case *delivery == string(provider.Accepted): // the provider says it was delivered: it is not "not sent"
+			if outcome == provider.NotSent {
+				if err := deliveredAfterNotSent(ctx, tx, op.Tenant, op.OperationID, adapterID); err != nil {
+					return err
+				}
+			}
+			outcome = provider.Accepted
+		case outcome == provider.Ambiguous:
+			outcome = provider.Rejected
+		}
 		if outcome != provider.NotSent {
 			if _, err := tx.Exec(ctx, `UPDATE tg.code_sends SET superseded_at=tg.clock() WHERE tenant_id=$1
 				AND verification_id=$2 AND superseded_at IS NULL AND operation_id <> $3`,

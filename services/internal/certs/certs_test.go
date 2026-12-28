@@ -106,9 +106,9 @@ func TestEachSideAcceptsOnlyTheOther(t *testing.T) {
 		!strings.Contains(err.Error(), "telcoguard certs") {
 		t.Error(err)
 	}
-	for _, sub := range []string{Core, "mock-sms"} {
+	for sub, files := range map[string]int{Core: 3, "mock-sms": 4} { // an adapter has its callback secret too
 		entries, err := os.ReadDir(filepath.Join(dir, sub))
-		if err != nil || len(entries) != 3 {
+		if err != nil || len(entries) != files {
 			t.Fatal(entries, err)
 		}
 		info, err := os.Stat(filepath.Join(dir, sub, "key.pem"))

@@ -25,6 +25,7 @@ import (
 
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/core"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/db"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider"
 )
 
 const maxBody = 64 << 10
@@ -461,7 +462,7 @@ func (a *API) Handler() http.Handler {
 	}))
 	a.operatorRoutes(mux)
 	a.demoRoutes(mux)
-	// includes /v1/provider-callbacks/{adapter_id}: callbacks are phase 4
+	mux.HandleFunc("POST /v1/provider-callbacks/{adapter_id}", a.open(a.callback))
 	mux.HandleFunc("/", a.open(func(w http.ResponseWriter, r *http.Request) {
 		send(w, a.fail(r.Context(), core.Fail(404, "not_found")))
 	}))
@@ -497,4 +498,27 @@ func (a *API) middleware(mux *http.ServeMux) http.Handler {
 		}()
 		mux.ServeHTTP(rec, r)
 	})
+}
+
+// callback hands a provider's request, headers and body as they came, to the adapter that can authenticate it.
+// The query string is neither read nor logged.
+func (a *API) callback(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	var headers []provider.Header
+	for name, values := range r.Header {
+		for _, v := range values {
+			headers = append(headers, provider.Header{Name: name, Value: v})
+		}
+	}
+	switch {
+	case err != nil: // too large or cut off: nothing in it is authentic
+		err = core.Fail(401, "unauthorized")
+	default:
+		err = a.Core.Callback(r.Context(), r.PathValue("adapter_id"), headers, body)
+	}
+	if err != nil {
+		send(w, a.fail(r.Context(), err))
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

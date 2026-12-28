@@ -16,11 +16,15 @@ const Protocol = 1
 // MaxBody is the most either side reads of a message.
 const MaxBody = 64 << 10
 
+// MaxCallback is the same for a message that carries a callback's headers and body, encoded.
+const MaxCallback = 128 << 10
+
 const (
 	PathDescriptor = "/v1/descriptor"
 	PathSend       = "/v1/send"
 	PathSimSwap    = "/v1/sim-swap"
 	PathNumber     = "/v1/number"
+	PathCallbacks  = "/v1/callbacks"
 )
 
 const (
@@ -28,6 +32,7 @@ const (
 	CapVoice   = "code_delivery:voice"
 	CapSimSwap = "sim_swap"
 	CapNetwork = "network_verification"
+	CapReports = "delivery_report"
 )
 
 // Reasons an adapter gives for a call it did not make.
@@ -96,6 +101,36 @@ type Observation struct {
 	SwappedAt   *time.Time `json:"swapped_at,omitempty"`
 }
 
+// Callback carries a provider's request to the adapter that can authenticate it.
+type Callback struct {
+	Protocol    int       `json:"protocol"`
+	OperationID string    `json:"operation_id"`
+	Headers     []Header  `json:"headers"`
+	Body        []byte    `json:"body"`
+	Deadline    time.Time `json:"deadline"`
+}
+
+type Header struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+type Report struct {
+	EventID     string `json:"event_id"`
+	Tenant      string `json:"tenant"`
+	OperationID string `json:"operation_id"`
+	Outcome     string `json:"outcome"`
+}
+
+// CallbackReply holds the reports of an authentic callback, or says that it was refused.
+type CallbackReply struct {
+	Protocol    int      `json:"protocol"`
+	OperationID string   `json:"operation_id"`
+	Refused     bool     `json:"refused,omitempty"`
+	Reason      string   `json:"reason,omitempty"`
+	Reports     []Report `json:"reports,omitempty"`
+}
+
 var (
 	ErrTooLarge = errors.New("message too large")
 	ErrBad      = errors.New("bad message")
@@ -103,12 +138,15 @@ var (
 
 // Decode reads one message strictly: at most MaxBody bytes, one JSON value, no unknown member and no member
 // twice. Every member name of the protocol is lower case, so a name in another case is an unknown one.
-func Decode(r io.Reader, into any) error {
-	raw, err := io.ReadAll(io.LimitReader(r, MaxBody+1))
+func Decode(r io.Reader, into any) error { return DecodeUpTo(r, MaxBody, into) }
+
+// DecodeUpTo is Decode with another limit.
+func DecodeUpTo(r io.Reader, limit int, into any) error {
+	raw, err := io.ReadAll(io.LimitReader(r, int64(limit)+1))
 	if err != nil {
 		return err
 	}
-	if len(raw) > MaxBody {
+	if len(raw) > limit {
 		return ErrTooLarge
 	}
 	if err := names(json.NewDecoder(bytes.NewReader(raw))); err != nil {

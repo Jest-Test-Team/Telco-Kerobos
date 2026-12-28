@@ -118,6 +118,7 @@ var purges = []purge{
 	{table: "tg.operator_sessions", where: "ends_at < tg.clock() - interval '24 hours'"},
 	{table: "tg.alarms", where: "cleared_at < tg.clock() - interval '90 days'"},
 	{table: "tg.spend", where: "at < tg.clock() - interval '13 months'"},
+	{table: "tg.callback_events", where: "received_at < tg.clock() - interval '30 days'"},
 }
 
 // alarmsClear closes what is no longer so.

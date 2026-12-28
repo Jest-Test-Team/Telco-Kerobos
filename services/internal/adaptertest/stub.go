@@ -22,7 +22,7 @@ type Stub struct {
 // Wrap puts a stub in front of every capability the backend has.
 func Wrap(b adapter.Backend) (adapter.Backend, *Stub) {
 	s := &Stub{inner: b, released: make(chan struct{})}
-	var out adapter.Backend
+	out := adapter.Backend{Reports: b.Reports}
 	if b.SMS != nil {
 		out.SMS = sender{s, b.SMS}
 	}

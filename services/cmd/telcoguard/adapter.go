@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/certs"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/config"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/db"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider/mock"
 )
 
 func makeCerts(cfg *config.Config) error {
@@ -78,6 +80,15 @@ func serveAdapter(ctx context.Context, args []string) error {
 	backend, descriptor, err := adapter.Mock(*id, delivery, time.Now)
 	if err != nil {
 		return err
+	}
+	if reports, ok := backend.Reports.(*mock.Reports); ok {
+		raw, err := os.ReadFile(filepath.Join(*dir, certs.CallbackKey))
+		if err == nil {
+			reports.Secret, err = hex.DecodeString(strings.TrimSpace(string(raw)))
+		}
+		if err != nil {
+			log.Warn("no callback secret: every callback is refused; make the certificates again")
+		}
 	}
 	if *control != "" {
 		var stop func()
