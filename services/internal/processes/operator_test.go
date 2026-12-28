@@ -4,6 +4,7 @@ package processes_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -240,5 +241,67 @@ func TestProcessKilledBetweenArchiveAndRecord(t *testing.T) {
 	}
 	if n := c.one("SELECT count(*)::text FROM tg.alarms WHERE kind LIKE 'audit%'"); n != "0" {
 		t.Errorf("%s audit alarms", n)
+	}
+}
+
+// A decision is running in one process: the other says so at once. When the first is killed, the key is free again
+// after its lease, and the decision happens once.
+func TestRepeatOnTheSecondProcessWhileADecisionRuns(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	one, two := c.start(""), c.start("")
+	vid := one.Queue("", number, nil)
+	o := one.SignIn("a-reviewer-1")
+	q := change(o, casePath+vid+"/decision", key, testenv.DecisionBody("approve", 1, nil))
+
+	tx, err := c.admin.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(t.Context(), "SELECT 1 FROM tg.verifications WHERE verification_id=$1 FOR UPDATE", vid); err != nil {
+		t.Fatal(err)
+	}
+	lost := make(chan struct{})
+	go func() { defer close(lost); one.lostChange(q) }()
+	waiting := func() bool {
+		return c.one(`SELECT (count(*) > 0)::text FROM pg_stat_activity WHERE datname = current_database()
+			AND wait_event_type = 'Lock'`) == "true"
+	}
+	for i := 0; !waiting(); i++ {
+		if i == 500 {
+			t.Fatal("the decision never waited")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	answered := make(chan testenv.Response, 1)
+	go func() { answered <- two.Do(q) }()
+	select {
+	case r := <-answered:
+		if r.Status != 409 || r.String("code") != "idempotency_in_progress" {
+			t.Fatalf("while it runs: %d %s", r.Status, r.Raw)
+		}
+	case <-ctx.Done():
+		t.Fatal("the repeat waited for the first request")
+	}
+
+	one.stop()
+	<-lost
+	if err := tx.Rollback(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// the killed process's own transaction ends with its connection; its claim stays until the lease runs out
+	if r := two.Do(q); r.Status != 409 || r.String("code") != "idempotency_in_progress" {
+		t.Fatalf("within the lease: %d %s", r.Status, r.Raw)
+	}
+	c.lapse()
+	if r := two.Do(q); r.Status != 200 {
+		t.Fatalf("after the lease: %d %s", r.Status, r.Raw)
+	}
+	if got, want := decided(c, vid), "approved, 1 audit, 1 reasons, 1 outbox"; got != want {
+		t.Errorf("%s, want %s", got, want)
 	}
 }

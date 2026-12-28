@@ -23,6 +23,15 @@ import (
 //go:embed migrations/0001_schema.sql
 var Schema string
 
+//go:embed migrations/0002_session_touch.sql
+var sessionTouch string
+
+// migrations are applied in order, each once; the position is the version, from 1.
+var migrations = []string{Schema + `
+RESET ROLE;
+CREATE TABLE public.tg_schema_migrations (version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());
+`, sessionTouch}
+
 const (
 	AppLogin    = "telcoguard_app"
 	WorkerLogin = "telcoguard_worker"
@@ -72,19 +81,15 @@ func Migrate(ctx context.Context, admin *pgxpool.Config) error {
 	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock(hashtext('telcoguard-migrate'))"); err != nil {
 		return err
 	}
-	var applied bool
-	if err := conn.QueryRow(ctx, "SELECT to_regclass('public.tg_schema_migrations') IS NOT NULL").Scan(&applied); err != nil {
+	version, err := schemaVersion(ctx, conn)
+	if err != nil {
 		return err
 	}
-	if !applied {
-		script := Schema + `
-RESET ROLE;
-CREATE TABLE public.tg_schema_migrations (version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());
-INSERT INTO public.tg_schema_migrations (version) VALUES (1);
-`
+	for i := version; i < len(migrations); i++ {
 		// one simple-protocol message is one transaction: all of it or none
+		script := migrations[i] + fmt.Sprintf("\nINSERT INTO public.tg_schema_migrations (version) VALUES (%d);", i+1)
 		if _, err := conn.PgConn().Exec(ctx, script).ReadAll(); err != nil {
-			return fmt.Errorf("migration 0001: %w", err)
+			return fmt.Errorf("migration %04d: %w", i+1, err)
 		}
 	}
 	for _, l := range []struct{ login, group, extra string }{
@@ -111,6 +116,18 @@ GRANT %[3]s TO %[1]s;
 		}
 	}
 	return nil
+}
+
+// schemaVersion is the newest migration that has been applied, 0 for an empty database.
+func schemaVersion(ctx context.Context, conn *pgx.Conn) (version int, err error) {
+	var applied bool
+	if err := conn.QueryRow(ctx, "SELECT to_regclass('public.tg_schema_migrations') IS NOT NULL").Scan(&applied); err != nil {
+		return 0, err
+	}
+	if applied {
+		err = conn.QueryRow(ctx, "SELECT coalesce(max(version), 0) FROM public.tg_schema_migrations").Scan(&version)
+	}
+	return version, err
 }
 
 // Pools are the service's connections: requests (row-level security), dispatcher and sweeper, and the reader of
@@ -144,6 +161,13 @@ func Open(ctx context.Context, admin *pgxpool.Config) (Pools, error) {
 		}
 		if err == nil {
 			_, err = pool.Exec(ctx, "SELECT tg.clock()")
+		}
+		if err == nil {
+			var version int
+			err = pool.QueryRow(ctx, "SELECT coalesce(max(version), 0) FROM public.tg_schema_migrations").Scan(&version)
+			if err == nil && version < len(migrations) {
+				err = fmt.Errorf("the schema is at version %d and this build needs %d", version, len(migrations))
+			}
 		}
 		if err != nil {
 			pool.Close()
