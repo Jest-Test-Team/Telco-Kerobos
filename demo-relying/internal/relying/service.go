@@ -8,13 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"net"
 	"regexp"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -171,31 +168,34 @@ func (s *Service) dbCtx(ctx context.Context, wait time.Duration, independent boo
 	return context.WithTimeout(base, wait)
 }
 
-// unanswered is true when the database gave no definite result: a timeout, a
-// lost connection, or a cancelled call. A write in that state may have happened.
+// localFailure is a definite no that this process already knows, such as a
+// failed pretend action or a nonce that the update did not take.
+type localFailure struct{ err error }
+
+func (e localFailure) Error() string { return e.err.Error() }
+func (e localFailure) Unwrap() error { return e.err }
+
+// unanswered is true unless PostgreSQL itself reported an error that surely
+// means nothing was committed. Connection-class and shutdown errors from
+// PostgreSQL are unknown, as is every error PostgreSQL did not report. A lost
+// read is unknown for the same reason.
 func unanswered(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
-		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
-		return true
-	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
+	var local localFailure
+	if errors.As(err, &local) || errors.Is(err, errNonceUsed) {
 		return false
 	}
-	var ne net.Error
-	if errors.As(err, &ne) {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || len(pgErr.Code) < 2 {
 		return true
 	}
-	msg := strings.ToLower(err.Error())
-	for _, part := range []string{"timeout", "deadline exceeded", "connection", "closed pool", "unexpected eof", "broken pipe", "conn closed"} {
-		if strings.Contains(msg, part) {
-			return true
-		}
+	switch pgErr.Code[:2] {
+	case "08", "57":
+		return true
 	}
-	return false
+	return pgErr.Code == "40003"
 }
 
 func unknownRead(txnID string) *Outcome {
@@ -285,7 +285,10 @@ var (
 	vrfRe      = regexp.MustCompile(`^vrf_[0-9a-f]{32}$`)
 )
 
-var errInput = errors.New("invalid input")
+var (
+	errInput     = errors.New("invalid input")
+	errNonceUsed = errors.New("the nonce is used or the payment is no longer pending")
+)
 
 // Begin records a pending pretend payment.
 func (s *Service) Begin(ctx context.Context, amountMinor int64, currency, payee string) (*Action, error) {
@@ -731,7 +734,7 @@ func (s *Service) consume(ctx context.Context, tx pgx.Tx, a *Action, jti string)
 		return err
 	}
 	if tag.RowsAffected() != 1 {
-		return errors.New("the nonce is used or the payment is no longer pending")
+		return errNonceUsed
 	}
 	insert, stopInsert := s.dbCtx(ctx, s.dbWait(), true)
 	_, err = tx.Exec(insert, `INSERT INTO used_jti (jti, txn_id, used_at) VALUES ($1, $2, now())`, jti, a.TxnID)
@@ -741,7 +744,7 @@ func (s *Service) consume(ctx context.Context, tx pgx.Tx, a *Action, jti string)
 	}
 	if s.OnPay != nil {
 		if err := s.OnPay(ctx, a); err != nil {
-			return err
+			return localFailure{err}
 		}
 	}
 	commit, stopCommit := s.dbCtx(ctx, s.dbWait(), true)

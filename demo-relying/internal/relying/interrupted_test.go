@@ -780,6 +780,50 @@ func TestCommitSucceededButTheAnswerWasLost(t *testing.T) {
 	e.wantPayments(1)
 }
 
+// After a successful commit, only last_outcome may run out of time. The payment
+// is known, so the answer is paid, and the payment is stored once.
+func TestPaidWhenOnlyTheOutcomeWriteGoesSilent(t *testing.T) {
+	e := newEnv(t)
+	a, vrf := e.begin()
+	proxy := e.throughSilentPool(t)
+	proxy.watchFor("SET last_outcome")
+	o := finishWithin(t, e.svc, a.TxnID, vrf, 8*time.Second)
+	if o.State != relying.StatePaid || !o.Paid {
+		t.Fatalf("%+v", o)
+	}
+	e.wantPayments(1)
+	later := func() *relying.Outcome {
+		e.restorePool()
+		return e.finish(a.TxnID, vrf)
+	}()
+	if later.State != relying.StateAlreadyPaid {
+		t.Fatalf("later finish: %+v", later)
+	}
+	e.wantPayments(1)
+}
+
+// Another attempt holds the lock. The failed try then rolls back on a
+// connection that goes silent without closing. finish must still answer.
+func TestFailedLockTryWhenRollbackGoesSilent(t *testing.T) {
+	e := newEnv(t)
+	a, vrf := e.begin()
+	release := e.holdAdvisoryLock(a.TxnID)
+	defer release()
+	proxy := e.throughSilentLocks(t)
+	proxy.watchFor("rollback")
+	e.svc.LockWait = 300 * time.Millisecond
+	started := time.Now()
+	o := finishWithin(t, e.svc, a.TxnID, vrf, 8*time.Second)
+	if time.Since(started) > 8*time.Second {
+		t.Fatal("finish answered too late")
+	}
+	if o.State != relying.StateNotPaid || o.Paid || !strings.Contains(o.Message, "this request") ||
+		!strings.Contains(o.Message, "still running") {
+		t.Fatalf("%+v", o)
+	}
+	e.wantNoPayment(o)
+}
+
 func TestClosedPaymentIsNotDescribedAsSomethingElse(t *testing.T) {
 	e := newEnv(t)
 	a, vrf := e.begin()
