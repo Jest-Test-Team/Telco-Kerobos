@@ -4,10 +4,11 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { expect, test as base, type Browser, type Page } from '@playwright/test'
-import { FAKE_KEY, PORT_BASE } from '../fake/settings.ts'
-import { checkScreen, type Locale } from './helpers.ts'
+import type { Case } from '../../src/shared/operator.ts'
+import { FAKE_KEY, PORT_BASE, ZONE } from '../fake/settings.ts'
+import { checkScreen, timeText, type Locale } from './helpers.ts'
 
-export { LOCALES, checkScreen, heading, button, problemReply, type Locale } from './helpers.ts'
+export { LOCALES, anyTime, checkScreen, heading, button, pageNow, problemReply, timeText, type Locale } from './helpers.ts'
 export { expect }
 
 interface Stack {
@@ -89,7 +90,7 @@ export const TEXT = {
     tryAgain: 'Try again', reviewer: 'Reviewer', viewer: 'View only',
     list: 'Verifications', all: 'All', waiting: 'Waiting for review', status: 'Status', refresh: 'Refresh', nothingWaiting: 'No cases are waiting for review',
     empty: 'No verifications yet', noMatch: 'No verifications match', clear: 'Clear filter', listFailed: "Couldn't load verifications",
-    lastUpdated: /Last updated \d\d:\d\d/, queueFull: 'Not reviewed: queue full', queueIsFull: /The queue is full \(20\)/,
+    lastUpdated: 'Last updated {time}', queueFull: 'Not reviewed: queue full', queueIsFull: /The queue is full \(20\)/,
     closedTime: 'Closed: not reviewed in time', closingSoon: 'closing soon', next: 'Next', previous: 'Previous',
     proven: 'Proven', notProven: 'Not proven', inProgress: 'In progress', notYet: 'Not yet available',
     approvedStatus: 'Approved by review', rejectedStatus: 'Rejected by review', reviewExpired: 'Not reviewed in time', closedSim: 'Closed: recent SIM swap found',
@@ -100,8 +101,8 @@ export const TEXT = {
     approveTitle: 'Approve this verification?', rejectTitle: 'Reject this verification?', back: 'Go back', tick: /I understand \d signals? (has|have) no result/,
     tickNone: 'I understand no risk checks were made', tickMissing: "Confirm that you've seen the missing results", final: "This can't be undone.",
     signInAgain: 'Sign in again to decide', lapsed: 'Sign in again to decide. Nothing was saved', lastMinute: 'You have 1 minute left to decide',
-    ownCase: 'This case is linked to your own account. Another reviewer must decide it', closing: /this case closes at \d\d:\d\d/,
-    ranOutOpen: /closed at \d\d:\d\d because no one decided in time\. Nothing you typed was saved/, closedLater: /Closed automatically at \d\d:\d\d: a recent SIM swap was found/,
+    ownCase: 'This case is linked to your own account. Another reviewer must decide it', closing: 'this case closes at {time}',
+    ranOutOpen: 'closed at {time} because no one decided in time. Nothing you typed was saved', closedLater: 'Closed automatically at {time}: a recent SIM swap was found',
     badReason: /Enter a reason|at least 5 characters|200 characters or fewer|6 or more digits/,
     unproven: "This case can't be approved: the number isn't proven", csrf: 'Reload the page and try again. Nothing was saved',
     approved: 'Approved. Risk signals and possession are unchanged', rejected: 'Rejected', saving: 'Saving…', saveFailed: 'Your decision was not saved. Try again',
@@ -113,15 +114,15 @@ export const TEXT = {
     autoUnproven: 'Denied automatically: number not proven', viewOnly: 'You can view this case but not decide it',
     permissionGone: 'You no longer have permission to decide this case. Nothing was saved', already: (n: string, what: 'approve' | 'reject') => new RegExp(`${n} ${what === 'approve' ? 'approved' : 'rejected'} this case at \\d\\d:\\d\\d\\. Your decision was not saved`),
     changed: 'This case has changed. Check the results again before deciding', notPending: 'This case is no longer waiting for review',
-    block: 'Block evidence…', blockTitle: 'Block evidence for this case?', blockConfirm: 'Block evidence', blocked: /Evidence blocked at \d\d:\d\d\. TelcoGuard had not seen it used/,
-    blockedUsed: /Blocked, but a service already used this evidence at \d\d:\d\d/, blockedTag: 'Evidence blocked', blockedAt: /Blocked at \d\d:\d\d/,
+    block: 'Block evidence…', blockTitle: 'Block evidence for this case?', blockConfirm: 'Block evidence', blocked: 'Evidence blocked at {time}. TelcoGuard had not seen it used',
+    blockedUsed: 'Blocked, but a service already used this evidence at {time}', blockedTag: 'Evidence blocked', blockedAt: 'Blocked at {time}',
     neverApproved: 'Only approved cases can be blocked', blockSignIn: 'Sign in again to block evidence',
     noReview: 'No review was needed', sentToReview: 'Sent to manual review', closedNotReviewed: 'Closed, not reviewed in time', closedSimHistory: 'Closed, recent SIM swap found',
     reasonGone: 'Reason no longer available', reasonHidden: 'Reason hidden', historyFailed: "Couldn't load the decision history", gapsHistory: /Approved with \d signals? without a result/,
     evidence: {
       in_progress: 'Not issued: verification still in progress', awaiting_review: 'Not issued: waiting for review', rejected_by_review: 'Not issued: rejected by review',
-      decision_not_allow: 'Not issued: the verification was not allowed', until: /Not requested yet\. The service can ask until \d\d:\d\d/,
-      never: 'Never requested, and it no longer can be', valid: 'Valid', expired: /Expired at \d\d:\d\d/, used: /Used at \d\d:\d\d/, blocked: /Blocked at \d\d:\d\d/,
+      decision_not_allow: 'Not issued: the verification was not allowed', until: 'Not requested yet. The service can ask until {time}',
+      never: 'Never requested, and it no longer can be', valid: 'Valid', expired: 'Expired at {time}', used: 'Used at {time}', blocked: 'Blocked at {time}',
     },
   },
   'zh-Hant-TW': {
@@ -135,7 +136,7 @@ export const TEXT = {
     tryAgain: '重試', reviewer: '審核員', viewer: '僅能檢視',
     list: '驗證案件', all: '全部', waiting: '等待審核', status: '狀態', refresh: '重新整理', nothingWaiting: '目前沒有等待審核的案件',
     empty: '尚無驗證案件', noMatch: '沒有符合的驗證案件', clear: '清除篩選', listFailed: '無法載入驗證案件',
-    lastUpdated: /最後更新時間 \d\d:\d\d/, queueFull: '未審核：審核佇列已滿', queueIsFull: /審核佇列已滿（20）/,
+    lastUpdated: '最後更新時間 {time}', queueFull: '未審核：審核佇列已滿', queueIsFull: /審核佇列已滿（20）/,
     closedTime: '已關閉：逾時未審核', closingSoon: '即將關閉', next: '下一頁', previous: '上一頁',
     proven: '已證實持有', notProven: '未證實持有', inProgress: '進行中', notYet: '尚無資料',
     approvedStatus: '經人工審核核准', rejectedStatus: '經人工審核拒絕', reviewExpired: '逾時未審核', closedSim: '已關閉：發現近期更換 SIM 卡',
@@ -146,8 +147,8 @@ export const TEXT = {
     approveTitle: '要核准此驗證嗎？', rejectTitle: '要拒絕此驗證嗎？', back: '返回', tick: /我了解有 \d 項訊號沒有結果/,
     tickNone: '我了解未進行任何風險檢查', tickMissing: '請確認您已看過缺少的查核結果', final: '此操作無法復原。',
     signInAgain: '請重新登入以進行審核', lapsed: '請重新登入以進行審核。尚未儲存任何內容', lastMinute: '您還有 1 分鐘可審核',
-    ownCase: '此案件與您自己的帳號有關，須由其他審核人員處理', closing: /本案件將於 \d\d:\d\d 關閉/,
-    ranOutOpen: /已於 \d\d:\d\d 關閉。您輸入的內容並未儲存/, closedLater: /已於 \d\d:\d\d 自動關閉：發現近期更換 SIM 卡/,
+    ownCase: '此案件與您自己的帳號有關，須由其他審核人員處理', closing: '本案件將於 {time} 關閉',
+    ranOutOpen: '已於 {time} 關閉。您輸入的內容並未儲存', closedLater: '已於 {time} 自動關閉：發現近期更換 SIM 卡',
     badReason: /請輸入理由|請至少輸入 5 個字元|請勿超過 200 個字元|6 位數以上的號碼/,
     unproven: '此案件無法核准：尚未證實持有此門號', csrf: '請重新載入頁面後再試。尚未儲存任何內容',
     approved: '已核准。風險訊號與門號持有結果維持不變', rejected: '已拒絕', saving: '儲存中…', saveFailed: '您的決定並未儲存，請再試一次',
@@ -159,15 +160,15 @@ export const TEXT = {
     autoUnproven: '自動拒絕：尚未證實持有此門號', viewOnly: '您可以檢視此案件，但無法審核',
     permissionGone: '您已沒有審核此案件的權限。尚未儲存任何內容', already: (n: string, what: 'approve' | 'reject') => new RegExp(`${n} 已於 \\d\\d:\\d\\d ${what === 'approve' ? '核准' : '拒絕'}此案件。您的決定並未儲存`),
     changed: '此案件已變更，請重新確認結果後再決定', notPending: '此案件已不在等待審核中',
-    block: '封鎖驗證憑證…', blockTitle: '要封鎖此案件的驗證憑證嗎？', blockConfirm: '封鎖驗證憑證', blocked: /驗證憑證已於 \d\d:\d\d 封鎖。TelcoGuard 未見其被使用/,
-    blockedUsed: /已封鎖，但已有服務於 \d\d:\d\d 使用過此憑證/, blockedTag: '驗證憑證已封鎖', blockedAt: /已於 \d\d:\d\d 封鎖/,
+    block: '封鎖驗證憑證…', blockTitle: '要封鎖此案件的驗證憑證嗎？', blockConfirm: '封鎖驗證憑證', blocked: '驗證憑證已於 {time} 封鎖。TelcoGuard 未見其被使用',
+    blockedUsed: '已封鎖，但已有服務於 {time} 使用過此憑證', blockedTag: '驗證憑證已封鎖', blockedAt: '已於 {time} 封鎖',
     neverApproved: '僅能封鎖已核准案件的憑證', blockSignIn: '請重新登入以封鎖驗證憑證',
     noReview: '不需要人工審核', sentToReview: '送交人工審核', closedNotReviewed: '已關閉，逾時未審核', closedSimHistory: '已關閉，發現近期更換 SIM 卡',
     reasonGone: '理由已不再保存', reasonHidden: '理由已隱藏', historyFailed: '無法載入審核紀錄', gapsHistory: /在 \d 項訊號無結果下核准/,
     evidence: {
       in_progress: '未核發：驗證仍在進行中', awaiting_review: '未核發：等待審核', rejected_by_review: '未核發：經人工審核拒絕',
-      decision_not_allow: '未核發：此驗證未獲允許', until: /尚未申請。服務方可於 \d\d:\d\d 前申請/,
-      never: '從未申請，現已無法申請', valid: '有效', expired: /已於 \d\d:\d\d 到期/, used: /已於 \d\d:\d\d 被服務使用/, blocked: /已於 \d\d:\d\d 封鎖/,
+      decision_not_allow: '未核發：此驗證未獲允許', until: '尚未申請。服務方可於 {time} 前申請',
+      never: '從未申請，現已無法申請', valid: '有效', expired: '已於 {time} 到期', used: '已於 {time} 被服務使用', blocked: '已於 {time} 封鎖',
     },
   },
 } as const
@@ -198,6 +199,24 @@ export async function openCase(page: Page, locale: Locale, service: Service, kin
   return id!
 }
 
+/** The case on the screen, as the page is given it: where a test takes the times it expects from. */
+export const shownCase = (page: Page): Promise<Case> =>
+  page.evaluate(async () => {
+    const id = /vrf_[0-9a-f]{32}/.exec(location.pathname)![0]
+    return (await (await fetch(`/api/operator/verifications/${id}`)).json()).data
+  })
+
+/** A line of the evidence section; one with a time has it from the case. */
+export async function expectEvidence(page: Page, locale: Locale, line: string) {
+  const evidence = page.getByTestId('evidence')
+  if (!line.includes('{time}')) return expect(evidence).toContainText(line)
+  const t = TEXT[locale]
+  const held = (await shownCase(page)).evidence
+  const at = line === t.evidence.until ? held.collect_by : line === t.evidence.used ? held.consumed_at
+    : line === t.evidence.blocked || line === t.blockedAt ? held.blocked_at : held.expires_at
+  await expect(evidence).toContainText(await timeText(page, locale, line, at!))
+}
+
 export const decision = (page: Page) => page.getByTestId('decision')
 export const reasonBox = (page: Page, locale: Locale) => decision(page).getByLabel(TEXT[locale].reason)
 export const dialog = (page: Page) => page.getByRole('dialog')
@@ -220,7 +239,7 @@ export async function confirm(page: Page, locale: Locale, what: 'approve' | 'rej
 
 /** A second person, in a browser of their own. */
 export async function another(browser: Browser, baseURL: string, locale: Locale, account: Account, path: string) {
-  const context = await browser.newContext({ baseURL, timezoneId: 'Asia/Taipei' })
+  const context = await browser.newContext({ baseURL, timezoneId: ZONE })
   const page = await context.newPage()
   await signIn(page, locale, account, path)
   return { context, page }

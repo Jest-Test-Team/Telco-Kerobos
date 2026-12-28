@@ -14,7 +14,7 @@
     "done": "Done",
     "endingIn": "number ending {digits}",
     "reference": "Reference: {reference}",
-    "tomorrowAt": "{day} at {time}"
+    "tomorrowAt": "{time} on {day}"
   },
   "load": {
     "failed": "We couldn't load this page. Try again",

@@ -9,3 +9,6 @@ export const FAKE_PORT = PORT_BASE
 /** Not a secret: it only opens the fake service in these tests. */
 export const FAKE_KEY = 'fake-service-key-for-tests-only'
 export const APP = { api: PORT_BASE + 1, standin: PORT_BASE + 2, down: PORT_BASE + 3, logged: PORT_BASE + 5 } as const
+
+/** The browser's time zone in the tests. TG_TEST_ZONE moves it, to run them on either side of midnight. */
+export const ZONE = process.env['TG_TEST_ZONE'] || 'Asia/Taipei'

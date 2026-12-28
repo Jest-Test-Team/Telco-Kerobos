@@ -1,7 +1,6 @@
 /** D0: every sign-in and session state in the draft, in both languages. */
 import {
-  LOCALES, TEXT, button, expect, heading, openCase, choose, confirmButton, decision, pick, problemReply, screen, signIn, test, GOOD_REASON,
-} from './dashboard-helpers.ts'
+  LOCALES, TEXT, button, expect, heading, openCase, choose, confirmButton, decision, pick, problemReply, screen, signIn, test, GOOD_REASON, anyTime } from './dashboard-helpers.ts'
 
 for (const locale of LOCALES) {
   const t = TEXT[locale]
@@ -244,7 +243,7 @@ for (const locale of LOCALES) {
         await expect(decision(page).getByRole('button')).toHaveCount(0)
         await expect(page.getByTestId('block').getByRole('button')).toHaveCount(0)
         await expect(page.getByTestId('case-status')).not.toHaveText(t.rejectedStatus)
-        await expect(page.getByTestId('evidence')).not.toContainText(t.blockedAt)
+        await expect(page.getByTestId('evidence')).not.toContainText(anyTime(t.blockedAt))
         await screen(page, locale)
       })
     }

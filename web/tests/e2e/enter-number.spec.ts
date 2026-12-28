@@ -1,27 +1,27 @@
 /** S1 and S2. */
 import { expect } from '@playwright/test'
 import {
-  LOCALES, TEXT, button, checkScreen, control, fill, heading, open, problemReply, start, test,
+  LOCALES, TEXT, button, checkScreen, control, fill, heading, open, pageNow, problemReply, start, test, timeText,
 } from './helpers.ts'
 
 const W = {
   en: {
     invalid: 'Enter a valid mobile number, for example 07700 900123', unsupported: "We can't verify this type of number",
     failed: "We couldn't start the check. Try again", asking: 'Asking the mobile network', slow: 'This is taking longer than usual',
-    offline: "You're offline. We'll continue when you reconnect", source: /Too many attempts\. Try again at \d\d:\d\d/,
+    offline: "You're offline. We'll continue when you reconnect", source: 'Too many attempts. Try again at {time}',
     countdown: /Too many attempts\. Try again in 1:\d\d/, service: "We can't send codes right now. Try again later",
-    number: /We can't send another code to this number yet\. Try again at \d\d:\d\d/,
-    paused: /Codes are paused\. You can use one again at \d\d:\d\d/,
+    number: "We can't send another code to this number yet. Try again at {time}",
+    paused: 'Codes are paused. You can use one again at {time}',
     notConfirmed: "We couldn't confirm this number with the network", netUnavailable: "The mobile network check isn't available right now",
     notChecked: "This connection can't be checked",
   },
   'zh-Hant-TW': {
     invalid: '請輸入有效的手機號碼，例如 07700 900123', unsupported: '我們無法驗證此類型的號碼',
     failed: '無法開始查核，請重試', asking: '正在向電信網路查詢', slow: '這次花費的時間比平常久',
-    offline: '您目前離線，恢復連線後將繼續', source: /嘗試次數過多，請於 .*\d\d:\d\d 後再試/,
+    offline: '您目前離線，恢復連線後將繼續', source: '嘗試次數過多，請於 {time} 後再試',
     countdown: /嘗試次數過多，請於 1:\d\d 後再試/, service: '目前無法傳送驗證碼，請稍後再試',
-    number: /目前還無法再傳送驗證碼至此門號，請於 .*\d\d:\d\d 後再試/,
-    paused: /驗證碼暫停使用，請於 .*\d\d:\d\d 後再試/,
+    number: '目前還無法再傳送驗證碼至此門號，請於 {time} 後再試',
+    paused: '驗證碼暫停使用，請於 {time} 後再試',
     notConfirmed: '電信網路無法確認此門號', netUnavailable: '電信網路查核目前無法使用', notChecked: '目前的連線方式無法查核',
   },
 }
@@ -52,8 +52,11 @@ for (const locale of LOCALES) {
 
     test('S1 rate limited: the button returns at zero', async ({ page }) => {
       await page.clock.install()
+      const refused = page.waitForResponse((r) => r.url().endsWith('/api/verification') && r.request().method() === 'POST')
+      const from = Date.now()
       await start(page, locale, 'rate_limited')
-      await expect(page.getByText(w.source)).toBeVisible()
+      const wait: number = (await (await refused).json()).problem.retry_after_seconds * 1000
+      await expect(page.getByText(await timeText(page, locale, w.source, from + wait, (await pageNow(page)) + wait))).toBeVisible()
       await expect(button(page, t.continue)).toBeDisabled()
       await checkScreen(page, locale)
       await page.clock.fastForward(200_000)

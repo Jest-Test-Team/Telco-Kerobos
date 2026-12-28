@@ -1,7 +1,7 @@
 /** S3, S4 and the simulated inbox. */
 import { expect } from '@playwright/test'
 import {
-  LOCALES, TEXT, button, checkScreen, control, enter, heading, inboxCode, open, problemReply, start, test, toCode, wrongFor,
+  LOCALES, TEXT, button, checkScreen, control, enter, heading, inboxCode, open, problemReply, shownView, start, test, timeText, toCode, wrongFor,
 } from './helpers.ts'
 
 const W = {
@@ -18,9 +18,9 @@ const W = {
     unknownDeliveryNoMore: 'We may not have reached your phone. If the code arrives, you can still enter it',
     unknownNoMore: "We couldn't tell if that code was accepted. Try it again", askAgain: /ask for a new/,
     submitFailed: "We couldn't check your code. Try again", cantResend: "We can't send a new code right now",
-    noMore: 'No more codes can be sent', paused: /Codes are paused\. You can use one again at \d\d:\d\d/,
+    noMore: 'No more codes can be sent', paused: 'Codes are paused. You can use one again at {time}',
     wait: /We can't send another code to this number yet\. Try again in 0:\d\d/, pausedSoon: /Codes are paused\. You can use one again in 0:\d\d/,
-    ip: /Too many attempts\. Try again at \d\d:\d\d/, maskedSpoken: 'number ending 1 2 3',
+    ip: 'Too many attempts. Try again at {time}', maskedSpoken: 'number ending 1 2 3',
   },
   'zh-Hant-TW': {
     sending: '傳送中…', noSms: '目前無法傳送簡訊', noVoice: '目前無法撥打電話',
@@ -35,9 +35,9 @@ const W = {
     unknownDeliveryNoMore: '可能未能送達您的手機。若您收到驗證碼，仍可在此輸入',
     unknownNoMore: '無法確定該驗證碼是否已通過，請再試一次', askAgain: /重新索取/,
     submitFailed: '無法檢查您的驗證碼，請重試', cantResend: '目前無法傳送新的驗證碼',
-    noMore: '此次驗證無法再傳送驗證碼', paused: /驗證碼暫停使用，請於 .*\d\d:\d\d 後再試/,
+    noMore: '此次驗證無法再傳送驗證碼', paused: '驗證碼暫停使用，請於 {time} 後再試',
     wait: /目前還無法再傳送驗證碼至此門號，請於 0:\d\d 後再試/, pausedSoon: /驗證碼暫停使用，請於 0:\d\d 後再試/,
-    ip: /嘗試次數過多，請於 .*\d\d:\d\d 後再試/, maskedSpoken: '末三碼 1 2 3 的門號',
+    ip: '嘗試次數過多，請於 {time} 後再試', maskedSpoken: '末三碼 1 2 3 的門號',
   },
 }
 
@@ -79,8 +79,9 @@ for (const locale of LOCALES) {
     test('S3 rate limited, then paused codes', async ({ page }) => {
       await control('fault', { operation: 'code', reply: problemReply(429, 'rate_limited', { limit_scope: 'code_checks', retry_after_seconds: 840 }) })
       await start(page, locale, 'network_unavailable')
+      const from = Date.now() + 840_000
       await button(page, t.sms).click()
-      await expect(page.getByText(w.paused)).toBeVisible()
+      await expect(page.getByText(await timeText(page, locale, w.paused, from, Date.now() + 845_000))).toBeVisible()
       await expect(button(page, t.sms)).toBeDisabled()
       await expect(button(page, t.differentNumber)).toBeEnabled()
       await expect(button(page, t.startAgain)).toBeEnabled()
@@ -194,7 +195,9 @@ for (const locale of LOCALES) {
       }
       await enter(page, locale, wrong)
       await expect(heading(page, t.failed)).toBeVisible()
-      await expect(page.getByText(locale === 'en' ? /You can use a code again at \d\d:\d\d/ : /您可於 .*\d\d:\d\d 後再次使用驗證碼/)).toBeVisible()
+      const pause = locale === 'en' ? 'You can use a code again at {time}' : '您可於 {time} 後再次使用驗證碼'
+      const again: string = (await shownView(page)).restart_available_at
+      await expect(page.getByText(await timeText(page, locale, pause, again))).toBeVisible()
       await checkScreen(page, locale)
     })
 
@@ -240,8 +243,12 @@ for (const locale of LOCALES) {
 
     test('S4 codes paused while attempts are left', async ({ page }) => {
       await toCode(page, locale, 'code_cooldown')
-      await enter(page, locale, await inboxCode(page))
-      await expect(page.getByText(w.paused)).toBeVisible()
+      const code = await inboxCode(page)
+      const refused = page.waitForResponse((r) => r.url().endsWith('/api/verification/otp'))
+      const from = Date.now()
+      await enter(page, locale, code)
+      const wait: number = (await (await refused).json()).problem.retry_after_seconds * 1000
+      await expect(page.getByText(await timeText(page, locale, w.paused, from + wait, Date.now() + wait))).toBeVisible()
       await expect(page.getByLabel(t.codeLabel)).toBeDisabled()
       await expect(button(page, t.verify)).toBeDisabled()
       await expect(page.getByRole('button', { name: w.resendWait })).toBeDisabled()
@@ -258,8 +265,10 @@ for (const locale of LOCALES) {
       await expect(page.getByText(w.wait)).toBeVisible()
       await checkScreen(page, locale)
       await control('fault', { operation: 'otp', reply: problemReply(429, 'rate_limited', { limit_scope: 'ip', retry_after_seconds: 600 }) })
-      await enter(page, locale, await inboxCode(page))
-      await expect(page.getByText(w.ip)).toBeVisible()
+      const code = await inboxCode(page)
+      const from = Date.now() + 600_000
+      await enter(page, locale, code)
+      await expect(page.getByText(await timeText(page, locale, w.ip, from, Date.now() + 605_000))).toBeVisible()
       await checkScreen(page, locale)
     })
 

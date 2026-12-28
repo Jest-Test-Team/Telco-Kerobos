@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs'
 import { expect, test as base, type Browser, type Page } from '@playwright/test'
 import { PORT_BASE } from '../fake/settings.ts'
 import {
-  GOOD_REASON, TEXT, choose, confirm, confirmButton, decision, dialog, reasonBox,
+  GOOD_REASON, TEXT, anyTime, choose, confirm, confirmButton, decision, dialog, expectEvidence, reasonBox, shownCase, timeText,
 } from '../e2e/dashboard-helpers.ts'
 import { LOCALES, checkScreen, heading, button, type Locale } from '../e2e/helpers.ts'
 import {
@@ -404,7 +404,8 @@ for (const locale of LOCALES) {
         await page.goto(`/${locale}/dashboard/${one.id}`)
         await expect(page.getByTestId('decision')).toBeVisible()
         if (heading_) await expect(status(page)).toHaveText(heading_)
-        await expect(page.getByTestId('evidence')).toContainText(evidence)
+        if (typeof evidence === 'string') await expectEvidence(page, locale, evidence)
+        else await expect(page.getByTestId('evidence')).toContainText(evidence)
         if (history) console.log(`${locale} screen, history of a case that needed no review: ${(await page.getByTestId('history').innerText()).replace(/\s+/g, ' ')}`)
         await expect(decision(page).getByRole('button')).toHaveCount(0)
         console.log(`${locale} screen: ${await status(page).innerText()} | ${(await page.getByTestId('decision').innerText()).replace(/\s+/g, ' ')} | ${(await page.getByTestId('evidence').innerText()).replace(/\s+/g, ' ')}`)
@@ -435,10 +436,10 @@ for (const locale of LOCALES) {
       await expect(page.getByTestId('evidence')).toContainText(t.evidence.valid)
       expect((await consume(one, issued.body.evidence, issued.nonce)).body.valid).toBe(true)
       await page.reload()
-      await expect(page.getByTestId('evidence')).toContainText(t.evidence.used)
+      await expectEvidence(page, locale, t.evidence.used)
       await new Promise((resolve) => setTimeout(resolve, Math.max(0, Date.parse(issued.body.expires_at) - Date.now()) + 1500))
       await page.reload()
-      await expect(page.getByTestId('evidence')).toContainText(t.evidence.expired)
+      await expectEvidence(page, locale, t.evidence.expired)
       await checkScreen(page, locale)
     })
 
@@ -532,7 +533,8 @@ for (const locale of LOCALES) {
       await confirm(page, locale, 'approve')
       await expect(page.getByTestId('notice')).toContainText(t.notPending)
       await expect(status(page)).toHaveText(t.closedSim)
-      await expect(decision(page)).toContainText(t.closedLater)
+      const found = (await shownCase(page)).review.history!.find((h) => h.decision === 'closed_sim_swap')!.decided_at
+      await expect(decision(page)).toContainText(await timeText(page, locale, t.closedLater, found))
       await checkScreen(page, locale)
     })
 
@@ -542,7 +544,8 @@ for (const locale of LOCALES) {
       await reasonBox(page, locale).fill(GOOD_REASON)
       await expect(status(page)).toHaveText(t.reviewExpired, { timeout: 40_000 })
       await expect(decision(page).getByRole('textbox')).toHaveCount(0)
-      await expect(decision(page)).toContainText(t.ranOutOpen)
+      const closed = (await shownCase(page)).review.expires_at!
+      await expect(decision(page)).toContainText(await timeText(page, locale, t.ranOutOpen, closed))
       await checkScreen(page, locale)
     })
   })
@@ -557,13 +560,16 @@ for (const locale of LOCALES) {
       await openBlock(page, locale)
       await checkScreen(page, locale)
       await confirmBlock(page, locale)
-      await expect(block(page)).toContainText(t.blocked)
-      await expect(page.getByTestId('evidence')).toContainText(t.evidence.blocked)
+      await expect(page.getByTestId('blocked-tag')).toBeVisible()
+      await expect(block(page)).toContainText(await timeText(page, locale, t.blocked, (await shownCase(page)).evidence.blocked_at!))
+      await expect(page.getByTestId('blocked-tag')).toBeVisible()
+      await expectEvidence(page, locale, t.evidence.blocked)
       await expect(block(page).getByRole('button')).toHaveCount(0)
       await checkScreen(page, locale)
       // The second reviewer's dialog was open all along.
       await confirmBlock(other.page, locale)
-      await expect(other.page.getByTestId('evidence')).toContainText(t.evidence.blocked)
+      await expect(other.page.getByTestId('blocked-tag')).toBeVisible()
+      await expectEvidence(other.page, locale, t.evidence.blocked)
       await expect(other.page.getByTestId('history').locator('li')).toHaveCount(3)
       console.log(`${locale} screen, second block: ${(await block(other.page).innerText()).replace(/\s+/g, ' ')}`)
       expect((await consume(one, issued.body.evidence, issued.nonce)).body.reasons).toEqual(['evidence_blocked'])
@@ -577,7 +583,9 @@ for (const locale of LOCALES) {
       await openCase(page, locale, one.id)
       await openBlock(page, locale)
       await confirmBlock(page, locale)
-      await expect(block(page)).toContainText(t.blockedUsed)
+      await expect(page.getByTestId('blocked-tag')).toBeVisible()
+      const used = (await shownCase(page)).evidence.consumed_at!
+      await expect(block(page)).toContainText(await timeText(page, locale, t.blockedUsed, used))
       await checkScreen(page, locale)
     })
 
@@ -597,7 +605,7 @@ for (const locale of LOCALES) {
       await confirmBlock(page, locale)
       await expect(page.getByText(t.lapsed)).toBeVisible()
       await expect(block(page).getByRole('button', { name: t.blockSignIn })).toBeVisible()
-      await expect(page.getByTestId('evidence')).not.toContainText(t.evidence.blocked)
+      await expect(page.getByTestId('evidence')).not.toContainText(anyTime(t.evidence.blocked))
       await checkScreen(page, locale)
     })
   })
@@ -643,7 +651,8 @@ for (const locale of LOCALES) {
       await expect(block(page)).toContainText(t.unknown)
       await openBlock(page, locale)
       await confirmBlock(page, locale)
-      await expect(block(page)).toContainText(t.blocked)
+      await expect(page.getByTestId('blocked-tag')).toBeVisible()
+      await expect(block(page)).toContainText(await timeText(page, locale, t.blocked, (await shownCase(page)).evidence.blocked_at!))
       const sent = await writes('/block-evidence')
       expect(sent.map((e) => e.status)).toEqual([0, 200])
       expect(sent[1]!.key).toBe(sent[0]!.key)
@@ -656,7 +665,8 @@ for (const locale of LOCALES) {
       await service('lose', { what: 'answer', match: '/block-evidence' })
       await confirmBlock(page, locale)
       await expect(block(page)).toContainText(t.unknown)
-      await expect(page.getByTestId('evidence')).toContainText(t.evidence.blocked)
+      await expect(page.getByTestId('blocked-tag')).toBeVisible()
+      await expectEvidence(page, locale, t.evidence.blocked)
       await expect(block(page).getByRole('button')).toHaveCount(0)
       await checkScreen(page, locale)
     })
