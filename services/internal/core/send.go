@@ -13,6 +13,7 @@ import (
 
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/db"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/router"
 )
 
 const maxSends = 2 // code sends per verification
@@ -91,11 +92,16 @@ func (s *Service) maySend(ctx context.Context, tx pgx.Tx, v *verification, chann
 		return p, nil, err
 	}
 	p.country = num.region
-	ids, cost, err := s.priced(ctx, tx, channel, p.country)
+	var allowed []string
+	if err := tx.QueryRow(ctx, "SELECT send_adapters FROM tg.tenants WHERE tenant_id=$1", v.Tenant).Scan(&allowed); err != nil {
+		return p, nil, err
+	}
+	eligible := s.eligible(channel, p.country, allowed)
+	ids, cost, err := s.priced(ctx, tx, channel, p.country, eligible)
 	if err != nil {
 		return p, nil, err
 	}
-	for _, sender := range s.Providers.Senders[channel] {
+	for _, sender := range eligible {
 		if slices.Contains(ids, sender.ID()) {
 			p.senders = append(p.senders, sender)
 		}
@@ -127,8 +133,8 @@ func (s *Service) maySend(ctx context.Context, tx pgx.Tx, v *verification, chann
 		return p, err, nil
 	}
 	if len(p.senders) == 0 {
-		if len(s.Providers.Senders[channel]) == 0 {
-			return p, Fail(503, "provider_unavailable"), nil
+		if len(eligible) == 0 {
+			return p, noProvider(0), nil
 		}
 		return p, Fail(422, "unsupported_number"), nil // no known price
 	}
@@ -152,6 +158,7 @@ func (s *Service) Send(ctx context.Context, p Principal, id, binding string, r S
 	var window int
 	var recheck bool
 	var refusal error
+	var candidates []provider.CodeSender
 	err := s.tx(ctx, p.TenantID, func(tx pgx.Tx) (err error) {
 		refusal = nil
 		if v, err = owned(ctx, tx, p.TenantID, id, binding, false); err != nil {
@@ -172,9 +179,11 @@ func (s *Service) Send(ctx context.Context, p Principal, id, binding string, r S
 				return err
 			}
 		}
-		if _, refusal, err = s.maySend(ctx, tx, v, r.Channel, number, at); err != nil || refusal != nil {
+		var may plan
+		if may, refusal, err = s.maySend(ctx, tx, v, r.Channel, number, at); err != nil || refusal != nil {
 			return err
 		}
+		candidates = may.senders
 		o := v.Signals.SimSwap.ObservedAt
 		recheck = o == nil || at.Sub(*o) > simMaxAge
 		return tx.QueryRow(ctx, "SELECT sim_swap_window_hours FROM tg.tenants WHERE tenant_id=$1", p.TenantID).Scan(&window)
@@ -187,7 +196,7 @@ func (s *Service) Send(ctx context.Context, p Principal, id, binding string, r S
 	}
 	var sim *provider.SimSwapResult
 	if recheck {
-		got := s.checkSim(ctx, v.target(number), window)
+		got := s.askSimSwap(ctx, v.target(number), window, false)
 		sim = &got
 	}
 	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
@@ -198,6 +207,12 @@ func (s *Service) Send(ctx context.Context, p Principal, id, binding string, r S
 	if r.Locale != nil {
 		op.Locale = *r.Locale
 	}
+	// An adapter is picked before anything is reserved: with none free nothing is counted or charged.
+	slot, candidates, err := s.firstFree(ctx, r.Channel, p.TenantID, candidates)
+	if err != nil {
+		return nil, err
+	}
+	defer slot.Cancel()
 	var view *View // set when policy blocks the send
 	var senders []provider.CodeSender
 	crashPoint("send.before_reserve")
@@ -251,7 +266,12 @@ func (s *Service) Send(ctx context.Context, p Principal, id, binding string, r S
 		if cur.script == "code_expires_quickly" {
 			lifetime = 10 * time.Second
 		}
-		op.OperationID, senders = send.operation, send.senders
+		// what was picked must still be eligible
+		i := slices.IndexFunc(send.senders, func(x provider.CodeSender) bool { return x.ID() == candidates[0].ID() })
+		if i < 0 {
+			return noProvider(0)
+		}
+		op.OperationID, senders = send.operation, send.senders[i:]
 		if _, err := tx.Exec(ctx, `INSERT INTO tg.code_sends (tenant_id, operation_id, verification_id, channel,
 			adapter_id, code_model, code_hmac, code_key_version, code_expires_at)
 			VALUES ($1,$2,$3,$4,$5,'telcoguard',$6,1,$7)`, p.TenantID, op.OperationID, id, r.Channel, senders[0].ID(),
@@ -272,7 +292,7 @@ func (s *Service) Send(ctx context.Context, p Principal, id, binding string, r S
 	crashPoint("send.reserved")
 	// once a send is recorded it is carried out, whatever happens to the request
 	ctx = context.WithoutCancel(ctx)
-	if err := s.dispatch(ctx, op, senders); err != nil {
+	if err := s.dispatch(ctx, r.Channel, op, senders, slot); err != nil {
 		return nil, err
 	}
 	crashPoint("send.settled")
@@ -330,7 +350,8 @@ func (s *Service) codeMAC(v *verification, code string) []byte {
 
 // dispatch moves the send to "sending", calls providers and records what happened. It runs as the worker role.
 // A kill switch thrown since the reservation still stops it here.
-func (s *Service) dispatch(ctx context.Context, op provider.SendOp, senders []provider.CodeSender) error {
+func (s *Service) dispatch(ctx context.Context, channel string, op provider.SendOp, senders []provider.CodeSender,
+	slot *router.Call) error {
 	tag, err := s.DB.Worker.Exec(ctx, `UPDATE tg.code_sends SET state='sending' WHERE tenant_id=$1 AND operation_id=$2
 		AND state='pending' AND NOT EXISTS (SELECT 1 FROM tg.budgets WHERE budget_id IN ('*', $1) AND kill_switch)`,
 		op.Tenant, op.OperationID)
@@ -345,12 +366,21 @@ func (s *Service) dispatch(ctx context.Context, op provider.SendOp, senders []pr
 	}
 	crashPoint("send.claimed")
 	outcome, used := provider.NotSent, senders[0]
-	for _, sender := range senders {
+	about := s.about(op.Target)
+	var wait time.Duration
+	for i, sender := range senders {
+		if i > 0 { // the first has its slot already
+			var err error
+			if slot, err = s.acquire(ctx, sender, channelCapability[channel], op.Tenant); err != nil {
+				var no *router.Unavailable
+				if errors.As(err, &no) && no.Open {
+					wait = no.Wait
+				}
+				continue
+			}
+		}
 		used = sender
-		outcome = call(ctx, s.Timeouts.Send, func(ctx context.Context) provider.SendOutcome {
-			return sender.Send(ctx, op)
-		}, provider.Ambiguous)
-		if outcome != provider.NotSent {
+		if outcome = s.sendThrough(ctx, sender, slot, about, op); outcome != provider.NotSent {
 			break
 		}
 	}
@@ -364,7 +394,7 @@ func (s *Service) dispatch(ctx context.Context, op provider.SendOp, senders []pr
 		return err
 	}
 	if outcome == provider.NotSent {
-		return Fail(503, "provider_unavailable")
+		return noProvider(wait)
 	}
 	return nil
 }

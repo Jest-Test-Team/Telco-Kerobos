@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -131,7 +132,8 @@ func launch(ctx context.Context, cfg *config.Config, path string) error {
 	for _, a := range adapters {
 		own := env
 		// only the message adapters get to the inbox
-		if delivery != "" && (cfg.Providers.SMS.ID == a.ID || cfg.Providers.Voice.ID == a.ID) {
+		messages := func(p config.Provider) bool { return p.ID == a.ID }
+		if delivery != "" && (slices.ContainsFunc(cfg.Providers.SMS, messages) || slices.ContainsFunc(cfg.Providers.Voice, messages)) {
 			own = append(env[:len(env):len(env)], delivery)
 		}
 		args := []string{"adapter", "--id=" + a.ID, "--listen=" + a.Listen, "--tls-dir=" + filepath.Join(cfg.AdapterTLSDir, a.ID)}

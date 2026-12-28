@@ -63,6 +63,9 @@ open it. What remains: with fewer than five tenants, that route alone never open
 bounded by 2 s and the cap), and someone with five numbers can still open one through verifications, within the
 limits per source.
 
+A failure that a `demo_scenario` asked for does not count either: five simulated review cases would otherwise
+close SIM swap for every tenant.
+
 **Probe.** 30 s after opening, the descriptor call is made; only if it passes is **one real call** let through. If
 that call fails, whatever its number, the circuit opens again.
 
@@ -149,8 +152,7 @@ This needs equal clocks on several hosts.
 of the request written, is `not_sent`. As soon as any byte may have been written, a partial write included, it is
 `ambiguous`.
 
-**Which adapter may be next:** the same channel and code model, on the tenant's allow list (a new column of
-`tenants`; empty means all, as today), priced and declared for the country, same environment. If the next is full or
+**Which adapter may be next:** the same channel and code model, on the tenant's allow list (`tenants.send_adapters`; empty means all, as today), priced and declared for the country, same environment. If the next is full or
 its circuit is open, the one after it; if none is left, settle `not_sent` and answer `503 provider_unavailable`.
 
 | Process dies or loses something | Row found | Settled as | Was anything sent? |

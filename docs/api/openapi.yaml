@@ -1523,7 +1523,8 @@ components:
     ServiceUnavailable:
       description: |
         `service_unavailable`: TelcoGuard's database, limiter or signer is down. `provider_unavailable` (send code
-        only): no provider can definitely take the message. Fail closed.
+        only): no provider can definitely take the message. Fail closed. It carries `Retry-After`: the seconds until a
+        provider that was closed off after failures is tried again (1 to 30), otherwise 5.
       headers:
         Retry-After: { $ref: '#/components/headers/RetryAfter' }
       content:

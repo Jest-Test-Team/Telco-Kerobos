@@ -112,3 +112,39 @@ func TestAdapterProcesses(t *testing.T) {
 		}
 	}
 }
+
+func TestSenderLists(t *testing.T) {
+	raw, err := os.ReadFile("../../config/demo.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	none := func(string) string { return "" }
+	one := "sms:      { id: mock-sms,    mode: mock, address: inproc }"
+	with := func(list string) (*Config, error) {
+		changed := strings.Replace(string(raw), one, "sms: "+list, 1)
+		if changed == string(raw) {
+			t.Fatal("the replacement did not apply")
+		}
+		return Parse([]byte(changed), none)
+	}
+	a := "{ id: mock-sms, mode: mock, address: inproc }"
+	b := "{ id: mock-sms-2, mode: mock, address: inproc }"
+	c, err := with("[" + a + ", " + b + "]")
+	if err != nil || len(c.Providers.SMS) != 2 || c.Providers.SMS[1].ID != "mock-sms-2" || len(c.Providers.Voice) != 1 {
+		t.Fatal(c, err)
+	}
+	for name, list := range map[string]string{
+		"empty":            "[]",
+		"twice":            "[" + a + ", " + a + "]",
+		"an unknown field": "[" + a + ", { id: mock-sms-2, mode: mock, address: inproc, api_key: x }]",
+		"a live one":       "[" + a + ", { id: mock-sms-2, mode: live, address: inproc }]",
+		"not a provider":   "[mock-sms]",
+	} {
+		if _, err := with(list); err == nil {
+			t.Error("accepted: " + name)
+		}
+	}
+	if _, err := Parse([]byte(strings.Replace(string(raw), "providers:", "providers:\n  tenant_share_percent: 101", 1)), none); err == nil {
+		t.Error("accepted a share over 100")
+	}
+}

@@ -7,11 +7,13 @@ import (
 	"log/slog"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/adapter"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/adapter/wire"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/audit"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/certs"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/config"
@@ -20,6 +22,7 @@ import (
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/keys"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider/mock"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/router"
 )
 
 // Providers connects to the configured providers: an adapter process over mutual TLS, or a simulated provider
@@ -37,7 +40,8 @@ func Providers(cfg *config.Config, delivery mock.Delivery, operatorNow func() ti
 			failed = fmt.Errorf("adapter_tls_dir: %w", err)
 			return nil
 		}
-		clients[p.ID] = &adapter.Client{Name: p.ID, URL: p.Address, TLS: tlsConfig}
+		clients[p.ID] = &adapter.Client{Name: p.ID, URL: p.Address, TLS: tlsConfig,
+			Known: new(atomic.Pointer[wire.Descriptor])}
 		return clients[p.ID]
 	}
 	var out core.Providers
@@ -52,11 +56,13 @@ func Providers(cfg *config.Config, delivery mock.Delivery, operatorNow func() ti
 		out.SimSwap = remote(p)
 	}
 	out.Senders = map[string][]provider.CodeSender{}
-	for channel, p := range map[string]config.Provider{"sms": cfg.Providers.SMS, "voice": cfg.Providers.Voice} {
-		if p.Address == config.Inproc {
-			out.Senders[channel] = []provider.CodeSender{&mock.Messenger{Name: p.ID, Deliver: delivery}}
-		} else {
-			out.Senders[channel] = []provider.CodeSender{remote(p)}
+	for channel, list := range map[string]config.Senders{"sms": cfg.Providers.SMS, "voice": cfg.Providers.Voice} {
+		for _, p := range list {
+			if p.Address == config.Inproc {
+				out.Senders[channel] = append(out.Senders[channel], &mock.Messenger{Name: p.ID, Deliver: delivery})
+			} else {
+				out.Senders[channel] = append(out.Senders[channel], remote(p))
+			}
 		}
 	}
 	return out, failed
@@ -73,7 +79,7 @@ func Service(cfg *config.Config, pools db.Pools, ring *keys.Ring, log *slog.Logg
 	if err != nil {
 		return nil, err
 	}
-	return &core.Service{DB: pools, Keys: ring, Signer: ring, Issuer: cfg.Issuer, Providers: providers,
+	return &core.Service{DB: pools, Router: router.Router{Share: cfg.Providers.TenantShare}, Keys: ring, Signer: ring, Issuer: cfg.Issuer, Providers: providers,
 		Timeouts: core.DefaultTimeouts(), Rates: core.DefaultRates(), Log: log, SignIn: cfg.OperatorSignIn}, nil
 }
 

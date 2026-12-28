@@ -35,11 +35,14 @@ var keyRecords string
 //go:embed migrations/0004_mock_delivery.sql
 var mockDelivery string
 
+//go:embed migrations/0005_send_adapters.sql
+var sendAdapters string
+
 // migrations are applied in order, each once; the position is the version, from 1.
 var migrations = []string{Schema + `
 RESET ROLE;
 CREATE TABLE public.tg_schema_migrations (version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());
-`, sessionTouch, keyRecords, mockDelivery}
+`, sessionTouch, keyRecords, mockDelivery, sendAdapters}
 
 const (
 	AppLogin    = "telcoguard_app"

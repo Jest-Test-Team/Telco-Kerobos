@@ -56,6 +56,11 @@ without it discards messages. The certificates are in `.local/certs`, one direct
 not kept. **On one developer machine one user can read all of them:** keeping adapters apart needs separate users
 or containers, which this repository does not provide.
 
+`providers.sms` and `providers.voice` take one provider or a list in order of preference. A copy of the service makes
+at most 20 calls at once to an adapter for one capability, one tenant at most half of them
+(`providers.tenant_share_percent`), and after 5 failures in a row stops calling it for 30 s. `tg.tenants.send_adapters`
+limits who may carry a tenant's codes; empty allows all.
+
 ## Signing keys
 
 ```sh

@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider"
 )
 
 // sendKeys are everything one code send is counted under.
@@ -103,8 +105,9 @@ func sendBlocks(ctx context.Context, tx pgx.Tx, v *verification, k sendKeys, at 
 
 // priced gives the most a message to this country can cost, and which senders have a price for it. Senders without
 // one are not used.
-func (s *Service) priced(ctx context.Context, tx pgx.Tx, channel, country string) (ids []string, cost int, err error) {
-	for _, sender := range s.Providers.Senders[channel] {
+func (s *Service) priced(ctx context.Context, tx pgx.Tx, channel, country string,
+	senders []provider.CodeSender) (ids []string, cost int, err error) {
+	for _, sender := range senders {
 		var c int
 		err := tx.QueryRow(ctx, `SELECT max_cost_minor FROM tg.prices WHERE adapter_id = $1 AND channel = $2
 			AND country = $3`, sender.ID(), channel, country).Scan(&c)

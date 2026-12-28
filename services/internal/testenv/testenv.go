@@ -263,6 +263,7 @@ func (e *Env) serve() {
 	}
 	e.Svc = &core.Service{DB: pools, Keys: e.Ring, Signer: e.Ring, Issuer: e.Cfg.Issuer,
 		Providers: providers, Timeouts: core.DefaultTimeouts(), Rates: core.DefaultRates(), Log: log, SignIn: e.Cfg.OperatorSignIn}
+	e.Svc.Router.Now = e.Now
 	archive, err := audit.Open(context.Background(), e.Archive)
 	if err != nil {
 		e.T.Fatal(err)

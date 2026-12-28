@@ -41,8 +41,10 @@ type Config struct {
 	Providers   struct {
 		Network Provider `yaml:"network"`
 		SimSwap Provider `yaml:"sim_swap"`
-		SMS     Provider `yaml:"sms"`
-		Voice   Provider `yaml:"voice"`
+		SMS     Senders  `yaml:"sms"`
+		Voice   Senders  `yaml:"voice"`
+		// TenantShare is the most of an adapter's slots one tenant holds, in percent; 0 means 50.
+		TenantShare int `yaml:"tenant_share_percent"`
 	} `yaml:"providers"`
 	// AdapterTLSDir is what `telcoguard certs` writes: the core reads only its core/ part, each adapter is handed
 	// only its own.
@@ -79,9 +81,44 @@ func loopbackRange(cidr string) bool {
 // Inproc is the address of a simulated provider inside the core's own process, in demo builds only.
 const Inproc = "inproc"
 
+// Senders is the message providers of a channel in the order of preference: one, or a list.
+type Senders []Provider
+
+func (s *Senders) UnmarshalYAML(n *yaml.Node) error {
+	nodes := []*yaml.Node{n}
+	if n.Kind == yaml.SequenceNode {
+		nodes = n.Content
+	}
+	*s = nil
+	for _, one := range nodes {
+		// this decoding does not know that unknown keys are refused, so they are refused here
+		for i := 0; one.Kind == yaml.MappingNode && i < len(one.Content); i += 2 {
+			if k := one.Content[i].Value; k != "id" && k != "mode" && k != "address" {
+				return fmt.Errorf("line %d: field %s not found in a provider", one.Content[i].Line, k)
+			}
+		}
+		var p Provider
+		if err := one.Decode(&p); err != nil {
+			return err
+		}
+		*s = append(*s, p)
+	}
+	return nil
+}
+
+// providers is every configured provider, named by its place.
 func (c *Config) providers() map[string]Provider {
-	return map[string]Provider{"network": c.Providers.Network, "sim_swap": c.Providers.SimSwap, "sms": c.Providers.SMS,
-		"voice": c.Providers.Voice}
+	out := map[string]Provider{"network": c.Providers.Network, "sim_swap": c.Providers.SimSwap}
+	for name, list := range map[string]Senders{"sms": c.Providers.SMS, "voice": c.Providers.Voice} {
+		for i, p := range list {
+			if i > 0 {
+				out[fmt.Sprintf("%s[%d]", name, i)] = p
+				continue
+			}
+			out[name] = p
+		}
+	}
+	return out
 }
 
 // Adapter is one adapter process of the deployment.
@@ -191,6 +228,21 @@ func (c *Config) check(getenv func(string) string) error {
 	}
 	if c.KeysDir == "" {
 		return errors.New("keys_dir is empty")
+	}
+	for name, list := range map[string]Senders{"sms": c.Providers.SMS, "voice": c.Providers.Voice} {
+		if len(list) == 0 {
+			return fmt.Errorf("providers.%s is empty", name)
+		}
+		seen := map[string]bool{}
+		for _, p := range list {
+			if seen[p.ID] {
+				return fmt.Errorf("providers.%s names %s twice", name, p.ID)
+			}
+			seen[p.ID] = true
+		}
+	}
+	if c.Providers.TenantShare < 0 || c.Providers.TenantShare > 100 {
+		return errors.New("providers.tenant_share_percent is not between 1 and 100")
 	}
 	addresses, ids := map[string]string{}, map[string]string{}
 	for name, p := range c.providers() {

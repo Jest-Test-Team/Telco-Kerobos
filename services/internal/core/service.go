@@ -23,6 +23,7 @@ import (
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/keys"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/policy"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/router"
 )
 
 // Signer signs evidence and publishes the keys that verify it.
@@ -57,6 +58,9 @@ type Service struct {
 	SignIn    *config.SignIn // nil: no operator sign-in
 	Trail     *audit.Trail   // the audit archive
 	exported  time.Time      // the last export that worked; used by the sweeper only
+
+	// Router holds the slots and circuits of this copy.
+	Router router.Router
 
 	seenMu      sync.Mutex
 	seenRevoked []string // key sets this process has read as revoked

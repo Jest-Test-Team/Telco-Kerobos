@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -41,8 +42,12 @@ const keysFile = ".local/demo-keys.json"
 // inProcess is cfg with every provider inside this process: seeding needs no adapter to be running.
 func inProcess(cfg *config.Config) *config.Config {
 	c := *cfg
-	for _, p := range []*config.Provider{&c.Providers.Network, &c.Providers.SimSwap, &c.Providers.SMS, &c.Providers.Voice} {
-		p.Address = config.Inproc
+	c.Providers.Network.Address, c.Providers.SimSwap.Address = config.Inproc, config.Inproc
+	for _, list := range []*config.Senders{&c.Providers.SMS, &c.Providers.Voice} {
+		*list = slices.Clone(*list)
+		for i := range *list {
+			(*list)[i].Address = config.Inproc
+		}
 	}
 	return &c
 }

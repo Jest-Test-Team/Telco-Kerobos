@@ -56,7 +56,7 @@ func (s *Service) CheckSimSwap(ctx context.Context, p Principal, r SimSwapReques
 		}
 	}
 	crashPoint("simswap.counted")
-	got := s.checkSim(ctx, provider.Target{Tenant: p.TenantID, Number: num.e164}, window)
+	got := s.askSimSwap(ctx, provider.Target{Tenant: p.TenantID, Number: num.e164}, window, true)
 	var out *SimSwapResponse
 	err = s.tx(ctx, p.TenantID, func(tx pgx.Tx) error {
 		rules, err := loadRules(ctx, tx, p.TenantID, r.Purpose, 0)

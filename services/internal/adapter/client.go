@@ -29,6 +29,19 @@ type Client struct {
 
 	// Dial is for tests; nil dials the network.
 	Dial func(ctx context.Context, network, address string) (net.Conn, error)
+
+	// Known keeps the last description the adapter gave; nil: none is kept.
+	Known *atomic.Pointer[wire.Descriptor]
+}
+
+// Serves is false only when the adapter has said that it does not have the capability or serve the country.
+func (c *Client) Serves(capability, country string) bool {
+	if c.Known == nil || c.Known.Load() == nil {
+		return true
+	}
+	d := c.Known.Load()
+	return slices.Contains(d.Capabilities, capability) &&
+		(slices.Contains(d.Countries, "*") || slices.Contains(d.Countries, country))
 }
 
 // defaultTime is the deadline of a call whose context has none.
@@ -135,6 +148,9 @@ func (c *Client) Describe(ctx context.Context) (wire.Descriptor, error) {
 	}
 	if d.Protocol != wire.Protocol || d.ID != c.Name || d.Environment != "mock" || d.MaxDeadlineMS <= 0 {
 		return wire.Descriptor{}, errors.New("adapter " + c.Name + " answers as something else")
+	}
+	if c.Known != nil {
+		c.Known.Store(&d)
 	}
 	return d, nil
 }

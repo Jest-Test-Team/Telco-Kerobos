@@ -312,17 +312,14 @@ func (s *Service) proveByNetwork(ctx context.Context, p Principal, r StartReques
 	var sim *provider.SimSwapResult
 	if status == "checking_network" {
 		if slices.Contains(allowed, "number_verification") {
-			n := s.Providers.Network
-			res := call(ctx, s.Timeouts.Network, func(ctx context.Context) provider.NetworkResult {
-				return n.VerifyNumber(ctx, provider.NetworkOp{Target: target, Authorization: deref(r.NetworkAuthorization)})
-			}, provider.NetworkResult{Result: "unavailable", Reason: "timeout", Source: n.ID(), Environment: n.Environment()})
+			res := s.askNetwork(ctx, provider.NetworkOp{Target: target, Authorization: deref(r.NetworkAuthorization)})
 			network = &res
 		}
 		// The SIM swap check is made at start for every method, unless the network answer alone already ends it.
 		confirmed := network != nil && network.Result == "confirmed"
 		canSend := slices.Contains(allowed, "sms_otp") || slices.Contains(allowed, "voice_otp")
 		if confirmed || canSend && !(mismatchDenies && network != nil && network.Result == "not_confirmed") {
-			got := s.checkSim(ctx, target, window)
+			got := s.askSimSwap(ctx, target, window, false)
 			sim = &got
 		}
 	}
