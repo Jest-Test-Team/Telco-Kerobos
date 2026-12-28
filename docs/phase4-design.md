@@ -5,7 +5,7 @@ Adapter runtime, safe failover, key rotation. The goal: **an uncertain send neve
 definite "not sent", bounded concurrency without a queue and circuits in memory per replica. This note does not reopen
 them.
 
-## Contract changes (need a yes first)
+## Contract changes (agreed)
 
 No path, field, error code or evidence format changes.
 
@@ -18,7 +18,7 @@ No path, field, error code or evidence format changes.
 | CLI | none | `adapter`, `adapters`, `certs`, `keys`, `counters` | operators; `tests/` (qaqc) start the adapters |
 | `openapi.yaml`, text of `ServiceUnavailable` | database, limiter or signer down | also: sending held after counters were lost or restored (`service_unavailable`) | contract owner; `web/` shows it as any 503 |
 | 503 of **tenant** routes, database down | no `Retry-After` in practice, though declared | `Retry-After` as on the operator routes | code only; listed because part 2 does the operator routes only |
-| `keys.json` | status and validity per set | also `published_at`, `retired_at`, `revoked_at` | nobody (old copies ignore them) |
+| `keys.json` | status, validity and private keys per set | public keys and `published_at`, `retired_at`, `revoked_at`; private keys in files of their own | nobody, but see d for old copies |
 
 ## Where the code differs from the design today
 
@@ -29,9 +29,11 @@ No path, field, error code or evidence format changes.
 
 ## a. Adapter runtime
 
-**Processes.** `telcoguard adapter --id=X` serves one adapter. The core never starts adapters; it connects to the
+**Processes.** `telcoguard adapter --id=X --listen=… --tls-dir=…` serves one adapter. The core never starts adapters; it connects to the
 configured addresses. `telcoguard adapters --config f` is a launcher that starts one child per configured adapter,
-each with an environment built from an allow-list (no database URL of the administrator, no key directory).
+each with only its own part of the configuration and an environment built from an
+allow-list. **An adapter process never opens the core's configuration file or key directory**; a test starts one with
+both unreadable.
 Recommended over `serve` spawning them, because the core then never handles adapter secrets.
 
 **Protocol.** HTTP/1.1 over TLS 1.3 on loopback, JSON, `protocol: 1` in every message.
@@ -46,8 +48,10 @@ Recommended over `serve` spawning them, because the core then never handles adap
 **Where limits live.** In the core's router, per adapter and replica, in memory: time limit (network 3 s, SIM swap 2
 s, send 5 s), 20 calls at once with no queue, a circuit that opens after 5 consecutive failures and lets one probe
 through after 30 s. The adapter enforces its own deadline and cap as well. An open circuit or a full adapter is
-skipped **before** anything is reserved; if none is left the answer is `503 provider_unavailable`. Failures are
-transport errors, timeouts, bad replies, `ambiguous` and provider `not_sent`.
+skipped **before** anything is reserved; if none is left the answer is `503 provider_unavailable`. Failures are transport errors, timeouts, bad replies, `ambiguous` and provider `not_sent`. `rejected` never counts.
+**One person cannot open a circuit for everybody:** within a run of failures, one that shares its verification or its
+number (keyed hash) with an earlier one does not count, so five different numbers are needed. Someone using five
+numbers can still do it, within the limits per source.
 
 **Bad replies.** Replies are read to 64 KiB plus one byte, decoded strictly (no unknown or repeated members), and must
 echo the operation id with a known value. The adapter's identity comes from the configuration and its certificate;
@@ -99,6 +103,11 @@ One row per send (`code_sends`), one `operation_id`, one spend reservation. New 
 | claim k > 1 | `attempt k-1 → k`, `adapter_id=B`, only while `sending`, `attempt = k-1` and the row is under 20 s old | call B |
 | settle | `sending` → `accepted`/`rejected`/`not_sent`/`ambiguous` | answer |
 
+**Directly before the request is written** the core checks the attempt's own deadline again, on the monotonic and the
+wall clock, so a process paused after its claim does not send late (a pause between that check and the write remains;
+it is one send, recorded `ambiguous`). A test pauses after the claim, lets the sweeper settle, resumes, and no message
+arrives at the stub.
+
 The next claim happens only after a definite `not_sent` from the attempt before. No call is made without a claim that
 changed exactly one row. Each adapter is tried once; the last `not_sent` settles as `not_sent`.
 
@@ -137,14 +146,23 @@ longer signs, still verifies, published at least 30 days), `revoked` (verifies n
 
 Commands (`telcoguard keys`): `list`; `new` (publishes a `next` set); `activate <ks>` (refused until 24 h after
 `published_at`; retires the old set in the same write); `retire <ks>`; `revoke <ks>`; `prune` (retired over 30 days).
-`activate --emergency` skips the 24 h, for after a revocation: verifiers fetch again on an unknown set. Each takes a
+`activate --emergency` skips the 24 h, for after a revocation: verifiers fetch again on an unknown set. Revoking the active set
+leaves **nothing that signs** until `activate --emergency`, and the command says so. Each takes a
 file lock, writes a new file and renames it, then records an audit event (tenant `*`). The file is written first, so a
 revocation works with the database down; a failed audit write is reported loudly.
+
+**Private keys.** `retire` and `revoke` delete the set's private key files after `keys.json` is written; only the public
+keys stay. So each private key is a file of its own. A crash between the two leaves files that the next command
+removes. The first `keys` command moves the private keys out of `keys.json`; an old binary cannot start from the new
+file, which is one more reason to upgrade every copy first.
 
 **Noticing without restart.** The ring reads `keys.json` at every sign, publish and online verify, and parses it again
 when its bytes changed. No timer. A file that cannot be read or parsed stops signing, verification and publication
 (503); the old contents are not trusted. Recommended over key state in the database, because copies must already share
-this directory for the private keys, so there is one source of truth.
+this directory for the private keys, so there is one source of truth. **This assumes one machine.** Several hosts need a key
+service or a secret store that all of them read, with atomic updates, read-after-write consistency and a stated time
+within which a revocation reaches every host; and a place for `counter-mark` (f) outside the database that all share
+and can only raise (`real-release.md`).
 
 **"Refused at once".** Online check: the next request after the command answers `key_revoked`. Nothing signs with a
 revoked set. Offline: the published document has `max-age=60` and verifiers may use status at most 60 s old, so
@@ -165,6 +183,14 @@ missing chain, or one with a bad entry at or before the answer (not a bare IP, a
 proxy's own address. Recommended over a 400, because it never refuses an honest caller and the worst case is today's
 shared limit. IPv6 counts by /64 as now.
 
+**A forwarded address may be made up:** by the browser, if the web server passes on what it was sent, or by any local
+process, because the whole loopback range can be trusted. So a trusted peer also has a **second, higher limit of its
+own** (500 requests per second, burst 500) on everything it sends, whatever address it forwards. A test changes the
+forwarded address on every request and is still stopped.
+
+**For `ui` and `frontend`:** the web server must send the browser's real peer address and must **not** take over an
+`X-Forwarded-For` the browser sent. Please check what Next.js does there; this note does not rely on it.
+
 The service **stays on loopback** whatever this says: the listen address and the bound listener, the database, the
 adapters and the sign-in provider are each checked. The proxy ends outside TLS on the same machine.
 
@@ -183,14 +209,28 @@ back an older idempotency table, so a repeated request could send again: the hol
 - **Restored:** the sweeper raises a number in `tg.counter_state` every second, and after the commit writes it to
   `counter-mark` beside the keys. A database number lower than the file's means an older database. Recommended
   over "heartbeat older than 5 minutes", which cannot tell a restore from a long shutdown.
+- **When:** every copy checks markers and mark **before it opens its port**, then at every tick.
+- **The mark never goes down.** It is (epoch, number), written under a file lock and only when higher, so two
+  copies cannot lower it. A recorded detection raises the database's epoch above the mark's and writes the restored
+  database's number with it, so the same restore does not start the hold again every second.
 - **New installation:** `migrate` creating the schema writes markers and state, and no `counter-mark` exists. A
   fresh database beside an old mark is a restore, not a new installation. An upgrade trusts what is there.
 
 On detection `counter_state.hold_until` = now + 24 h. `reserve_spend` then answers as for the kill switch, so sends
-get `503 service_unavailable`, also from old copies. `telcoguard counters status` shows it; `counters resume --reason
+get `503 service_unavailable`, also from old copies, with `Retry-After` as for the kill switch: none. `telcoguard counters status` shows it; `counters resume --reason
 "..."` ends it early, restores markers and writes an audit event, as does detection. **Not detected:** some rows
 deleted by hand with the marker kept; database and mark restored together. Deleting the mark file disables restore
 detection until the next tick.
+
+**Saying why.** The log line at detection and `counters status` name the cause (which marker is missing, or the two
+numbers) and the exact command that ends the hold:
+`telcoguard counters resume --config <file> --reason "<why>"`. A developer who recreates only the demo database and
+keeps the old `counter-mark` is held for 24 h, so `services/README.md` says this next to the steps for recreating a
+demo database. A test reads the cause and the command from that output and runs the command.
+
+**Restoring** (step by step in `services/README.md`): stop every copy, restore, start, `counters status`, then wait or
+`counters resume`. If somebody restores under a running service, a copy can send on the old counters until its next
+tick, up to 1 s (longer if the sweeper is stuck), and requests already past their reservation still go out.
 
 ## g. Migrations and upgrade
 
@@ -209,15 +249,15 @@ upgrade every copy before the first rotation or revocation.
 
 | # | Commit | Tests | 
 |---|---|---|
-| 1 | part 2: in-progress answer, `Retry-After`, lint | two copies; database cut off; CI lint |
-| 2 | keys reload, states, commands, audit | state table; revoke under two running processes; damaged file; old-key evidence; demo-relying within 60 s |
-| 3 | trusted proxy | header table (spoofed, long, malformed, IPv6); rate shared or separate |
+| 1 | part 2: in-progress answer, `Retry-After`, lint | two copies; database cut off, operator and tenant routes; CI lint |
+| 2 | keys reload, states, commands, audit | state table; private files gone; revoke under two running processes; damaged file; old-key evidence; demo-relying within 60 s |
+| 3 | trusted proxy | header table (spoofed, long, malformed, IPv6); rate shared or separate; changing address stopped by the peer limit |
 | 4 | protocol, certificates, adapter suite, mocks behind it | the suite; bad-reply table; `unshare` in CI |
-| 5 | adapter processes, launcher, config | wrong identity; adapter killed; `inproc` still works |
-| 6 | router: concurrency, circuit, selection | cap, open and probe, with a test clock (T10, T21) |
-| 7 | attempts and failover | kill at every step with two copies and two stubs; late reply; stub counts at most one accepted message (T18) |
+| 5 | adapter processes, launcher, config | wrong identity; adapter killed; core config and keys unreadable; `inproc` still works |
+| 6 | router: concurrency, circuit, selection | cap, open and probe, with a test clock (T10, T21); one number cannot open it |
+| 7 | attempts and failover | kill at every step with two copies and two stubs; late reply; pause after claim; stub counts at most one accepted message (T18) |
 | 8 | callbacks | forged, stale, duplicate, mismatched (T20) |
-| 9 | restore hold and command | truncate each table; restore a dump; new install; resume audited |
+| 9 | restore hold and command | truncate each table; restore a dump; new install; old mark beside a new database: cause and command named and working; resume audited |
 
 **Stays untested:** separate users, containers and egress rules; a real provider's `not_sent` rules; a key service or
 HSM; static key publication apart from the core; clocks that differ between hosts; a restore by real backup tooling
