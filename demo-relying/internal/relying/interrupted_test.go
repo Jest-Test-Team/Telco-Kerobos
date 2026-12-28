@@ -5,6 +5,7 @@ package relying_test
 // really is, and with "unknown" if that cannot be read.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -353,14 +354,24 @@ func TestBusyAnswerWhenThePaymentCannotBeRead(t *testing.T) {
 
 // silentProxy forwards a Unix-socket PostgreSQL connection until silence is
 // called. After that, reads and writes wait and the sockets stay open.
+// watch, if set, drops replies after that query is forwarded, so the write may
+// already have happened. loseCommit forwards COMMIT and then drops its answer.
 type silentProxy struct {
-	dir     string
-	backend string
-	ln      net.Listener
-	mu      sync.Mutex
-	silent  bool
-	wake    chan struct{}
-	conns   []net.Conn
+	dir        string
+	backend    string
+	ln         net.Listener
+	mu         sync.Mutex
+	silent     bool
+	wake       chan struct{}
+	conns      []net.Conn
+	watch      string
+	loseCommit bool
+}
+
+type proxyConn struct {
+	mu          sync.Mutex
+	fromClient  []byte
+	dropReplies bool
 }
 
 func dbSocketDir(t *testing.T) string {
@@ -414,26 +425,91 @@ func (p *silentProxy) serve() {
 		p.mu.Lock()
 		p.conns = append(p.conns, client, backend)
 		p.mu.Unlock()
-		go p.copy(backend, client)
-		go p.copy(client, backend)
+		st := &proxyConn{}
+		go p.copy(backend, client, st, true)
+		go p.copy(client, backend, st, false)
 	}
 }
 
-func (p *silentProxy) copy(dst, src net.Conn) {
+func (p *silentProxy) copy(dst, src net.Conn, st *proxyConn, fromClient bool) {
 	buf := make([]byte, 32*1024)
 	for {
 		p.waitIfSilent()
 		n, err := src.Read(buf)
 		if n > 0 {
+			if fromClient {
+				p.noteClient(st, buf[:n])
+			} else if p.dropping(st) {
+				if err != nil {
+					return
+				}
+				continue
+			}
 			p.waitIfSilent()
+			if !fromClient && p.dropping(st) {
+				if err != nil {
+					return
+				}
+				continue
+			}
 			if _, werr := dst.Write(buf[:n]); werr != nil {
 				return
+			}
+			if fromClient {
+				p.afterClientWrite(st)
 			}
 		}
 		if err != nil {
 			return
 		}
 	}
+}
+
+func (p *silentProxy) noteClient(st *proxyConn, chunk []byte) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.fromClient = append(st.fromClient, chunk...)
+	if len(st.fromClient) > 16*1024 {
+		st.fromClient = st.fromClient[len(st.fromClient)-8*1024:]
+	}
+	p.mu.Lock()
+	watch, lose := p.watch, p.loseCommit
+	p.mu.Unlock()
+	low := bytes.ToLower(st.fromClient)
+	if watch != "" && bytes.Contains(low, bytes.ToLower([]byte(watch))) {
+		st.dropReplies = true
+	}
+	if lose && bytes.Contains(low, []byte("commit")) {
+		st.dropReplies = true
+	}
+}
+
+func (p *silentProxy) afterClientWrite(st *proxyConn) {
+	st.mu.Lock()
+	drop := st.dropReplies
+	st.mu.Unlock()
+	if drop {
+		// Keep the sockets open; later replies never reach the client.
+		return
+	}
+}
+
+func (p *silentProxy) dropping(st *proxyConn) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.dropReplies
+}
+
+func (p *silentProxy) watchFor(sql string) {
+	p.mu.Lock()
+	p.watch = sql
+	p.mu.Unlock()
+}
+
+func (p *silentProxy) loseCommitReply() {
+	p.mu.Lock()
+	p.loseCommit = true
+	p.mu.Unlock()
 }
 
 func (p *silentProxy) waitIfSilent() {
@@ -571,6 +647,181 @@ func TestLockWaitWhenTheDatabaseGoesSilent(t *testing.T) {
 	case <-time.After(8 * time.Second):
 		t.Fatal("lock wait gave no answer after the database went silent")
 	}
+}
+
+func (e *env) throughSilentPool(t *testing.T) *silentProxy {
+	t.Helper()
+	proxy := startSilentProxy(t)
+	e.svc.Pool = poolThrough(t, proxy.url())
+	t.Cleanup(proxy.close)
+	return proxy
+}
+
+func (e *env) throughSilentLocks(t *testing.T) *silentProxy {
+	t.Helper()
+	proxy := startSilentProxy(t)
+	e.svc.Locks = poolThrough(t, proxy.url())
+	t.Cleanup(proxy.close)
+	return proxy
+}
+
+func (e *env) restorePool() {
+	e.svc.Pool = e.pool
+}
+
+func laterFinishPaysAtMostOnce(t *testing.T, e *env, txnID, vrf string) {
+	t.Helper()
+	e.restorePool()
+	o := e.finish(txnID, vrf)
+	switch o.State {
+	case relying.StatePaid, relying.StateAlreadyPaid, relying.StateDropped, relying.StateNotPaid, relying.StateUnknown, relying.StateWaiting:
+	default:
+		t.Fatalf("later finish: %+v", o)
+	}
+	done, jti := e.paid()
+	if done > 1 || jti > 1 {
+		t.Fatalf("later finish paid more than once: done=%d jti=%d first later=%s", done, jti, o.State)
+	}
+	if o.State == relying.StatePaid || o.State == relying.StateAlreadyPaid {
+		if done != 1 || jti != 1 {
+			t.Fatalf("paid answer without one stored payment: done=%d jti=%d", done, jti)
+		}
+	}
+}
+
+// The lock rollback already has a 5 s limit. If that connection goes silent
+// without closing, finish must still answer.
+func TestLockRollbackWhenTheDatabaseGoesSilent(t *testing.T) {
+	e := newEnv(t)
+	a, vrf := e.begin()
+	proxy := e.throughSilentLocks(t)
+	proxy.watchFor("rollback")
+	o := finishWithin(t, e.svc, a.TxnID, vrf, 8*time.Second)
+	if o.State != relying.StatePaid || !o.Paid {
+		t.Fatalf("%+v", o)
+	}
+	e.wantPayments(1)
+}
+
+func TestPaymentReadAfterTheLockWhenTheDatabaseGoesSilent(t *testing.T) {
+	e := newEnv(t)
+	a, vrf := e.begin()
+	proxy := e.throughSilentPool(t)
+	proxy.silence()
+	o := finishWithin(t, e.svc, a.TxnID, vrf, 8*time.Second)
+	wantUnknown(t, o)
+	laterFinishPaysAtMostOnce(t, e, a.TxnID, vrf)
+}
+
+func TestRecordWhenTheDatabaseGoesSilent(t *testing.T) {
+	e := newEnv(t)
+	a, err := e.svc.Begin(context.Background(), 12500, "GBP", "merchant_ref_42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vrf := e.stored(a.TxnID, e.fake.NewVerification(a.TxnID, a.Digest, "pending"))
+	proxy := e.throughSilentPool(t)
+	proxy.watchFor("SET last_outcome")
+	o := finishWithin(t, e.svc, a.TxnID, vrf, 8*time.Second)
+	wantUnknown(t, o)
+	laterFinishPaysAtMostOnce(t, e, a.TxnID, vrf)
+}
+
+func TestDropWhenTheDatabaseGoesSilent(t *testing.T) {
+	e := newEnv(t)
+	a, vrf := e.begin()
+	e.sql(`UPDATE pending_actions SET expires_at = now() - interval '1 second' WHERE txn_id = '` + a.TxnID + `'`)
+	proxy := e.throughSilentPool(t)
+	proxy.watchFor("SET dropped_at")
+	o := finishWithin(t, e.svc, a.TxnID, vrf, 8*time.Second)
+	wantUnknown(t, o)
+	laterFinishPaysAtMostOnce(t, e, a.TxnID, vrf)
+	done, _ := e.paid()
+	if done != 0 {
+		t.Fatal("an expired payment was paid")
+	}
+}
+
+func TestNonceUpdateWhenTheDatabaseGoesSilent(t *testing.T) {
+	e := newEnv(t)
+	a, vrf := e.begin()
+	proxy := e.throughSilentPool(t)
+	proxy.watchFor("SET nonce")
+	o := finishWithin(t, e.svc, a.TxnID, vrf, 8*time.Second)
+	wantUnknown(t, o)
+	laterFinishPaysAtMostOnce(t, e, a.TxnID, vrf)
+}
+
+func TestSettleWhenTheDatabaseGoesSilent(t *testing.T) {
+	e := newEnv(t)
+	a, vrf := e.begin()
+	proxy := e.throughSilentPool(t)
+	proxy.watchFor("FOR UPDATE")
+	o := finishWithin(t, e.svc, a.TxnID, vrf, 8*time.Second)
+	wantUnknown(t, o)
+	laterFinishPaysAtMostOnce(t, e, a.TxnID, vrf)
+}
+
+// COMMIT is forwarded and succeeds, but the answer never comes back. finish
+// must not say paid and must not say that nothing was paid. A later finish
+// still pays at most once.
+func TestCommitSucceededButTheAnswerWasLost(t *testing.T) {
+	e := newEnv(t)
+	a, vrf := e.begin()
+	proxy := e.throughSilentPool(t)
+	proxy.loseCommitReply()
+	o := finishWithin(t, e.svc, a.TxnID, vrf, 8*time.Second)
+	wantUnknown(t, o)
+	done, jti := e.paid()
+	if done > 1 || jti > 1 {
+		t.Fatalf("commit answer lost: done=%d jti=%d", done, jti)
+	}
+	laterFinishPaysAtMostOnce(t, e, a.TxnID, vrf)
+	e.wantPayments(1)
+}
+
+// After a successful commit, only last_outcome may run out of time. The payment
+// is known, so the answer is paid, and the payment is stored once.
+func TestPaidWhenOnlyTheOutcomeWriteGoesSilent(t *testing.T) {
+	e := newEnv(t)
+	a, vrf := e.begin()
+	proxy := e.throughSilentPool(t)
+	proxy.watchFor("SET last_outcome")
+	o := finishWithin(t, e.svc, a.TxnID, vrf, 8*time.Second)
+	if o.State != relying.StatePaid || !o.Paid {
+		t.Fatalf("%+v", o)
+	}
+	e.wantPayments(1)
+	later := func() *relying.Outcome {
+		e.restorePool()
+		return e.finish(a.TxnID, vrf)
+	}()
+	if later.State != relying.StateAlreadyPaid {
+		t.Fatalf("later finish: %+v", later)
+	}
+	e.wantPayments(1)
+}
+
+// Another attempt holds the lock. The failed try then rolls back on a
+// connection that goes silent without closing. finish must still answer.
+func TestFailedLockTryWhenRollbackGoesSilent(t *testing.T) {
+	e := newEnv(t)
+	a, vrf := e.begin()
+	release := e.holdAdvisoryLock(a.TxnID)
+	defer release()
+	proxy := e.throughSilentLocks(t)
+	proxy.watchFor("rollback")
+	e.svc.LockWait = 300 * time.Millisecond
+	started := time.Now()
+	o := finishWithin(t, e.svc, a.TxnID, vrf, 8*time.Second)
+	if time.Since(started) > 8*time.Second {
+		t.Fatal("finish answered too late")
+	}
+	if o.State != relying.StateNotPaid || o.Paid || !strings.Contains(o.Message, "this request") ||
+		!strings.Contains(o.Message, "still running") {
+		t.Fatalf("%+v", o)
+	}
+	e.wantNoPayment(o)
 }
 
 func TestClosedPaymentIsNotDescribedAsSomethingElse(t *testing.T) {
