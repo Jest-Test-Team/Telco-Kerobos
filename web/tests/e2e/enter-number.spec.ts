@@ -69,8 +69,11 @@ for (const locale of LOCALES) {
     for (const [scope, text] of [['number', 'number'], ['code_checks', 'paused'], ['tenant', 'service'], ['global', 'service'], ['destination', 'service'], ['source', 'source']] as const) {
       test(`S1 wording for limit_scope ${scope}`, async ({ page }) => {
         await control('fault', { operation: 'start', reply: problemReply(429, 'rate_limited', { limit_scope: scope, retry_after_seconds: 900 }) })
+        const from = Date.now() + 900_000
         await start(page, locale, 'network_confirms')
-        await expect(page.getByText(w[text])).toBeVisible()
+        const sentence = w[text]
+        const shown = sentence.includes('{time}') ? await timeText(page, locale, sentence, from, Date.now() + 900_000) : sentence
+        await expect(page.getByText(shown)).toBeVisible()
         await checkScreen(page, locale)
       })
     }
