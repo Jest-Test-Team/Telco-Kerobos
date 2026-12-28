@@ -103,7 +103,7 @@ func (s *Service) Issue(ctx context.Context, p Principal, id string, r IssueRequ
 			p.TenantID, id, claims.Jti); err != nil {
 			return err
 		}
-		revoked, err := revokedKeySets(ctx, tx)
+		revoked, err := s.revokedKeySets(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -270,23 +270,31 @@ type queryer interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }
 
-func revokedKeySets(ctx context.Context, q queryer) ([]string, error) {
+// revokedKeySets reads the revocations the database holds and returns them with every one this process has read
+// before. It only ever adds: a database that does not answer, or that was restored to an earlier time, takes no
+// revocation back from a running copy. On an error the ones seen before are returned with it.
+func (s *Service) revokedKeySets(ctx context.Context, q queryer) ([]string, error) {
+	var read []string
 	rows, err := q.Query(ctx, "SELECT key_set FROM tg.revoked_key_sets")
-	if err != nil {
-		return nil, err
+	if err == nil {
+		read, err = pgx.CollectRows(rows, pgx.RowTo[string])
 	}
-	return pgx.CollectRows(rows, pgx.RowTo[string])
+	s.seenMu.Lock()
+	defer s.seenMu.Unlock()
+	for _, id := range read {
+		if !slices.Contains(s.seenRevoked, id) {
+			s.seenRevoked = append(s.seenRevoked, id)
+		}
+	}
+	return slices.Clone(s.seenRevoked), err
 }
 
 // PublishedKeys is the key document as it stands now. A revocation recorded in the database counts beside the
-// file's; with the database out of reach the file alone counts.
+// file's; with the database out of reach, the file and the revocations seen before count.
 func (s *Service) PublishedKeys(ctx context.Context) (evidence.KeySetDocument, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	revoked, err := revokedKeySets(ctx, s.DB.App)
-	if err != nil {
-		revoked = nil
-	}
+	revoked, _ := s.revokedKeySets(ctx, s.DB.App)
 	doc, err := s.Signer.Published(revoked)
 	if err != nil {
 		s.Log.Error("key file unusable", "error", err.Error())

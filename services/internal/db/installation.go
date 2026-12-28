@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -47,6 +48,21 @@ func Belongs(ctx context.Context, admin *pgxpool.Config, fingerprint []byte) err
 		}
 		return nil
 	})
+}
+
+// Revoked names the key sets the database holds as revoked.
+func Revoked(ctx context.Context, admin *pgxpool.Config) (ids []string, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err = asAdmin(ctx, admin, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, "SELECT key_set FROM tg.revoked_key_sets")
+		if err != nil {
+			return err
+		}
+		ids, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		return err
+	})
+	return ids, err
 }
 
 // RecordKeyChange writes the audit event of a key command, and the revocation itself for keys.revoke.

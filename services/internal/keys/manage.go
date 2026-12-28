@@ -53,8 +53,29 @@ func List(dir string) ([]Info, error) {
 	return out, nil
 }
 
-// Manage runs one changing command: new, activate, retire, revoke or prune. A refused command writes nothing.
-func Manage(dir, command, id string, emergency bool, now time.Time) (Change, error) {
+// NotDeleted is a private key or temporary file that a command could not delete. The command's change is made.
+type NotDeleted struct {
+	Path string
+	Err  error
+}
+
+func (e *NotDeleted) Error() string { return "could not delete " + e.Path + ": " + e.Err.Error() }
+func (e *NotDeleted) Unwrap() error { return e.Err }
+
+// revokedIn marks the sets the database holds as revoked, whatever the file says.
+func revokedIn(s *stored, revoked []string, now time.Time) (marked bool) {
+	for i := range s.Sets {
+		if k := &s.Sets[i]; k.Status != "revoked" && slices.Contains(revoked, k.ID) {
+			k.Status, k.RevokedAt, marked = "revoked", now.Unix(), true
+		}
+	}
+	return marked
+}
+
+// Manage runs one changing command: new, activate, retire, revoke or prune. revoked names the sets the database
+// holds as revoked, nil when it was not asked. A refused command writes nothing. With a *NotDeleted error the
+// change is made and returned all the same.
+func Manage(dir, command, id string, emergency bool, now time.Time, revoked []string) (Change, error) {
 	var none Change
 	if _, err := os.Stat(filepath.Join(dir, "keys.json")); err != nil {
 		return none, err
@@ -71,11 +92,13 @@ func Manage(dir, command, id string, emergency bool, now time.Time) (Change, err
 	if err != nil {
 		return none, err
 	}
+	// the file catches up with the database, but not for a revoke, which is about to say so itself
+	marked := command != "revoke" && revokedIn(&s, revoked, now)
 	change, write, err := apply(&s, command, id, emergency, now)
 	if err != nil {
 		return none, err
 	}
-	if write {
+	if write || marked {
 		if err := save(dir, &s); err != nil {
 			return none, err
 		}
@@ -196,24 +219,41 @@ func save(dir string, s *stored) error {
 	return replace(filepath.Join(dir, "keys.json"), raw)
 }
 
-// tidy deletes the private files of every set that may not sign again, also those a command that died left.
+// tidy deletes the private files of every set that may not sign again, and temporary files, also those a command
+// that died left: one of them can hold private keys. The caller holds the lock. It deletes what it can and
+// reports the first that it could not.
 func tidy(dir string, s stored) error {
-	files, err := os.ReadDir(filepath.Join(dir, "private"))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+	var first error
+	remove := func(path string) {
+		err := os.Remove(path)
+		if err == nil {
+			err = syncDir(filepath.Dir(path))
+		}
+		if err != nil && !errors.Is(err, fs.ErrNotExist) && first == nil {
+			first = &NotDeleted{path, err}
+		}
 	}
+	temporaries, err := filepath.Glob(filepath.Join(dir, "keys-*"))
 	if err != nil {
 		return err
+	}
+	for _, path := range temporaries {
+		remove(path)
+	}
+	files, err := os.ReadDir(filepath.Join(dir, "private"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return first
+	}
+	if err != nil {
+		return &NotDeleted{filepath.Join(dir, "private"), err}
 	}
 	for _, f := range files {
 		may := slices.ContainsFunc(s.Sets, func(k storedSet) bool {
 			return f.Name() == k.ID+".json" && (k.Status == "next" || k.Status == "active")
 		})
 		if !may {
-			if err := os.Remove(filepath.Join(dir, "private", f.Name())); err != nil {
-				return err
-			}
+			remove(filepath.Join(dir, "private", f.Name()))
 		}
 	}
-	return nil
+	return first
 }

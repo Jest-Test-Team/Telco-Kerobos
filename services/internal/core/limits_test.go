@@ -279,3 +279,31 @@ func TestSweeperSettlesAbandonedSends(t *testing.T) {
 	e.Exec("UPDATE tg.code_sends SET state='sending' WHERE state='pending'")
 	sweep("ambiguous")
 }
+
+// A revocation read once stays with the running copy when the database no longer answers.
+func TestSeenRevocationsSurviveADatabaseThatStops(t *testing.T) {
+	e := env(t)
+	status := func() string {
+		t.Helper()
+		doc, err := e.Svc.PublishedKeys(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return doc.KeySets[0].Status
+	}
+	if got := status(); got != "active" {
+		t.Fatal(got)
+	}
+	// the key file still says active, as an older one put back would
+	e.Exec("INSERT INTO tg.revoked_key_sets (key_set) SELECT $1", func() string {
+		doc, _ := e.Ring.Published(nil)
+		return doc.KeySets[0].ID
+	}())
+	if got := status(); got != "revoked" {
+		t.Fatal(got)
+	}
+	e.Svc.DB.App.Close()
+	if got := status(); got != "revoked" {
+		t.Errorf("with the database gone: %s", got)
+	}
+}

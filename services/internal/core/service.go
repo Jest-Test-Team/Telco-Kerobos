@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -56,6 +57,9 @@ type Service struct {
 	SignIn    *config.SignIn // nil: no operator sign-in
 	Trail     *audit.Trail   // the audit archive
 	exported  time.Time      // the last export that worked; used by the sweeper only
+
+	seenMu      sync.Mutex
+	seenRevoked []string // key sets this process has read as revoked
 }
 
 // Principal is who an API key says is calling. The tenant comes from nowhere else.

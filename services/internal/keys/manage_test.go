@@ -37,7 +37,7 @@ func sets(t *testing.T, dir string) []Info {
 
 func run(t *testing.T, dir, command, id string, emergency bool, at time.Time) Change {
 	t.Helper()
-	c, err := Manage(dir, command, id, emergency, at)
+	c, err := Manage(dir, command, id, emergency, at, nil)
 	if err != nil {
 		t.Fatalf("%s %s: %v", command, id, err)
 	}
@@ -105,7 +105,7 @@ func TestEveryStateByEveryCommand(t *testing.T) {
 				if command == "emergency" {
 					verb, emergency = "activate", true
 				}
-				_, err := Manage(dir, verb, id, emergency, later)
+				_, err := Manage(dir, verb, id, emergency, later, nil)
 				got := sets(t, dir)[slices.IndexFunc(sets(t, dir), func(k Info) bool { return k.ID == id })].Status
 				switch {
 				case after == "":
@@ -139,7 +139,7 @@ func TestRotationWaitsADayAndDeletesPrivateKeys(t *testing.T) {
 	if id, err := signer(t, r); err != nil || id != first {
 		t.Fatalf("a next set signs: %s %v", id, err)
 	}
-	if _, err := Manage(dir, "activate", next, false, now.Add(24*time.Hour-time.Second)); err == nil {
+	if _, err := Manage(dir, "activate", next, false, now.Add(24*time.Hour-time.Second), nil); err == nil {
 		t.Fatal("activated before 24 h")
 	}
 	run(t, dir, "activate", next, false, now.Add(24*time.Hour))
@@ -238,7 +238,7 @@ func TestCommandsAtOnceLoseNothing(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
-			if _, err := Manage(dir, "new", "", false, now); err != nil {
+			if _, err := Manage(dir, "new", "", false, now, nil); err != nil {
 				t.Error(err)
 			}
 		})
@@ -249,5 +249,52 @@ func TestCommandsAtOnceLoseNothing(t *testing.T) {
 	}
 	if n := len(private(t, dir)); n != 9 {
 		t.Errorf("%d with private keys", n)
+	}
+}
+
+func TestAFileThatCannotBeDeletedIsReportedWithTheChange(t *testing.T) {
+	dir, _, first := fresh(t)
+	run(t, dir, "new", "", false, now) // the private keys are files now
+	private := filepath.Join(dir, "private")
+	if err := os.Chmod(private, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(private, 0o700) })
+	c, err := Manage(dir, "revoke", first, false, now, nil)
+	var left *NotDeleted
+	if !errors.As(err, &left) || left.Path != privatePath(dir, first) {
+		t.Fatalf("%v", err)
+	}
+	if c.Action != "keys.revoke" || c.Note == "" || sets(t, dir)[0].Status != "revoked" {
+		t.Errorf("the change was lost: %+v", c)
+	}
+}
+
+func TestLeftOverTemporaryFilesAreRemoved(t *testing.T) {
+	dir, _, _ := fresh(t)
+	left := filepath.Join(dir, "keys-123")
+	if err := os.WriteFile(left, []byte("private"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run(t, dir, "prune", "", false, now)
+	if _, err := os.Stat(left); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("%v", err)
+	}
+}
+
+func TestRevocationsOfTheDatabaseCountForCommands(t *testing.T) {
+	dir, _, first := fresh(t)
+	if _, err := Manage(dir, "activate", first, false, now, []string{first}); err == nil {
+		t.Error("a set the database holds as revoked was called active")
+	}
+	next := run(t, dir, "new", "", false, now).KeySet
+	if _, err := Manage(dir, "activate", next, true, now, []string{next}); err == nil {
+		t.Error("activated a set the database holds as revoked")
+	}
+	if _, err := Manage(dir, "activate", next, true, now, []string{first}); err != nil {
+		t.Fatal(err)
+	}
+	if got := sets(t, dir)[0].Status; got != "revoked" {
+		t.Errorf("the old set became %s", got)
 	}
 }

@@ -167,10 +167,20 @@ func create(dir string) error {
 	}
 	defer os.Remove(tmp)
 	// Link fails if another process created the file first; then theirs is used.
-	if err := os.Link(tmp, filepath.Join(dir, "keys.json")); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := os.Link(tmp, filepath.Join(dir, "keys.json")); err != nil && !Exists(dir) {
 		return err
 	}
-	return nil
+	return syncDir(dir)
+}
+
+// syncDir makes a rename or a delete in dir last through a power cut.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // temporary writes raw to a new file (mode 0600) in dir.
@@ -200,7 +210,10 @@ func replace(path string, raw []byte) error {
 		return err
 	}
 	defer os.Remove(tmp)
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
 }
 
 func read(dir string) (stored, []byte, error) {
@@ -318,31 +331,38 @@ func privatePath(dir, id string) string {
 	return filepath.Join(dir, "private", filepath.Base(id)+".json")
 }
 
-// Sign signs claims with the active set, unless it is among the revoked ones.
+// Sign signs claims with the active set, unless it is among the revoked ones. Only picking the keys holds the
+// ring's lock: signatures are made side by side.
 func (r *Ring) Sign(c evidence.Claims, revoked []string) (evidence.Token, error) {
+	k, err := r.signingKeys(c.Iat, revoked)
+	if err != nil {
+		return evidence.Token{}, err
+	}
+	return evidence.Sign(c, k)
+}
+
+func (r *Ring) signingKeys(iat int64, revoked []string) (k evidence.SigningKeys, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	// twice: a command may have deleted the private file between the two reads of one rotation
-	var err error
 	for attempt := 0; attempt < 2; attempt++ {
 		if err = r.refresh(); err != nil {
-			return evidence.Token{}, err
+			return k, err
 		}
 		err = ErrNoSigner
 		for _, s := range r.sets {
-			if s.Status != "active" || slices.Contains(revoked, s.ID) || c.Iat < s.NotBefore || c.Iat > s.NotAfter {
+			if s.Status != "active" || slices.Contains(revoked, s.ID) || iat < s.NotBefore || iat > s.NotAfter {
 				continue
 			}
-			var k evidence.SigningKeys
 			if k, err = r.private(s); err == nil {
-				return evidence.Sign(c, k)
+				return k, nil
 			}
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
 			break
 		}
 	}
-	return evidence.Token{}, err
+	return k, err
 }
 
 // Published is the public key document. A set named in revoked is revoked whatever the file says.

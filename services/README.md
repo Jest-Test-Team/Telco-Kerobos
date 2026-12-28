@@ -50,7 +50,9 @@ go run -tags demo ./cmd/telcoguard keys revoke <tg_ks>      # at once, in every 
 
 Running copies read `keys.json` at every use, so no restart is needed. **Revoking the active set leaves nothing that
 signs**: run `keys new` and `keys activate --emergency <tg_ks>`. `activate` and `revoke` delete the old private keys.
-Exit codes: 0 done, 1 refused, 2 usage, 3 changed in the file but not recorded in the database (run it again).
+Exit codes: 0 done, 1 refused, 2 usage, 3 changed in the file, but not recorded in the database (run it again) or an old private
+file could not be deleted (delete the named path by hand).
+`list` and `activate` also ask the database for revocations, and say so when they could not.
 Offline verifiers learn of a revocation within 60 s. The first changing command moves the private keys out of
 `keys.json`, after which an older build cannot start from that directory, and an older build that is still running
 does not see the change: upgrade every copy first.

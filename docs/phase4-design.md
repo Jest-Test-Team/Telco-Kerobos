@@ -215,7 +215,11 @@ reads `keys.json` once more. A signature already in progress may still leave aft
 
 **Revocations are also recorded in the database** (table `revoked_key_sets`, with the audit event). A set revoked in
 either place is revoked. Restoring only one of the two keeps the revocation; restoring both loses it, so the restore
-steps say to revoke again. With the database down the file alone counts.
+steps say to revoke again. Every
+running copy keeps the revocations it has read and only adds to them, so a database that stops answering takes none
+back. With the database down, the file and what the copy has read count; a copy cannot start while it is down,
+because `serve` needs it. `keys list` and `keys activate` ask the database too, and say so when they could not. A
+command that changes the file but cannot delete an old private file, or cannot record the change, exits 3.
 
 **The master secret** stays in `keys.json`. If that file is missing or damaged while the database already knows this
 installation, `serve` refuses to start and never makes a new one. While running with a damaged file, or one that names another secret, signing, publication and online

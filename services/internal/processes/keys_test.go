@@ -188,3 +188,45 @@ func TestServeNeverReplacesALostMasterSecret(t *testing.T) {
 	}
 	serve("another master secret")
 }
+
+// A change that is made is shown and recorded even when an old private file cannot be deleted, and the exit code
+// does not say that nothing changed. keys list shows what the database holds.
+func TestKeyCommandThatCannotDelete(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	c.start("").stop()
+	list, _ := c.keys(c.db, "list")
+	old := first(list)
+	if out, code := c.keys(c.db, "new"); code != 0 {
+		t.Fatal(out)
+	}
+	saved, err := os.ReadFile(c.keyFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := filepath.Join(filepath.Dir(c.keyFile()), "private")
+	if err := os.Chmod(private, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(private, 0o700) })
+	out, code := c.keys(c.db, "revoke", old)
+	if code != 3 || !strings.Contains(out, "is revoked") || !strings.Contains(out, filepath.Join(private, old+".json")) {
+		t.Fatal(code, out)
+	}
+	if got := c.one("SELECT count(*)::text FROM tg.revoked_key_sets WHERE key_set=$1", old); got != "1" {
+		t.Error("the revocation was not recorded")
+	}
+	if err := os.WriteFile(c.keyFile(), saved, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := c.keys(c.db, "list"); !strings.Contains(out, "revoked") || !strings.Contains(out, "database; the file says active") {
+		t.Error(out)
+	}
+	if out, code := c.keys(c.db, "activate", old); code != 1 || strings.Contains(out, "already active") {
+		t.Error(code, out)
+	}
+	down := "postgres://postgres@127.0.0.1:1/telcoguard?sslmode=disable"
+	if out, _ := c.keys(down, "list"); !strings.Contains(out, "NOT asked") {
+		t.Error(out)
+	}
+}
