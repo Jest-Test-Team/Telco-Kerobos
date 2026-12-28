@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -79,9 +80,11 @@ func signalAnswered(state, reason string) router.Outcome {
 
 // carry makes a call in a slot: it is given back when the call has ended, and what the caller saw of it is
 // recorded, also when that is that no answer came in time. A failure that a demo_scenario asked for says nothing
-// about the adapter: otherwise five simulated cases would close it to everybody.
-func carry[T any](ctx context.Context, slot *router.Call, limit time.Duration, about router.Subject,
-	script string, lost T, fn func(context.Context) judged[T]) T {
+// about the adapter: otherwise five simulated cases would close it to everybody. failed says that the call counts
+// against the adapter. A circuit that opens or closes is logged.
+func carry[T any](ctx context.Context, log *slog.Logger, slot *router.Call, adapterID, capability string,
+	limit time.Duration, about router.Subject, script string, lost T,
+	fn func(context.Context) judged[T]) (answer T, failed bool) {
 	got := call(ctx, limit, func(ctx context.Context) judged[T] {
 		defer slot.Release()
 		return fn(ctx)
@@ -89,14 +92,19 @@ func carry[T any](ctx context.Context, slot *router.Call, limit time.Duration, a
 	if script != "" && got.how == router.Failure {
 		got.how = router.Neutral
 	}
-	slot.Report(got.how, about)
-	return got.answer
+	switch slot.Report(got.how, about) {
+	case router.Opened:
+		log.Warn("circuit opened", "adapter", adapterID, "capability", capability)
+	case router.Closed:
+		log.Info("circuit closed", "adapter", adapterID, "capability", capability)
+	}
+	return got.answer, got.how == router.Failure
 }
 
 // sendThrough hands one send to one adapter.
 func (s *Service) sendThrough(ctx context.Context, sender provider.CodeSender, slot *router.Call,
 	limit time.Duration, about router.Subject, op provider.SendOp) provider.SendOutcome {
-	return carry(ctx, slot, limit, about, op.Script, provider.Ambiguous,
+	outcome, _ := carry(ctx, s.Log, slot, sender.ID(), channelCapability[op.Channel], limit, about, op.Script, provider.Ambiguous,
 		func(ctx context.Context) judged[provider.SendOutcome] {
 			if c, ok := sender.(*adapter.Client); ok {
 				o, r := c.SendResult(ctx, op)
@@ -113,6 +121,15 @@ func (s *Service) sendThrough(ctx context.Context, sender provider.CodeSender, s
 			o := sender.Send(ctx, op)
 			return judged[provider.SendOutcome]{o, sendAnswered(o)}
 		})
+	return outcome
+}
+
+// signalFailed logs a signal call that was made and brought no answer. A call refused for an open circuit or a full
+// slot is not logged: that would be a line for every request while an adapter is out.
+func (s *Service) signalFailed(failed bool, adapterID, capability, reason string) {
+	if failed && (reason == "timeout" || reason == "provider_error") {
+		s.Log.Warn("signal call failed", "adapter", adapterID, "capability", capability, "reason", reason)
+	}
 }
 
 // about says whom a call concerns, the number as a keyed hash.
@@ -142,7 +159,7 @@ func (s *Service) askSimSwap(ctx context.Context, t provider.Target, window int,
 	about := s.about(t)
 	about.OncePerTenant = once
 	op := provider.SimSwapOp{Target: t, WindowHours: window}
-	return carry(ctx, slot, s.Timeouts.SimSwap, about, t.Script, without("timeout"),
+	got, failed := carry(ctx, s.Log, slot, p.ID(), wire.CapSimSwap, s.Timeouts.SimSwap, about, t.Script, without("timeout"),
 		func(ctx context.Context) judged[provider.SimSwapResult] {
 			if c, ok := p.(*adapter.Client); ok {
 				got, r := c.SimSwapResult(ctx, op)
@@ -151,6 +168,8 @@ func (s *Service) askSimSwap(ctx context.Context, t provider.Target, window int,
 			got := p.CheckSimSwap(ctx, op)
 			return judged[provider.SimSwapResult]{got, signalAnswered(got.State, got.Reason)}
 		})
+	s.signalFailed(failed, p.ID(), wire.CapSimSwap, got.Reason)
+	return got
 }
 
 // askNetwork makes the number verification call.
@@ -163,7 +182,7 @@ func (s *Service) askNetwork(ctx context.Context, op provider.NetworkOp) provide
 	if err != nil {
 		return without(noSlot(err))
 	}
-	return carry(ctx, slot, s.Timeouts.Network, s.about(op.Target), op.Script, without("timeout"),
+	got, failed := carry(ctx, s.Log, slot, p.ID(), wire.CapNetwork, s.Timeouts.Network, s.about(op.Target), op.Script, without("timeout"),
 		func(ctx context.Context) judged[provider.NetworkResult] {
 			if c, ok := p.(*adapter.Client); ok {
 				got, r := c.NetworkResult(ctx, op)
@@ -172,6 +191,8 @@ func (s *Service) askNetwork(ctx context.Context, op provider.NetworkOp) provide
 			got := p.VerifyNumber(ctx, op)
 			return judged[provider.NetworkResult]{got, signalAnswered(got.Result, got.Reason)}
 		})
+	s.signalFailed(failed, p.ID(), wire.CapNetwork, got.Reason)
+	return got
 }
 
 var channelCapability = map[string]string{"sms": wire.CapSMS, "voice": wire.CapVoice}

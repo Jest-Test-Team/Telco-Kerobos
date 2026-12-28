@@ -179,8 +179,17 @@ func (r *Router) Acquire(ctx context.Context, adapter, capability, tenant string
 	return &Call{r: r, l: l, tenant: tenant, trial: open}, nil
 }
 
+// Change is what a reported call did to its circuit.
+type Change int
+
+const (
+	Unchanged Change = iota
+	Opened           // it was closed
+	Closed           // it was open
+)
+
 // Report records what the call came to.
-func (c *Call) Report(o Outcome, s Subject) {
+func (c *Call) Report(o Outcome, s Subject) (change Change) {
 	c.r.mu.Lock()
 	defer c.r.mu.Unlock()
 	if c.reported {
@@ -188,6 +197,14 @@ func (c *Call) Report(o Outcome, s Subject) {
 	}
 	c.reported = true
 	l := c.l
+	defer func(was bool) {
+		switch is := !l.openUntil.IsZero(); {
+		case is && !was:
+			change = Opened
+		case was && !is:
+			change = Closed
+		}
+	}(!l.openUntil.IsZero())
 	switch {
 	case c.trial:
 		l.trial = false
@@ -220,6 +237,7 @@ func (c *Call) Report(o Outcome, s Subject) {
 			l.reset()
 		}
 	}
+	return
 }
 
 // Release gives the slot back, once the call has really ended.
