@@ -29,6 +29,10 @@ import (
 
 const maxBody = 64 << 10
 
+// databaseRetry is the Retry-After, in seconds, of a 503 for a database that cannot be reached. The other 503s (the
+// kill switch, no provider, no signer) promise no time and carry none.
+const databaseRetry = 5
+
 type API struct {
 	Core *core.Service
 	Log  *slog.Logger
@@ -67,7 +71,7 @@ func (a *API) fail(ctx context.Context, err error) answer {
 		p = &core.Problem{Status: 500, Code: "internal_error"}
 		var lost core.CountersError
 		if unavailable(err) || errors.As(err, &lost) {
-			p = &core.Problem{Status: 503, Code: "service_unavailable"}
+			p = &core.Problem{Status: 503, Code: "service_unavailable", RetryAfter: databaseRetry}
 		}
 		a.Log.Error("request failed", "request_id", ctx.Value(requestID{}), "error", db.Safe(err))
 	}
