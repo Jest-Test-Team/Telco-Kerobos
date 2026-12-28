@@ -345,3 +345,21 @@ func TestKeyCacheAges(t *testing.T) {
 		t.Fatal(f, *fetches)
 	}
 }
+
+// A revocation reaches this verifier when its copy of the key status is 60 s old, without a restart.
+func TestRevocationWithinSixtySeconds(t *testing.T) {
+	doc := read(t, "evidence-example-jwks.json")
+	server, _ := keyServer(t, &doc)
+	clock := time.Unix(exampleIat+1, 0)
+	now := func() time.Time { return clock }
+	v := &evidence.Verifier{Keys: &evidence.KeyCache{URL: server.URL, Client: server.Client(), Now: now}, Accepted: []string{"mock"}, Now: now}
+	token := read(t, "evidence-example.json")
+	if _, f := v.Verify(context.Background(), token, exampleWant); f != nil {
+		t.Fatal(f)
+	}
+	doc = []byte(strings.Replace(string(doc), `"active"`, `"revoked"`, 1))
+	clock = clock.Add(60 * time.Second)
+	if _, f := v.Verify(context.Background(), token, exampleWant); f == nil || f.Reason != evidence.KeyRevoked {
+		t.Fatal("after 60 s:", f)
+	}
+}

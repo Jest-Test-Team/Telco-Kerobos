@@ -26,11 +26,14 @@ var Schema string
 //go:embed migrations/0002_session_touch.sql
 var sessionTouch string
 
+//go:embed migrations/0003_keys.sql
+var keyRecords string
+
 // migrations are applied in order, each once; the position is the version, from 1.
 var migrations = []string{Schema + `
 RESET ROLE;
 CREATE TABLE public.tg_schema_migrations (version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());
-`, sessionTouch}
+`, sessionTouch, keyRecords}
 
 const (
 	AppLogin    = "telcoguard_app"

@@ -3,6 +3,7 @@
 package keys
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdsa"
@@ -20,6 +21,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -27,12 +29,23 @@ import (
 )
 
 type storedSet struct {
-	ID        string `json:"tg_ks"`
-	Status    string `json:"status"`
-	NotBefore int64  `json:"not_before"`
-	NotAfter  int64  `json:"not_after"`
-	ES256     []byte `json:"es256_pkcs8"`
-	MLDSA     []byte `json:"mldsa65_seed"`
+	ID          string `json:"tg_ks"`
+	Status      string `json:"status"`
+	NotBefore   int64  `json:"not_before"`
+	NotAfter    int64  `json:"not_after"`
+	PublishedAt int64  `json:"published_at,omitempty"`
+	RetiredAt   int64  `json:"retired_at,omitempty"`
+	RevokedAt   int64  `json:"revoked_at,omitempty"`
+	ES256Public []byte `json:"es256_public,omitempty"` // 0x04 || X || Y
+	MLDSAPublic []byte `json:"mldsa65_public,omitempty"`
+	// the private keys, only in a file that no key command has changed yet; otherwise in private/<tg_ks>.json
+	ES256 []byte `json:"es256_pkcs8,omitempty"`
+	MLDSA []byte `json:"mldsa65_seed,omitempty"`
+}
+
+type privateKeys struct {
+	ES256 []byte `json:"es256_pkcs8"`
+	MLDSA []byte `json:"mldsa65_seed"`
 }
 
 type stored struct {
@@ -40,41 +53,57 @@ type stored struct {
 	Sets   []storedSet `json:"key_sets"`
 }
 
-type signingSet struct {
+// publicSet is a key set as read: what is published, and the private keys where the file holds them inline.
+type publicSet struct {
 	storedSet
-	ec *ecdsa.PrivateKey
-	pq *mldsa.PrivateKey
+	ec *ecdsa.PublicKey
+	pq *mldsa.PublicKey
 }
 
+// Ring holds the keys. One made from a directory reads keys.json again at every use, so that a key command takes
+// effect in every running copy at its next request. The master secret is read once and never changes.
 type Ring struct {
+	dir    string // "": the ring lives in memory (tests)
 	master []byte
-	mu     sync.RWMutex
-	sets   []*signingSet
+
+	mu     sync.Mutex
+	raw    []byte // keys.json as last parsed
+	sets   []publicSet
+	signer *evidence.SigningKeys // the loaded private keys of one set
 }
 
-// Generate makes a new ring with one active key set, usable from a day before now.
-func generate(now time.Time) (stored, error) {
+// ErrNoSigner is that no key set may sign.
+var ErrNoSigner = errors.New("no active signing key set")
+
+func newSet(now time.Time, status string) (storedSet, error) {
 	ec, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return stored{}, err
+		return storedSet{}, err
 	}
 	der, err := x509.MarshalPKCS8PrivateKey(ec)
 	if err != nil {
-		return stored{}, err
+		return storedSet{}, err
 	}
 	pq, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		return storedSet{}, err
+	}
+	id := make([]byte, 6)
+	rand.Read(id)
+	return storedSet{ID: fmt.Sprintf("ks_%x", id), Status: status,
+		NotBefore: now.Add(-24 * time.Hour).Unix(), NotAfter: now.AddDate(1, 0, 0).Unix(),
+		ES256: der, MLDSA: pq.Bytes()}, nil
+}
+
+// generate makes a new ring with one active key set, usable from a day before now.
+func generate(now time.Time) (stored, error) {
+	set, err := newSet(now, "active")
 	if err != nil {
 		return stored{}, err
 	}
 	master := make([]byte, 32)
 	rand.Read(master)
-	id := make([]byte, 6)
-	rand.Read(id)
-	return stored{Master: master, Sets: []storedSet{{
-		ID: fmt.Sprintf("ks_%x", id), Status: "active",
-		NotBefore: now.Add(-24 * time.Hour).Unix(), NotAfter: now.AddDate(1, 0, 0).Unix(),
-		ES256: der, MLDSA: pq.Bytes(),
-	}}}, nil
+	return stored{Master: master, Sets: []storedSet{set}}, nil
 }
 
 // New builds an in-memory ring (tests).
@@ -83,30 +112,44 @@ func New(now time.Time) (*Ring, error) {
 	if err != nil {
 		return nil, err
 	}
-	return build(s)
-}
-
-// LoadOrCreate reads dir/keys.json, creating it (mode 0600) the first time.
-func LoadOrCreate(dir string) (*Ring, error) {
-	path := filepath.Join(dir, "keys.json")
-	raw, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		if err := create(dir, path); err != nil {
-			return nil, err
-		}
-		raw, err = os.ReadFile(path)
-	}
+	sets, err := publics(s.Sets)
 	if err != nil {
 		return nil, err
 	}
-	var s stored
-	if err := json.Unmarshal(raw, &s); err != nil {
-		return nil, errors.New("key file is damaged")
-	}
-	return build(s)
+	return &Ring{master: s.Master, sets: sets}, nil
 }
 
-func create(dir, path string) error {
+// Exists says whether dir holds a key file.
+func Exists(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, "keys.json"))
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
+// LoadOrCreate reads dir/keys.json, creating it (mode 0600) the first time. A caller that has a database first
+// makes sure that it does not already belong to another key file.
+func LoadOrCreate(dir string) (*Ring, error) {
+	if !Exists(dir) {
+		if err := create(dir); err != nil {
+			return nil, err
+		}
+	}
+	return Load(dir)
+}
+
+// Load reads an existing dir/keys.json.
+func Load(dir string) (*Ring, error) {
+	s, raw, err := read(dir)
+	if err != nil {
+		return nil, err
+	}
+	sets, err := publics(s.Sets)
+	if err != nil {
+		return nil, err
+	}
+	return &Ring{dir: dir, master: s.Master, raw: raw, sets: sets}, nil
+}
+
+func create(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -118,83 +161,213 @@ func create(dir, path string) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, "keys-*")
+	tmp, err := temporary(dir, raw)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(raw); err != nil {
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
+	defer os.Remove(tmp)
 	// Link fails if another process created the file first; then theirs is used.
-	if err := os.Link(tmp.Name(), path); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := os.Link(tmp, filepath.Join(dir, "keys.json")); err != nil && !errors.Is(err, fs.ErrExist) {
 		return err
 	}
 	return nil
 }
 
-func build(s stored) (*Ring, error) {
-	if len(s.Master) != 32 || len(s.Sets) == 0 {
-		return nil, errors.New("key file is incomplete")
+// temporary writes raw to a new file (mode 0600) in dir.
+func temporary(dir string, raw []byte) (string, error) {
+	tmp, err := os.CreateTemp(dir, "keys-*")
+	if err != nil {
+		return "", err
 	}
-	r := &Ring{master: s.Master}
-	for _, set := range s.Sets {
-		k, err := x509.ParsePKCS8PrivateKey(set.ES256)
-		if err != nil {
-			return nil, err
-		}
-		ec, ok := k.(*ecdsa.PrivateKey)
-		if !ok {
-			return nil, errors.New("not an ECDSA key")
-		}
-		pq, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), set.MLDSA)
-		if err != nil {
-			return nil, err
-		}
-		r.sets = append(r.sets, &signingSet{set, ec, pq})
+	_, err = tmp.Write(raw)
+	if err == nil {
+		err = tmp.Sync()
 	}
-	return r, nil
+	if e := tmp.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+		return "", err
+	}
+	return tmp.Name(), nil
 }
 
-// SetStatus changes a key set's state in this process (next, active, retired, revoked).
+// replace puts raw at path, all of it or nothing.
+func replace(path string, raw []byte) error {
+	tmp, err := temporary(filepath.Dir(path), raw)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	return os.Rename(tmp, path)
+}
+
+func read(dir string) (stored, []byte, error) {
+	var s stored
+	raw, err := os.ReadFile(filepath.Join(dir, "keys.json"))
+	if err != nil {
+		return s, nil, err
+	}
+	if err := json.Unmarshal(raw, &s); err != nil || len(s.Master) != 32 || len(s.Sets) == 0 {
+		return s, nil, errors.New("key file is damaged or incomplete")
+	}
+	return s, raw, nil
+}
+
+func parsePrivate(es256, seed []byte) (*ecdsa.PrivateKey, *mldsa.PrivateKey, error) {
+	k, err := x509.ParsePKCS8PrivateKey(es256)
+	if err != nil {
+		return nil, nil, err
+	}
+	ec, ok := k.(*ecdsa.PrivateKey)
+	if !ok {
+		return nil, nil, errors.New("not an ECDSA key")
+	}
+	pq, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
+	return ec, pq, err
+}
+
+func publics(sets []storedSet) ([]publicSet, error) {
+	out := make([]publicSet, 0, len(sets))
+	for _, set := range sets {
+		p := publicSet{storedSet: set}
+		var err error
+		if len(set.ES256Public) > 0 {
+			if p.ec, err = ecdsa.ParseUncompressedPublicKey(elliptic.P256(), set.ES256Public); err != nil {
+				return nil, err
+			}
+			if p.pq, err = mldsa.NewPublicKey(mldsa.MLDSA65(), set.MLDSAPublic); err != nil {
+				return nil, err
+			}
+		} else {
+			ec, pq, err := parsePrivate(set.ES256, set.MLDSA)
+			if err != nil {
+				return nil, err
+			}
+			p.ec, p.pq = &ec.PublicKey, pq.PublicKey()
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// refresh reads keys.json again. A file that cannot be read or parsed, or that names another master secret, is an
+// error: what was read before is not trusted in its place. The caller holds r.mu.
+func (r *Ring) refresh() error {
+	if r.dir == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(r.dir, "keys.json"))
+	if err != nil {
+		return fmt.Errorf("key file cannot be read: %w", err)
+	}
+	if bytes.Equal(raw, r.raw) {
+		return nil
+	}
+	var s stored
+	if err := json.Unmarshal(raw, &s); err != nil || !bytes.Equal(s.Master, r.master) || len(s.Sets) == 0 {
+		return errors.New("key file is damaged or was replaced")
+	}
+	sets, err := publics(s.Sets)
+	if err != nil {
+		return fmt.Errorf("key file is damaged: %w", err)
+	}
+	r.raw, r.sets, r.signer = raw, sets, nil
+	return nil
+}
+
+// SetStatus changes a key set's state in an in-memory ring (tests).
 func (r *Ring) SetStatus(id, status string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, s := range r.sets {
-		if s.ID == id {
-			s.Status = status
+	for i := range r.sets {
+		if r.sets[i].ID == id {
+			r.sets[i].Status = status
 		}
 	}
 }
 
-// Sign signs claims with the active set.
-func (r *Ring) Sign(c evidence.Claims) (evidence.Token, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	for _, s := range r.sets {
-		if s.Status == "active" && c.Iat >= s.NotBefore && c.Iat <= s.NotAfter {
-			return evidence.Sign(c, evidence.SigningKeys{KeySet: s.ID, ES256: s.ec, MLDSA: s.pq})
+// private gives the signing keys of one set.
+func (r *Ring) private(set publicSet) (evidence.SigningKeys, error) {
+	if r.signer != nil && r.signer.KeySet == set.ID {
+		return *r.signer, nil
+	}
+	p := privateKeys{set.ES256, set.MLDSA}
+	if len(p.ES256) == 0 {
+		raw, err := os.ReadFile(privatePath(r.dir, set.ID))
+		if err != nil {
+			return evidence.SigningKeys{}, err
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return evidence.SigningKeys{}, errors.New("private key file is damaged")
 		}
 	}
-	return evidence.Token{}, errors.New("no active signing key set")
+	ec, pq, err := parsePrivate(p.ES256, p.MLDSA)
+	if err != nil {
+		return evidence.SigningKeys{}, err
+	}
+	if !ec.PublicKey.Equal(set.ec) || !pq.PublicKey().Equal(set.pq) {
+		return evidence.SigningKeys{}, errors.New("private keys are not the published ones")
+	}
+	r.signer = &evidence.SigningKeys{KeySet: set.ID, ES256: ec, MLDSA: pq}
+	return *r.signer, nil
 }
 
-// Published is the public key document.
-func (r *Ring) Published() evidence.KeySetDocument {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
+func privatePath(dir, id string) string {
+	return filepath.Join(dir, "private", filepath.Base(id)+".json")
+}
+
+// Sign signs claims with the active set, unless it is among the revoked ones.
+func (r *Ring) Sign(c evidence.Claims, revoked []string) (evidence.Token, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// twice: a command may have deleted the private file between the two reads of one rotation
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		if err = r.refresh(); err != nil {
+			return evidence.Token{}, err
+		}
+		err = ErrNoSigner
+		for _, s := range r.sets {
+			if s.Status != "active" || slices.Contains(revoked, s.ID) || c.Iat < s.NotBefore || c.Iat > s.NotAfter {
+				continue
+			}
+			var k evidence.SigningKeys
+			if k, err = r.private(s); err == nil {
+				return evidence.Sign(c, k)
+			}
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+	}
+	return evidence.Token{}, err
+}
+
+// Published is the public key document. A set named in revoked is revoked whatever the file says.
+func (r *Ring) Published(revoked []string) (evidence.KeySetDocument, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	doc := evidence.KeySetDocument{Keys: []evidence.JWK{}, KeySets: []evidence.KeySet{}}
-	for _, s := range r.sets {
-		ecJWK, pqJWK := evidence.PublicJWKs(s.ID, &s.ec.PublicKey, s.pq.PublicKey())
-		doc.Keys = append(doc.Keys, ecJWK, pqJWK)
-		doc.KeySets = append(doc.KeySets, evidence.KeySet{ID: s.ID, Profile: evidence.Profile, ES256Kid: ecJWK.Kid,
-			MLDSAKid: pqJWK.Kid, Status: s.Status, NotBefore: s.NotBefore, NotAfter: s.NotAfter})
+	if err := r.refresh(); err != nil {
+		return doc, err
 	}
-	return doc
+	for _, s := range r.sets {
+		ecJWK, pqJWK := evidence.PublicJWKs(s.ID, s.ec, s.pq)
+		doc.Keys = append(doc.Keys, ecJWK, pqJWK)
+		status := s.Status
+		if slices.Contains(revoked, s.ID) {
+			status = "revoked"
+		}
+		doc.KeySets = append(doc.KeySets, evidence.KeySet{ID: s.ID, Profile: evidence.Profile, ES256Kid: ecJWK.Kid,
+			MLDSAKid: pqJWK.Kid, Status: status, NotBefore: s.NotBefore, NotAfter: s.NotAfter})
+	}
+	return doc, nil
 }
+
+// Fingerprint names the master secret without giving it away.
+func (r *Ring) Fingerprint() []byte { return r.MAC("installation") }
 
 func (r *Ring) derive(label string) []byte {
 	k, err := hkdf.Key(sha256.New, r.master, nil, "telcoguard/v1/"+label, 32)

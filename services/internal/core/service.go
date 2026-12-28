@@ -26,8 +26,9 @@ import (
 
 // Signer signs evidence and publishes the keys that verify it.
 type Signer interface {
-	Sign(evidence.Claims) (evidence.Token, error)
-	Published() evidence.KeySetDocument
+	// revoked names the key sets the database holds as revoked, whatever the signer's own keys say.
+	Sign(claims evidence.Claims, revoked []string) (evidence.Token, error)
+	Published(revoked []string) (evidence.KeySetDocument, error)
 }
 
 type Providers struct {

@@ -153,15 +153,19 @@ func TestFailoverOnlyAfterADefiniteFailure(t *testing.T) {
 
 type broken struct{ published evidence.KeySetDocument }
 
-func (broken) Sign(evidence.Claims) (evidence.Token, error) {
+func (broken) Sign(evidence.Claims, []string) (evidence.Token, error) {
 	return evidence.Token{}, errors.New("hsm down")
 }
-func (b broken) Published() evidence.KeySetDocument { return b.published }
+func (b broken) Published([]string) (evidence.KeySetDocument, error) { return b.published, nil }
 
 func TestSignerOutageGives503AndNothingIsIssued(t *testing.T) {
 	e := env(t)
 	vid := e.Verified(number)
-	e.Svc.Signer = broken{e.Ring.Published()}
+	published, err := e.Ring.Published(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Svc.Signer = broken{published}
 	q := testenv.Request{Method: "POST", Path: "/v1/verifications/" + vid + "/evidence", Idem: "issue_key_0000001",
 		Body: map[string]any{"nonce": testenv.Nonce, "transaction": testenv.Txn()}}
 	if r := e.Do(q); r.Status != 503 || r.String("code") != "service_unavailable" {
@@ -219,7 +223,8 @@ func TestRevokedKey(t *testing.T) {
 	e := env(t)
 	vid := e.Verified(number)
 	issued := e.Issue(vid, testenv.Nonce)
-	id := e.Ring.Published().KeySets[0].ID
+	doc, _ := e.Ring.Published(nil)
+	id := doc.KeySets[0].ID
 	e.Ring.SetStatus(id, "revoked")
 	r := e.Verify(testenv.VerifyBody(issued.Body["evidence"]))
 	reasons, _ := r.Body["reasons"].([]any)

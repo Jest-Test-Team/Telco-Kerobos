@@ -218,8 +218,8 @@ either place is revoked. Restoring only one of the two keeps the revocation; res
 steps say to revoke again. With the database down the file alone counts.
 
 **The master secret** stays in `keys.json`. If that file is missing or damaged while the database already knows this
-installation, `serve` refuses to start and never makes a new one. While running with a damaged file, whatever needs it
-answers 503.
+installation, `serve` refuses to start and never makes a new one. While running with a damaged file, or one that names another secret, signing, publication and online
+verify answer 503; keyed hashes and encryption keep the secret read at start.
 
 **Noticing without restart.** The ring reads `keys.json` at every sign, publish and online verify, and parses it again
 when its bytes changed. No timer. A file that cannot be read or parsed stops signing, verification and publication

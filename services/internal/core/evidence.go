@@ -103,10 +103,14 @@ func (s *Service) Issue(ctx context.Context, p Principal, id string, r IssueRequ
 			p.TenantID, id, claims.Jti); err != nil {
 			return err
 		}
-		token, err := s.Signer.Sign(claims)
+		revoked, err := revokedKeySets(ctx, tx)
+		if err != nil {
+			return err
+		}
+		token, err := s.Signer.Sign(claims, revoked)
 		if err != nil {
 			s.Log.Error("evidence signer unavailable")
-			return Fail(503, "service_unavailable")
+			return noKeys()
 		}
 		out = &Issued{token, iat, iat.Add(120 * time.Second)}
 		crashPoint("issue.before_commit")
@@ -192,7 +196,11 @@ func (s *Service) Verify(ctx context.Context, p Principal, r VerifyRequest) (*Ve
 	if err := s.DB.App.QueryRow(ctx, "SELECT tg.clock()").Scan(&at); err != nil {
 		return nil, err
 	}
-	res := evidence.Verify(r.Evidence, s.Signer.Published(), evidence.Expect{Issuer: s.Issuer, Tenant: p.TenantID,
+	published, err := s.PublishedKeys(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res := evidence.Verify(r.Evidence, published, evidence.Expect{Issuer: s.Issuer, Tenant: p.TenantID,
 		Audience: r.Audience, Purpose: r.Purpose, TxnID: r.Transaction.ID, TxnDigest: r.Transaction.Digest,
 		Nonce: r.Nonce, Environments: envs, Now: at})
 	out := &Verdict{Reasons: res.Reasons, SignatureStatus: res.SignatureStatus, ExpiryStatus: res.ExpiryStatus}
@@ -200,7 +208,7 @@ func (s *Service) Verify(ctx context.Context, p Principal, r VerifyRequest) (*Ve
 		return out, nil
 	}
 	c := res.Claims
-	err := s.tx(ctx, p.TenantID, func(tx pgx.Tx) error {
+	err = s.tx(ctx, p.TenantID, func(tx pgx.Tx) error {
 		out.Reasons, out.Valid = []string{}, false
 		if _, err := tx.Exec(ctx, "SELECT 1 FROM tg.verifications WHERE tenant_id=$1 AND verification_id=$2 FOR SHARE",
 			p.TenantID, c.VerificationID); err != nil {
@@ -251,4 +259,38 @@ func (s *Service) Verify(ctx context.Context, p Principal, r VerifyRequest) (*Ve
 		return nil, err
 	}
 	return out, nil
+}
+
+// keyRetry is the Retry-After, in seconds, when the keys cannot be used.
+const keyRetry = 5
+
+func noKeys() error { return &Problem{Status: 503, Code: "service_unavailable", RetryAfter: keyRetry} }
+
+type queryer interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}
+
+func revokedKeySets(ctx context.Context, q queryer) ([]string, error) {
+	rows, err := q.Query(ctx, "SELECT key_set FROM tg.revoked_key_sets")
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// PublishedKeys is the key document as it stands now. A revocation recorded in the database counts beside the
+// file's; with the database out of reach the file alone counts.
+func (s *Service) PublishedKeys(ctx context.Context) (evidence.KeySetDocument, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	revoked, err := revokedKeySets(ctx, s.DB.App)
+	if err != nil {
+		revoked = nil
+	}
+	doc, err := s.Signer.Published(revoked)
+	if err != nil {
+		s.Log.Error("key file unusable", "error", err.Error())
+		return doc, noKeys()
+	}
+	return doc, nil
 }

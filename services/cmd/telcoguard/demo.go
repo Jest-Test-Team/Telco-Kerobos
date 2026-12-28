@@ -36,7 +36,7 @@ const demoBuild = true
 const keysFile = ".local/demo-keys.json"
 
 func demoSeed(ctx context.Context, cfg *config.Config, admin *pgxpool.Config) error {
-	ring, err := keys.LoadOrCreate(cfg.KeysDir)
+	ring, err := ring(ctx, cfg, admin)
 	if err != nil {
 		return err
 	}

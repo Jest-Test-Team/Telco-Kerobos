@@ -27,7 +27,6 @@ import (
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/audit"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/config"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/db"
-	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/keys"
 )
 
 func main() {
@@ -35,13 +34,21 @@ func main() {
 	defer stop()
 	if err := run(ctx, os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "telcoguard:", err)
-		os.Exit(1)
+		code := 1
+		var e exit
+		if errors.As(err, &e) {
+			code = e.code
+		}
+		os.Exit(code)
 	}
 }
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: telcoguard migrate | demo-seed | test-idp | serve | audit-verify [--config file]")
+		return errors.New("usage: telcoguard migrate | demo-seed | test-idp | serve | audit-verify | keys [--config file]")
+	}
+	if args[0] == "keys" {
+		return keyCommand(ctx, args[1:])
 	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	path := fs.String("config", "config/demo.yaml", "deployment file")
@@ -51,7 +58,7 @@ func run(ctx context.Context, args []string) error {
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
-	cfg, err := config.Load(*path, os.Getenv)
+	cfg, err := config.Load(*path, getenv)
 	if err != nil {
 		return err
 	}
@@ -61,7 +68,7 @@ func run(ctx context.Context, args []string) error {
 	if args[0] == "test-idp" {
 		return testIDP(ctx, cfg)
 	}
-	admin, err := db.Parse(os.Getenv("TELCOGUARD_DATABASE_URL"))
+	admin, err := db.Parse(getenv("TELCOGUARD_DATABASE_URL"))
 	if err != nil {
 		return err
 	}
@@ -89,6 +96,8 @@ func run(ctx context.Context, args []string) error {
 	return fmt.Errorf("unknown command %q", args[0])
 }
 
+var getenv = os.Getenv
+
 func serve(ctx context.Context, cfg *config.Config, admin, archive *pgxpool.Config) error {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	pools, err := db.Open(ctx, admin)
@@ -100,7 +109,7 @@ func serve(ctx context.Context, cfg *config.Config, admin, archive *pgxpool.Conf
 	if err := db.CheckCaps(ctx, pools.Worker); err != nil {
 		return fmt.Errorf("refusing to start: %w", err)
 	}
-	ring, err := keys.LoadOrCreate(cfg.KeysDir)
+	ring, err := ring(ctx, cfg, admin)
 	if err != nil {
 		return err
 	}
@@ -145,7 +154,7 @@ func auditVerify(ctx context.Context, cfg *config.Config, admin, archive *pgxpoo
 		return err
 	}
 	defer pools.Close()
-	ring, err := keys.LoadOrCreate(cfg.KeysDir)
+	ring, err := ring(ctx, cfg, admin)
 	if err != nil {
 		return err
 	}

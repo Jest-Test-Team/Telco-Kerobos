@@ -1,0 +1,219 @@
+package keys
+
+// The key commands (docs/phase4-design.md, d). Each change takes a file lock, writes a new keys.json, renames it
+// into place and then deletes the private files of sets that may not sign again.
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	publishFirst = 24 * time.Hour      // a set is published this long before it signs
+	keepRetired  = 30 * 24 * time.Hour // and stays published this long after it last could
+)
+
+// Info is one key set as a command shows it.
+type Info struct {
+	ID, Status                        string
+	PublishedAt, RetiredAt, RevokedAt time.Time
+}
+
+// Change is what a command did. Action is empty when the command changes nothing that needs recording.
+type Change struct {
+	Action, KeySet string
+	Note           string // for the person who ran the command
+}
+
+func at(unix int64) time.Time {
+	if unix == 0 {
+		return time.Time{}
+	}
+	return time.Unix(unix, 0).UTC()
+}
+
+// List reads the key sets and changes nothing.
+func List(dir string) ([]Info, error) {
+	s, _, err := read(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []Info
+	for _, k := range s.Sets {
+		out = append(out, Info{k.ID, k.Status, at(k.PublishedAt), at(k.RetiredAt), at(k.RevokedAt)})
+	}
+	return out, nil
+}
+
+// Manage runs one changing command: new, activate, retire, revoke or prune. A refused command writes nothing.
+func Manage(dir, command, id string, emergency bool, now time.Time) (Change, error) {
+	var none Change
+	if _, err := os.Stat(filepath.Join(dir, "keys.json")); err != nil {
+		return none, err
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, "keys.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return none, err
+	}
+	defer lock.Close() // releases the lock
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return none, err
+	}
+	s, _, err := read(dir)
+	if err != nil {
+		return none, err
+	}
+	change, write, err := apply(&s, command, id, emergency, now)
+	if err != nil {
+		return none, err
+	}
+	if write {
+		if err := save(dir, &s); err != nil {
+			return none, err
+		}
+	}
+	return change, tidy(dir, s)
+}
+
+// apply is the transition table. write says whether the sets changed.
+func apply(s *stored, command, id string, emergency bool, now time.Time) (c Change, write bool, err error) {
+	if command == "new" {
+		set, err := newSet(now, "next")
+		if err != nil {
+			return c, false, err
+		}
+		set.PublishedAt = now.Unix()
+		s.Sets = append(s.Sets, set)
+		return Change{"keys.new", set.ID, set.ID + " is published as next; it may sign from " +
+			now.Add(publishFirst).UTC().Format(time.RFC3339)}, true, nil
+	}
+	if command == "prune" {
+		var gone []string
+		s.Sets = slices.DeleteFunc(s.Sets, func(k storedSet) bool {
+			old := k.Status == "retired" && now.Sub(at(k.RetiredAt)) >= keepRetired
+			if old {
+				gone = append(gone, k.ID)
+			}
+			return old
+		})
+		if len(gone) == 0 {
+			return Change{Note: "nothing has been retired for 30 days"}, false, nil
+		}
+		return Change{"keys.prune", strings.Join(gone, ","), "removed " + strings.Join(gone, ", ")}, true, nil
+	}
+	i := slices.IndexFunc(s.Sets, func(k storedSet) bool { return k.ID == id })
+	if i < 0 {
+		return c, false, fmt.Errorf("there is no key set %q", id)
+	}
+	k := &s.Sets[i]
+	switch command {
+	case "activate":
+		switch {
+		case k.Status == "active":
+			return Change{Note: id + " is already active"}, false, nil
+		case k.Status != "next":
+			return c, false, fmt.Errorf("%s is %s and cannot sign again", id, k.Status)
+		case !emergency && now.Sub(at(k.PublishedAt)) < publishFirst:
+			return c, false, fmt.Errorf("%s was published less than 24 h ago; it may sign from %s "+
+				"(--emergency skips the wait, for after a revocation)", id,
+				at(k.PublishedAt).Add(publishFirst).Format(time.RFC3339))
+		case now.Unix() > k.NotAfter:
+			return c, false, fmt.Errorf("%s has expired", id)
+		}
+		note := id + " signs now"
+		for j := range s.Sets {
+			if s.Sets[j].Status == "active" {
+				s.Sets[j].Status, s.Sets[j].RetiredAt = "retired", now.Unix()
+				note += "; " + s.Sets[j].ID + " is retired and its private keys are deleted"
+			}
+		}
+		k.Status = "active"
+		return Change{"keys.activate", id, note}, true, nil
+	case "retire":
+		switch k.Status {
+		case "retired":
+			return Change{Note: id + " is already retired"}, false, nil
+		case "active":
+			return c, false, fmt.Errorf("nothing else would sign; use activate with the set that takes over from %s", id)
+		}
+		return c, false, fmt.Errorf("%s is %s and cannot be retired", id, k.Status)
+	case "revoke":
+		if k.Status == "revoked" {
+			return Change{"keys.revoke", id, id + " was already revoked; recorded again"}, false, nil
+		}
+		note := id + " is revoked"
+		if k.Status == "active" {
+			note += "; NOTHING SIGNS NOW: run \"telcoguard keys new\" (unless a next set exists) and then " +
+				"\"telcoguard keys activate --emergency <tg_ks>\""
+		}
+		k.Status, k.RevokedAt = "revoked", now.Unix()
+		return Change{"keys.revoke", id, note}, true, nil
+	}
+	return c, false, errors.New("unknown key command " + command)
+}
+
+// save moves any private keys still in the file to files of their own, and then writes keys.json.
+func save(dir string, s *stored) error {
+	if err := os.MkdirAll(filepath.Join(dir, "private"), 0o700); err != nil {
+		return err
+	}
+	sets, err := publics(s.Sets)
+	if err != nil {
+		return err
+	}
+	for i := range s.Sets {
+		k := &s.Sets[i]
+		if len(k.ES256) == 0 {
+			continue
+		}
+		if k.ES256Public, err = sets[i].ec.Bytes(); err != nil {
+			return err
+		}
+		k.MLDSAPublic = sets[i].pq.Bytes()
+		if k.Status == "next" || k.Status == "active" {
+			raw, err := json.Marshal(privateKeys{k.ES256, k.MLDSA})
+			if err != nil {
+				return err
+			}
+			if err := replace(privatePath(dir, k.ID), raw); err != nil {
+				return err
+			}
+		}
+		k.ES256, k.MLDSA = nil, nil
+	}
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	return replace(filepath.Join(dir, "keys.json"), raw)
+}
+
+// tidy deletes the private files of every set that may not sign again, also those a command that died left.
+func tidy(dir string, s stored) error {
+	files, err := os.ReadDir(filepath.Join(dir, "private"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, f := range files {
+		may := slices.ContainsFunc(s.Sets, func(k storedSet) bool {
+			return f.Name() == k.ID+".json" && (k.Status == "next" || k.Status == "active")
+		})
+		if !may {
+			if err := os.Remove(filepath.Join(dir, "private", f.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

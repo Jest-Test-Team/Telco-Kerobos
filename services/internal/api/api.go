@@ -412,7 +412,11 @@ func (a *API) Handler() http.Handler {
 			return ok(200, v, err)
 		}}))
 	mux.HandleFunc("GET /.well-known/telcoguard/jwks.json", a.open(func(w http.ResponseWriter, r *http.Request) {
-		b, err := json.Marshal(s.Signer.Published())
+		doc, err := s.PublishedKeys(r.Context())
+		var b []byte
+		if err == nil {
+			b, err = json.Marshal(doc)
+		}
 		if err != nil {
 			send(w, a.fail(r.Context(), err))
 			return
