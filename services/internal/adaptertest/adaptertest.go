@@ -243,8 +243,10 @@ func Run(t *testing.T, e Entry) {
 				t.Error(name, got)
 			}
 		}
-		tlsConfig.Certificates = nil
-		client.Transport.(*http.Transport).CloseIdleConnections()
+		// a client of its own: the first one may still be dialling a spare connection with the certificate
+		bare := r.Client.TLS.Clone()
+		bare.Certificates, bare.GetClientCertificate = nil, nil
+		client = &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: bare}}
 		if got := post(wire.PathSend, body(1, "")); got != 0 {
 			t.Error("without a certificate", got)
 		}
