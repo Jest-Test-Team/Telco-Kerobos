@@ -175,28 +175,66 @@ type localFailure struct{ err error }
 func (e localFailure) Error() string { return e.err.Error() }
 func (e localFailure) Unwrap() error { return e.err }
 
-// unanswered is true unless PostgreSQL itself reported an error that surely
-// means nothing was committed. Connection-class and shutdown errors from
-// PostgreSQL are unknown, as is every error PostgreSQL did not report. A lost
-// read is unknown for the same reason.
+func localDefinite(err error) bool {
+	var local localFailure
+	return errors.As(err, &local) || errors.Is(err, errNonceUsed)
+}
+
+func postgresError(err error) (*pgconn.PgError, bool) {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || len(pgErr.Code) < 2 {
+		return nil, false
+	}
+	return pgErr, true
+}
+
+// unanswered is the rule for statements before the commit, and for reads. A
+// PostgreSQL error that leaves the connection usable is a definite no, because
+// nothing is committed without the commit. Classes 08, 53, 57, 58 and XX, and
+// code 40003, stay unknown, as does every error PostgreSQL did not report.
 func unanswered(err error) bool {
 	if err == nil {
 		return false
 	}
-	var local localFailure
-	if errors.As(err, &local) || errors.Is(err, errNonceUsed) {
+	if localDefinite(err) {
 		return false
 	}
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || len(pgErr.Code) < 2 {
+	pgErr, ok := postgresError(err)
+	if !ok {
 		return true
 	}
 	switch pgErr.Code[:2] {
-	case "08", "57":
+	case "08", "53", "57", "58", "XX":
 		return true
 	}
 	return pgErr.Code == "40003"
 }
+
+// unansweredCommit is the rule after a commit was sent. A definite no is only
+// SQLSTATE class 23, or class 40 without 40003. Every other PostgreSQL error
+// is unknown, as is every error PostgreSQL did not report.
+func unansweredCommit(err error) bool {
+	if err == nil {
+		return false
+	}
+	if localDefinite(err) {
+		return false
+	}
+	pgErr, ok := postgresError(err)
+	if !ok {
+		return true
+	}
+	if pgErr.Code[:2] == "23" {
+		return false
+	}
+	return pgErr.Code[:2] != "40" || pgErr.Code == "40003"
+}
+
+// commitFailure is an error from Commit, after the commit was sent.
+type commitFailure struct{ err error }
+
+func (e commitFailure) Error() string { return e.err.Error() }
+func (e commitFailure) Unwrap() error { return e.err }
 
 func unknownRead(txnID string) *Outcome {
 	return outcome(txnID, StateUnknown, "The outcome is unknown: the payment could not be read. Read the payment again before starting another.")
@@ -711,7 +749,12 @@ func (s *Service) Settle(ctx context.Context, txnID, verificationID, nonce strin
 
 	if err := s.consume(ctx, tx, a, claims.Jti); err != nil {
 		slog.Error("pretend payment not committed", "txn_id", txnID, "error", err)
-		if unanswered(err) {
+		unknown := unanswered(err)
+		var committed commitFailure
+		if errors.As(err, &committed) {
+			unknown = unansweredCommit(err)
+		}
+		if unknown {
 			u := unknownWrite(txnID)
 			u.Offline, u.Online = offline, online
 			return u, nil
@@ -750,5 +793,8 @@ func (s *Service) consume(ctx context.Context, tx pgx.Tx, a *Action, jti string)
 	commit, stopCommit := s.dbCtx(ctx, s.dbWait(), true)
 	err = tx.Commit(commit)
 	stopCommit()
-	return err
+	if err != nil {
+		return commitFailure{err}
+	}
+	return nil
 }
