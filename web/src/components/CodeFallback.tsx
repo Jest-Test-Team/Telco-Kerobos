@@ -3,7 +3,7 @@
 import { useLocale, useTranslations } from 'next-intl'
 import { useState } from 'react'
 import { api, newId } from '@/lib/api'
-import { useNow, usePauseText, type Pause } from '@/lib/time'
+import { pauseFor, pauseLeft, useNow, usePauseText, type Pause } from '@/lib/time'
 import type { Channel } from '@/shared/types'
 import type { StepProps } from './VerifyFlow'
 import { ErrorText, Heading, Live, Masked } from './ui'
@@ -11,13 +11,13 @@ import { ErrorText, Heading, Live, Masked } from './ui'
 export function CodeFallback({ snapshot, receive, restart }: StepProps) {
   const t = useTranslations()
   const locale = useLocale()
-  const now = useNow()
+  useNow() // renders each second while a pause counts down
   const pauseText = usePauseText()
   const [busy, setBusy] = useState<Channel | null>(null)
   const [error, setError] = useState<'noSms' | 'noVoice' | 'cantSend' | 'failed' | null>(null)
   const [pause, setPause] = useState<Pause | null>(null)
   const { view } = snapshot
-  const waiting = pause !== null && pause.until > now
+  const waiting = pause !== null && pauseLeft(pause) > 0
   const reason = view.network_check.result
 
   const send = async (channel: Channel) => {
@@ -28,7 +28,7 @@ export function CodeFallback({ snapshot, receive, restart }: StepProps) {
     if (!receive(reply)) {
       const problem = reply.state === 'problem' ? reply.problem : undefined
       if (problem?.code === 'rate_limited' && problem.retry_after_seconds) {
-        setPause({ scope: problem.limit_scope ?? 'ip', until: Date.now() + problem.retry_after_seconds * 1000 })
+        setPause(pauseFor(problem.limit_scope ?? 'ip', problem.retry_after_seconds))
       } else if (problem?.code === 'provider_unavailable') setError(channel === 'sms' ? 'noSms' : 'noVoice')
       // Sending may be held for up to 24 hours, so this does not suggest pressing again now.
       else if (problem?.code === 'service_unavailable') setError('cantSend')
@@ -45,7 +45,7 @@ export function CodeFallback({ snapshot, receive, restart }: StepProps) {
       {reason !== 'confirmed' && <p>{t(`fallback.${reason}`)}</p>}
       <p>{t.rich('fallback.willSend', { number: () => <Masked value={view.phone_masked} /> })}</p>
       <Live>{error && <ErrorText>{t(`fallback.${error}`)}</ErrorText>}</Live>
-      {pause && waiting && <div role="group"><ErrorText id="pause">{pauseText(pause, now)}</ErrorText></div>}
+      {pause && waiting && <div role="group"><ErrorText id="pause">{pauseText(pause)}</ErrorText></div>}
       <div className="flex flex-col gap-3">
         {(['sms', 'voice'] as const).map((channel) =>
           view.next_actions.includes(channel === 'sms' ? 'send_sms' : 'send_voice') && (

@@ -221,6 +221,4 @@ session, 10 per address); test port settings and `playwright.config.ts`.
 
 ## Notes for later (2026-12-28)
 
-- The verification screens (`VerifyFlow`, `EnterCode`, `ResultScreen`) still add a stored offset to the device's
-  clock, so a clock set back can show a wrong remaining time there.
 - After a new sign-in, an earlier saved answer is not replayed, because the idempotency key depends on the session.
