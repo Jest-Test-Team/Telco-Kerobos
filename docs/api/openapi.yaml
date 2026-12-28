@@ -321,6 +321,7 @@ info:
     | `number` | SIM swap check | 10 per hour |
     | `ip` | `end_user_ip` (asserted by the tenant) | 10 starts per 10 min, 30 code submissions per 10 min |
     | `ip` | caller address as seen by TelcoGuard ingress, incl. key publication | 100/s |
+    | `ip` | everything one configured trusted proxy sends, whatever caller address it forwards | 500/s |
     | `destination` | sends per country or prefix | tenant allow-list plus automatic velocity block |
 
     Over limit: `429 rate_limited` with `Retry-After`, `retry_after_seconds` and `limit_scope`. When several
@@ -329,7 +330,9 @@ info:
     list. Every wrong-code cooldown, whatever key or mode caused it, is reported as `code_checks`, so the answer
     does not reveal other people's activity or elevated mode. If counters are unavailable the request is refused with `503`; limits never
     fail open. The caller address is the TCP peer, or the address given by a configured trusted proxy;
-    forwarding headers from anyone else are ignored.
+    forwarding headers from anyone else are ignored. From a trusted proxy only `X-Forwarded-For` is read, from the
+    right past trusted addresses; a chain that is missing, broken, over 32 entries or trusted throughout counts as the
+    proxy. A request that one of these limits refuses takes nothing from the others.
 
     **How an address is counted.** Both the caller address and `end_user_ip`, in every limit and share that uses
     them, count per address for IPv4 and per `/64` prefix for IPv6. An IPv4-mapped IPv6 address

@@ -112,7 +112,8 @@ var purges = []purge{
 	{table: "tg.idempotency", where: "expires_at <= tg.clock()"},
 	{table: "tg.limit_events", where: "at < tg.clock() - interval '25 hours'"},
 	{table: "tg.code_stats", where: "at < tg.clock() - interval '25 hours'"},
-	{table: "tg.rate_buckets", where: "tat < tg.clock() - interval '25 hours'"},
+	// a bucket idle for longer than it takes to fill says nothing; made-up addresses must not pile up
+	{table: "tg.rate_buckets", where: "tat < tg.clock() - interval '5 minutes'"},
 	// kept a day after they end: a repeat within it is longer
 	{table: "tg.cooldowns", where: "blocked_until < tg.clock() - interval '24 hours'"},
 	{table: "tg.attack_modes", where: "until < tg.clock() - interval '25 hours'"},

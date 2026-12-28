@@ -131,7 +131,7 @@ func serve(ctx context.Context, cfg *config.Config, admin, archive *pgxpool.Conf
 		l.Close()
 		return fmt.Errorf("refusing to start: %w", err)
 	}
-	server := &http.Server{Handler: (&api.API{Core: svc, Log: log}).Handler(), ReadHeaderTimeout: 5 * time.Second,
+	server := &http.Server{Handler: (&api.API{Core: svc, Log: log, TrustedProxies: cfg.Proxies()}).Handler(), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10}
 	go svc.RunSweeper(ctx)
 	failed := make(chan error, 1)

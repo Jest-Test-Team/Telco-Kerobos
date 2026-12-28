@@ -264,7 +264,7 @@ func (e *Env) serve() {
 		e.T.Fatal(err)
 	}
 	e.Svc.Trail = app.Trail(pools, archive, e.Ring)
-	server := httptest.NewServer((&api.API{Core: e.Svc, Log: log}).Handler()) // binds 127.0.0.1
+	server := httptest.NewServer((&api.API{Core: e.Svc, Log: log, TrustedProxies: e.Cfg.Proxies()}).Handler()) // binds 127.0.0.1
 	e.URL = server.URL
 	e.stop = func() {
 		server.Close()

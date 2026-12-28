@@ -200,8 +200,12 @@ number of service processes on one database share it. Without the database, or i
 written, the answer is 503 and nothing is sent. An IPv4 address counts by itself and an IPv6 address by its /64,
 for the caller and for `end_user_ip`.
 
-- The caller address is the TCP peer. A trusted proxy's forwarded address is not read, so behind a proxy all
-  callers count as one. In particular every operator behind one web server shares that address's request rate.
+- The caller address is the TCP peer. With `trusted_proxies` (loopback CIDRs, empty by default) a listed peer's
+  `X-Forwarded-For` names the caller: the first address from the right that is not itself listed. No other header is
+  read. Everything a listed peer sends also counts against 500 requests per second of its own, because the address
+  it names may be made up; on one machine every local process is that same peer. The web server must send the
+  browser's real peer address and must not pass on an `X-Forwarded-For` the browser sent. Without this setting,
+  every operator behind one web server shares that address's 100 requests per second.
 - Caps, prices and the kill switch are rows in `tg.budgets` and `tg.prices`; `demo-seed` sets them. The kill switch
   is `UPDATE tg.budgets SET kill_switch = true WHERE budget_id = '*'` (or a tenant id); it answers 503.
 - Values the contract leaves open, chosen here: each country may use 50% of a tenant's 24 h cap (over it: 429,
@@ -253,7 +257,7 @@ Also not built or not covered:
 - A counter table that was emptied, not lost, cannot be told from a quiet day.
 - Money reserved for a send whose outcome stays unknown is booked as spent after 24 hours (alarm
   `unreconciled_spend`); no provider is asked about it.
-- Builds listen on loopback only, until a trusted proxy address is built.
+- Builds listen on loopback only. A proxy on the same machine ends outside TLS.
 
 ## Dependencies
 

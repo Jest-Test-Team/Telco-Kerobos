@@ -36,6 +36,8 @@ const databaseRetry = 5
 type API struct {
 	Core *core.Service
 	Log  *slog.Logger
+	// TrustedProxies are the peers whose X-Forwarded-For names the caller; none by default.
+	TrustedProxies []netip.Prefix
 }
 
 var (
@@ -321,11 +323,43 @@ func (a *API) gate(r *http.Request, tenant string) (core.Refusal, error) {
 	if err != nil {
 		return core.Refusal{}, err
 	}
-	peer, err := netip.ParseAddr(host) // the TCP peer: forwarding headers are ignored
+	peer, err := netip.ParseAddr(host)
 	if err != nil {
 		return core.Refusal{}, err
 	}
-	return a.Core.Gate(r.Context(), tenant, core.AddressKey(peer))
+	caller, proxy := peer, ""
+	if a.trusted(peer) {
+		caller, proxy = a.forwarded(r.Header.Values("X-Forwarded-For"), peer), core.AddressKey(peer)
+	}
+	return a.Core.Gate(r.Context(), tenant, core.AddressKey(caller), proxy)
+}
+
+func (a *API) trusted(ip netip.Addr) bool {
+	ip = ip.Unmap().WithZone("")
+	return slices.ContainsFunc(a.TrustedProxies, func(p netip.Prefix) bool { return p.Contains(ip) })
+}
+
+// maxForwarded is the longest chain that is read.
+const maxForwarded = 32
+
+// forwarded is the caller a trusted peer names: the first address from the right that is not itself trusted. A
+// chain that is missing, too long, trusted throughout or broken before that address is reached names nobody, and
+// the peer is the caller. No other forwarding header is read.
+func (a *API) forwarded(lines []string, peer netip.Addr) netip.Addr {
+	chain := strings.Split(strings.Join(lines, ","), ",")
+	if len(chain) > maxForwarded {
+		return peer
+	}
+	for _, entry := range slices.Backward(chain) {
+		ip, err := netip.ParseAddr(strings.Trim(entry, " \t"))
+		if err != nil || ip.Zone() != "" {
+			return peer
+		}
+		if !a.trusted(ip) {
+			return ip
+		}
+	}
+	return peer
 }
 
 // open wraps a route that needs no key: only the caller address limit applies.

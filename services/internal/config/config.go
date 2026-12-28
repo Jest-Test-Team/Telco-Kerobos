@@ -44,6 +44,31 @@ type Config struct {
 	} `yaml:"providers"`
 	// without it there is no operator sign-in
 	OperatorSignIn *SignIn `yaml:"operator_sign_in"`
+	// TrustedProxies are the peers, as CIDRs, whose X-Forwarded-For names the caller. v1: loopback only.
+	TrustedProxies []string `yaml:"trusted_proxies"`
+}
+
+// Proxies is trusted_proxies as prefixes; Parse has checked them.
+func (c *Config) Proxies() []netip.Prefix {
+	var out []netip.Prefix
+	for _, p := range c.TrustedProxies {
+		if x, err := netip.ParsePrefix(p); err == nil {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// loopbackRange accepts a CIDR only when every address in it is a loopback address.
+func loopbackRange(cidr string) bool {
+	p, err := netip.ParsePrefix(cidr)
+	if err != nil || p.Addr().Is4In6() || !p.Addr().IsLoopback() {
+		return false
+	}
+	if p.Addr().Is4() {
+		return p.Bits() >= 8
+	}
+	return p.Bits() == 128
 }
 
 // Allows refuses, at startup, what a build without the demo tag must not run with.
@@ -124,6 +149,11 @@ func (c *Config) check(getenv func(string) string) error {
 	if c.OperatorSignIn != nil {
 		if err := c.OperatorSignIn.check(); err != nil {
 			return err
+		}
+	}
+	for _, p := range c.TrustedProxies {
+		if !loopbackRange(p) {
+			return fmt.Errorf("trusted_proxies: %q is not a CIDR inside the loopback range", p)
 		}
 	}
 	if c.KeysDir == "" {

@@ -49,3 +49,21 @@ func TestDemoConfigStartsAndUnsafeSettingsAreRefused(t *testing.T) {
 		}
 	}
 }
+
+func TestTrustedProxiesMustBeLoopback(t *testing.T) {
+	base, err := os.ReadFile("../../config/demo.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for cidr, ok := range map[string]bool{
+		"127.0.0.1/32": true, "127.0.0.0/8": true, "::1/128": true,
+		"0.0.0.0/0": false, "::/0": false, "127.0.0.0/7": false, "10.0.0.1/32": false, "192.168.0.0/16": false,
+		"::ffff:127.0.0.1/128": false, "::1/64": false, "127.0.0.1": false, "localhost/32": false,
+	} {
+		_, err := Parse(append(append([]byte{}, base...), []byte("\ntrusted_proxies: [\""+cidr+"\"]\n")...),
+			func(string) string { return "" })
+		if (err == nil) != ok {
+			t.Errorf("%s: %v", cidr, err)
+		}
+	}
+}
