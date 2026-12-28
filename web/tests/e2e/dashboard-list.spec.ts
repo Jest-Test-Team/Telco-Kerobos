@@ -152,6 +152,8 @@ for (const locale of LOCALES) {
 
     test('a signed-out or refused read leads to the sign-in states', async ({ page, service }) => {
       await signIn(page, locale)
+      // Otherwise the first list, still on its way, takes the fault meant for the refresh.
+      await expect(page.getByText(t.empty)).toBeVisible()
       await service.control('fault', { operation: 'list', reply: problemReply(403, 'forbidden') })
       await button(page, t.refresh).click()
       await expect(page.getByText(t.empty).or(page.getByText(t.lastUpdated)).first()).toBeVisible()
