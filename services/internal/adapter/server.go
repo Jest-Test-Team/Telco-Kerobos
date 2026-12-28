@@ -98,6 +98,7 @@ func run[T any](s *Server, ctx context.Context, capability string, deadline time
 		s.busy[capability]--
 		s.mu.Unlock()
 	}
+	pausePoint("adapter.call")
 	longest := time.Duration(s.Descriptor.MaxDeadlineMS) * time.Millisecond
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(time.Until(deadline), longest))
 	done := make(chan *T, 1)

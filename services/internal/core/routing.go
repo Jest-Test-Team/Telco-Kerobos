@@ -105,6 +105,10 @@ func (s *Service) sendThrough(ctx context.Context, sender provider.CodeSender, s
 				}
 				return judged[provider.SendOutcome]{o, how}
 			}
+			// a provider inside this process is handed nothing after the deadline either
+			if d, ok := ctx.Deadline(); ok && passed(d) {
+				return judged[provider.SendOutcome]{provider.NotSent, router.Neutral}
+			}
 			o := sender.Send(ctx, op)
 			return judged[provider.SendOutcome]{o, sendAnswered(o)}
 		})
@@ -186,13 +190,21 @@ func (s *Service) eligible(channel, country string, allowed []string) (out []pro
 	return out
 }
 
+// probeDue asks each sender whose circuit is due what it is.
+func (s *Service) probeDue(ctx context.Context, channel string, senders []provider.CodeSender) {
+	for _, sender := range senders {
+		s.Router.Probe(ctx, sender.ID(), channelCapability[channel], probe(sender))
+	}
+}
+
 // firstFree takes a slot at the first of the senders that has one and whose circuit lets a call through, and
-// gives that sender with those after it.
+// gives that sender with those after it. It does not wait for anything, so it may be called in a transaction;
+// probeDue has asked the adapters before.
 func (s *Service) firstFree(ctx context.Context, channel, tenant string,
 	senders []provider.CodeSender) (*router.Call, []provider.CodeSender, error) {
 	var wait time.Duration
 	for i, sender := range senders {
-		slot, err := s.acquire(ctx, sender, channelCapability[channel], tenant)
+		slot, err := s.Router.Acquire(ctx, sender.ID(), channelCapability[channel], tenant, nil)
 		if err == nil {
 			return slot, senders[i:], nil
 		}

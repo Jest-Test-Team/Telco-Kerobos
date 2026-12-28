@@ -131,6 +131,20 @@ func (r *Router) Acquire(ctx context.Context, adapter, capability, tenant string
 	return c, nil
 }
 
+// Probe asks probe about an adapter whose circuit's time is over, and keeps the circuit open when it fails. It is
+// for a caller that cannot wait for an answer where it takes its slot.
+func (r *Router) Probe(ctx context.Context, adapter, capability string, probe func(context.Context) error) {
+	r.mu.Lock()
+	l := r.lines[[2]string{adapter, capability}]
+	due := l != nil && !l.openUntil.IsZero() && !l.trial && !r.now().Before(l.openUntil)
+	r.mu.Unlock()
+	if due && probe != nil && probe(ctx) != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		l.openUntil = r.now().Add(openFor)
+	}
+}
+
 // Report records what the call came to.
 func (c *Call) Report(o Outcome, s Subject) {
 	c.r.mu.Lock()

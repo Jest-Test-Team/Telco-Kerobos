@@ -20,12 +20,14 @@ import (
 // each a process of its own that can be told to fail.
 type pair struct {
 	*cluster
-	control map[string]string
+	control  map[string]string
+	adapters map[string]*exec.Cmd
 }
 
-func newPair(t *testing.T) *pair {
+// env is what an adapter gets beside the inbox.
+func newPair(t *testing.T, env ...string) *pair {
 	t.Helper()
-	c := &pair{newCluster(t), map[string]string{"mock-sms": "", "mock-sms-2": ""}}
+	c := &pair{newCluster(t), map[string]string{}, map[string]*exec.Cmd{}}
 	raw, err := os.ReadFile(c.config)
 	if err != nil {
 		t.Fatal(err)
@@ -49,9 +51,10 @@ func newPair(t *testing.T) *pair {
 	}
 	for id, address := range addresses {
 		c.control[id] = freePort(t)
-		_, up := c.running([]string{"TELCOGUARD_DELIVERY_URL=" + db.DeliveryURL(admin)}, "adapter", "--id="+id,
+		cmd, up := c.running(append([]string{"TELCOGUARD_DELIVERY_URL=" + db.DeliveryURL(admin)}, env...), "adapter", "--id="+id,
 			"--listen="+address, "--tls-dir="+filepath.Join(tls, id), "--control="+c.control[id])
 		await(t, up)
+		c.adapters[id] = cmd
 	}
 	return c
 }

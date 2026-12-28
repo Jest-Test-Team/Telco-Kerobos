@@ -91,3 +91,33 @@ func TestMigrateTwice(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The simulated message adapter's login can put a message in the mock inbox and nothing else: it reads no table,
+// changes nothing, and runs no function of the service beyond the two that the insert needs.
+func TestTheDeliveryLoginCanOnlyAddToTheInbox(t *testing.T) {
+	t.Parallel()
+	e := testenv.New(t)
+	list := func(sql string) string {
+		t.Helper()
+		return testenv.One[string](e, "SELECT coalesce(string_agg(x, ', ' ORDER BY x), '') FROM ("+sql+") q(x)")
+	}
+	const role = "'telcoguard_delivery'"
+	functions := list(`SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+		WHERE n.nspname='tg' AND p.prorettype <> 'trigger'::regtype AND has_function_privilege(` + role + `, p.oid, 'EXECUTE')`)
+	if functions != "clock, current_tenant" {
+		t.Error("functions:", functions)
+	}
+	tables := `FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+		WHERE n.nspname IN ('tg','mock','public') AND c.relkind IN ('r','p','v','m') AND has_schema_privilege(` + role + `, n.oid, 'USAGE')`
+	if got := list(`SELECT n.nspname || '.' || c.relname ` + tables + ` AND has_any_column_privilege(` + role + `, c.oid, 'SELECT')`); got != "" {
+		t.Error("may read:", got)
+	}
+	if got := list(`SELECT n.nspname || '.' || c.relname ` + tables + ` AND has_table_privilege(` + role +
+		`, c.oid, 'UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')`); got != "" {
+		t.Error("may change:", got)
+	}
+	if got := list(`SELECT n.nspname || '.' || c.relname ` + tables + ` AND has_any_column_privilege(` + role + `, c.oid, 'INSERT')`); got !=
+		"mock.demo_messages" {
+		t.Error("may add to:", got)
+	}
+}

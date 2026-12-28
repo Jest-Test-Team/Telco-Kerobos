@@ -59,6 +59,12 @@ type listening struct {
 	PID                   int
 }
 
+// logged is what a process started by running has written so far.
+func (c *cluster) logged(cmd *exec.Cmd) string {
+	log, _ := c.logs.Load(cmd)
+	return log.(*testenv.Buffer).String()
+}
+
 // running starts a command of the binary with only the environment given, and reports the adapters that start to
 // listen.
 func (c *cluster) running(env []string, args ...string) (*exec.Cmd, <-chan listening) {
@@ -73,9 +79,12 @@ func (c *cluster) running(env []string, args ...string) (*exec.Cmd, <-chan liste
 		c.t.Fatal(err)
 	}
 	up, done := make(chan listening, 32), make(chan struct{})
+	log := &testenv.Buffer{}
+	c.logs.Store(cmd, log)
 	go func() {
 		defer close(done)
 		for lines := bufio.NewScanner(stderr); lines.Scan(); {
+			log.Write(append(lines.Bytes(), '\n'))
 			var l listening
 			if json.Unmarshal(lines.Bytes(), &l) == nil && l.Msg == "adapter listening" {
 				up <- l
@@ -248,3 +257,26 @@ func TestLauncherRestartsAnAdapter(t *testing.T) {
 
 // startNumber is a fictional number the simulated operator treats plainly.
 func startNumber(n int) string { return testenv.Number(100 + n) }
+
+// A launcher that is killed outright takes its adapters with it, so that the next one gets their ports.
+func TestAdaptersEndWithTheirLauncher(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	addresses, _ := c.remote()
+	launcher, up := c.running([]string{"TELCOGUARD_DATABASE_URL=" + c.db}, "adapters", "--config", c.config)
+	for range len(addresses) {
+		await(t, up)
+	}
+	if err := launcher.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	for _, address := range addresses {
+		until(t, "the adapter at "+address+" is gone", 20*time.Second, func() bool {
+			conn, err := net.Dial("tcp", address)
+			if err == nil {
+				conn.Close()
+			}
+			return err != nil
+		})
+	}
+}

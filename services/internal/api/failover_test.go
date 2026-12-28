@@ -2,10 +2,12 @@ package api_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/router"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/testenv"
 )
 
@@ -99,5 +101,57 @@ func TestNoCallWithoutAClaim(t *testing.T) {
 	if got := testenv.One[string](e, "SELECT string_agg(state, ',' ORDER BY created_at) FROM tg.code_sends"); got !=
 		"not_sent,accepted" || only.asked != 1 {
 		t.Error(got, only.asked)
+	}
+}
+
+// A second provider that cannot take the claim's place, being full or closed off, is not asked: the send is not
+// sent and its money returned.
+func TestNoRoomForTheSecondClaim(t *testing.T) {
+	for name, take := range map[string]func(e *testenv.Env){
+		"full": func(e *testenv.Env) {
+			for _, tenant := range []string{"x", "y"} {
+				for range 10 {
+					if _, err := e.Svc.Router.Acquire(context.Background(), "mock-sms", "code_delivery:sms", tenant, nil); err != nil {
+						e.T.Fatal(err)
+					}
+				}
+			}
+		},
+		"its circuit open": func(e *testenv.Env) {
+			for n := range 5 {
+				slot, err := e.Svc.Router.Acquire(context.Background(), "mock-sms", "code_delivery:sms", "x", nil)
+				if err != nil {
+					e.T.Fatal(err)
+				}
+				slot.Report(router.Failure, router.Subject{Verification: fmt.Sprint(n), Number: fmt.Sprint(n)})
+				slot.Release()
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := env(t)
+			second := &counted{CodeSender: another{&sender{provider.Accepted}}}
+			e.Svc.Providers.Senders["sms"] = []provider.CodeSender{meanwhile{&sender{}, func() { take(e) }}, second}
+			r := sendNew(e, 1, someone(1))
+			want(t, r, 503, "code", "provider_unavailable")
+			if second.asked != 0 || attempts(e) != "1 mock-second not_sent" || total(e, "released") != 5 || total(e, "reserved") != 0 {
+				t.Error(second.asked, attempts(e), tally(e))
+			}
+		})
+	}
+}
+
+// A claim refused because somebody else has settled the send answers what the row says, not that nothing was sent.
+func TestASendSettledByAnotherIsAnsweredFromTheRow(t *testing.T) {
+	e := env(t)
+	second := &counted{CodeSender: another{&sender{provider.Accepted}}}
+	e.Svc.Providers.Senders["sms"] = []provider.CodeSender{meanwhile{&sender{}, func() {
+		e.Exec("UPDATE tg.code_sends SET state='ambiguous'")
+		e.Exec("UPDATE tg.code_attempts SET outcome='ambiguous'")
+	}}, second}
+	r := sendNew(e, 1, someone(1))
+	want(t, r, 200)
+	if code, _ := r.Body["code"].(map[string]any); second.asked != 0 || total(e, "reserved") != 5 {
+		t.Error(second.asked, tally(e), code)
 	}
 }

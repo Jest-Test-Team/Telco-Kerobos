@@ -101,6 +101,9 @@ machine one user can read them all: separate users or containers are deployment 
 **Mock providers** move into the adapter process unchanged. The demo inbox needs a database write, so the message
 adapter gets its own login that may only insert into `mock.demo_messages`, in demo builds only.
 
+An adapter the launcher started ends when the launcher does, also when that one is killed outright: it reads a pipe
+that only the launcher holds open.
+
 **Easy to start.** `demo-seed` makes certificates if there are none. `adapters` then `serve`. Unit and API tests run
 the same adapter handlers on loopback TLS servers inside the test, with the test clock; the process tests start real
 adapter processes. `inproc` stays for demo builds, so existing scripts keep working until `tests/` and `web/` move.
@@ -140,7 +143,9 @@ claim happens only after a definite `not_sent`; no call without a claim that cha
 once.
 
 **Time.** One budget for the whole send, below the server's `WriteTimeout` of 20 s: claims only in the first 10 s,
-each attempt at most 5 s and never past 15 s after the reservation. Shutdown waits longer than that budget; a
+each attempt at most 5 s and never past 15 s after the reservation. **An attempt has one absolute deadline, fixed
+before its claim is sent to the database**; it goes unchanged into the call, the request's writing and `/v1/send`, and
+is looked at again after the claim has committed. A process held up there makes no call. Shutdown waits longer than that budget; a
 process killed anyway leaves a row that is settled like after any crash.
 
 **The deadline in `/v1/send` is an absolute time.** The core checks it again directly before the request is written,
@@ -151,6 +156,10 @@ This needs equal clocks on several hosts.
 **`not_sent` or `ambiguous` from the transport:** time running out, or a failure in dial or handshake, with no byte
 of the request written, is `not_sent`. As soon as any byte may have been written, a partial write included, it is
 `ambiguous`.
+
+The core's own wait is coarser: when the attempt's time runs out while it is still dialling or in the handshake, it
+records `ambiguous` where `not_sent` would be true, which errs on the safe side. A claim refused because somebody
+else has settled the send is answered from the row, as a retry would be.
 
 **Which adapter may be next:** the same channel and code model, on the tenant's allow list (`tenants.send_adapters`; empty means all, as today), priced and declared for the country, same environment. If the next is full or
 its circuit is open, the one after it; if none is left, settle `not_sent` and answer `503 provider_unavailable`.
@@ -355,6 +364,9 @@ seen by it.
 | circuit open | seconds left until the probe, 1 to 30 |
 | `provider_unavailable` otherwise | 5 |
 | kill switch, restore hold | none |
+
+**Not shown:** in a demo database whose administrator has no password, the passwords of the restricted logins can
+be worked out by anybody who knows how they are derived, so those roles keep programs apart there, not people.
 
 **Stays untested:** separate users, containers and egress rules; a real provider's `not_sent` rules; a key service or
 HSM; static key publication apart from the core; clocks that differ between hosts; a restore by real backup tooling

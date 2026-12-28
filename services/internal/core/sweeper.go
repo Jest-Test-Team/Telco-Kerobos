@@ -34,7 +34,7 @@ func (s *Service) expire(ctx context.Context) error {
 		return err
 	}
 	for _, x := range list {
-		if err := s.settle(ctx, x.op, stale(x.state), x.state); err != nil {
+		if _, err := s.settle(ctx, x.op, stale(x.state), x.state); err != nil {
 			return err
 		}
 	}

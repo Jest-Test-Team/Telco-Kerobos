@@ -210,18 +210,23 @@ func (s *Service) Send(ctx context.Context, p Principal, id, binding string, r S
 	if r.Locale != nil {
 		op.Locale = *r.Locale
 	}
-	// An adapter is picked before anything is reserved: with none free nothing is counted or charged.
-	slot, candidates, err := s.firstFree(ctx, r.Channel, p.TenantID, candidates)
-	if err != nil {
-		return nil, err
-	}
-	defer slot.Cancel()
+	s.probeDue(ctx, r.Channel, candidates)
+	var slot *router.Call
+	defer func() {
+		if slot != nil {
+			slot.Cancel()
+		}
+	}()
 	var view *View // set when policy blocks the send
 	var senders []provider.CodeSender
 	crashPoint("send.before_reserve")
 	reserved := time.Now() // the send's budget counts from before the reservation
 	err = s.tx(ctx, p.TenantID, func(tx pgx.Tx) error {
 		view, refusal = nil, nil
+		if slot != nil { // the transaction is being run again
+			slot.Cancel()
+			slot = nil
+		}
 		if err := lockSubscriber(ctx, tx, p.TenantID, v.Subscriber); err != nil {
 			return err
 		}
@@ -258,6 +263,13 @@ func (s *Service) Send(ctx context.Context, p Principal, id, binding string, r S
 			}
 			return claim.finish(ctx, tx, view, nil)
 		}
+		// An adapter is picked before anything is reserved: with none free nothing is counted or charged. Only a
+		// send that the limits have let through takes a slot.
+		var free []provider.CodeSender
+		if slot, free, err = s.firstFree(ctx, r.Channel, p.TenantID, send.senders); err != nil {
+			refusal = err
+			return nil
+		}
 		// the money, the code and what the send counts are written together, before anything is dispatched
 		late, err := spendBlocks(ctx, tx, send.operation, send.country, send.cost, true)
 		if err != nil {
@@ -270,12 +282,7 @@ func (s *Service) Send(ctx context.Context, p Principal, id, binding string, r S
 		if cur.script == "code_expires_quickly" {
 			lifetime = 10 * time.Second
 		}
-		// what was picked must still be eligible
-		i := slices.IndexFunc(send.senders, func(x provider.CodeSender) bool { return x.ID() == candidates[0].ID() })
-		if i < 0 {
-			return noProvider(0)
-		}
-		op.OperationID, senders = send.operation, send.senders[i:]
+		op.OperationID, senders = send.operation, free
 		if _, err := tx.Exec(ctx, `INSERT INTO tg.code_sends (tenant_id, operation_id, verification_id, channel,
 			adapter_id, code_model, code_hmac, code_key_version, code_expires_at)
 			VALUES ($1,$2,$3,$4,$5,'telcoguard',$6,1,$7)`, p.TenantID, op.OperationID, id, r.Channel, senders[0].ID(),
@@ -330,7 +337,7 @@ func (s *Service) resumeSend(ctx context.Context, p Principal, id, operation str
 	}
 	op := provider.SendOp{Target: provider.Target{Tenant: p.TenantID, VerificationID: id}, OperationID: operation}
 	if state == "pending" || state == "sending" {
-		err = s.settle(ctx, op, stale(state), state)
+		_, err = s.settle(ctx, op, stale(state), state)
 	}
 	if err == nil {
 		err = read()
@@ -355,6 +362,12 @@ const (
 	claimWithin = 10 * time.Second
 	sendBudget  = 15 * time.Second
 )
+
+// passed looks at the monotonic and at the wall clock: either may have run on while the other stood.
+func passed(deadline time.Time) bool {
+	now := time.Now()
+	return !now.Before(deadline) || !now.Round(0).Before(deadline.Round(0))
+}
 
 // claim commits that sender is about to be called, as attempt k of the operation. No call is made without it, and
 // an error, a lost answer of the commit included, means that no call may be made. refused means that nothing may be
@@ -431,8 +444,13 @@ func (s *Service) dispatch(ctx context.Context, channel string, op provider.Send
 			}
 			slot = next
 		}
-		left := time.Until(reserved.Add(sendBudget))
-		if left <= 0 {
+		// One deadline for the attempt, fixed before the claim is asked for: whatever holds the process up after this,
+		// no call starts and no byte is written once it has passed.
+		deadline := time.Now().Add(s.Timeouts.Send)
+		if last := reserved.Add(sendBudget); last.Before(deadline) {
+			deadline = last
+		}
+		if passed(deadline) {
 			break
 		}
 		refused, err := s.claim(ctx, op, sender.ID(), claimed+1)
@@ -444,15 +462,23 @@ func (s *Service) dispatch(ctx context.Context, channel string, op provider.Send
 			if claimed == 0 {
 				from = "pending"
 			}
-			if err := s.settle(ctx, op, provider.NotSent, from); err != nil {
+			// the row may have been settled by somebody else, and then it is what is answered
+			settled, err := s.settle(ctx, op, provider.NotSent, from)
+			if err != nil || settled != provider.NotSent {
 				return err
 			}
 			return refused
 		}
 		claimed++
 		crashPoint(fmt.Sprintf("send.claimed%d", claimed))
+		if passed(deadline) {
+			outcome = provider.NotSent // claimed, but nothing of it left this process
+			break
+		}
 		op.Attempt = claimed
-		outcome = s.sendThrough(ctx, sender, slot, min(s.Timeouts.Send, left), about, op)
+		attempt, cancel := context.WithDeadline(ctx, deadline)
+		outcome = s.sendThrough(attempt, sender, slot, s.Timeouts.Send, about, op)
+		cancel()
 		crashPoint(fmt.Sprintf("send.called%d", claimed))
 		if outcome != provider.NotSent {
 			break
@@ -468,10 +494,11 @@ func (s *Service) dispatch(ctx context.Context, channel string, op provider.Send
 	if claimed == 0 {
 		from = "pending"
 	}
-	if err := s.settle(ctx, op, outcome, from); err != nil {
+	settled, err := s.settle(ctx, op, outcome, from)
+	if err != nil {
 		return err
 	}
-	if outcome == provider.NotSent {
+	if settled == provider.NotSent {
 		return noProvider(wait)
 	}
 	return nil
@@ -492,8 +519,9 @@ func (s *Service) settleStale(ctx context.Context, tenant, id string) error {
 	if err != nil {
 		return err
 	}
-	return s.settle(ctx, provider.SendOp{Target: provider.Target{Tenant: tenant, VerificationID: id}, OperationID: op},
+	_, err = s.settle(ctx, provider.SendOp{Target: provider.Target{Tenant: tenant, VerificationID: id}, OperationID: op},
 		stale(state), state)
+	return err
 }
 
 // stale is what a send left in flight is settled as: one never claimed was never tried, any other may have been.
@@ -504,11 +532,14 @@ func stale(state string) provider.SendOutcome {
 	return provider.Ambiguous
 }
 
-// settle records the outcome of a send that is still in state from, and does nothing otherwise. Only an
+// settle records the outcome of a send that is still in state from, and otherwise changes nothing and returns the
+// state the row is in. Only an
 // accepted, rejected or unknown send replaces the earlier code and is counted. A send that certainly did not
 // happen gives back its money and what it counted.
-func (s *Service) settle(ctx context.Context, op provider.SendOp, outcome provider.SendOutcome, from string) error {
-	return db.InTenant(ctx, s.DB.Worker, op.Tenant, func(tx pgx.Tx) error {
+func (s *Service) settle(ctx context.Context, op provider.SendOp, asked provider.SendOutcome, from string) (provider.SendOutcome, error) {
+	var outcome provider.SendOutcome
+	err := db.InTenant(ctx, s.DB.Worker, op.Tenant, func(tx pgx.Tx) error {
+		outcome = asked
 		var status string
 		if err := tx.QueryRow(ctx, `SELECT status FROM tg.verifications WHERE tenant_id=$1 AND verification_id=$2
 			FOR UPDATE`, op.Tenant, op.VerificationID).Scan(&status); err != nil {
@@ -517,8 +548,9 @@ func (s *Service) settle(ctx context.Context, op provider.SendOp, outcome provid
 		var channel string
 		err := tx.QueryRow(ctx, `SELECT channel FROM tg.code_sends WHERE tenant_id=$1 AND operation_id=$2 AND state=$3
 			FOR UPDATE`, op.Tenant, op.OperationID, from).Scan(&channel)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
+		if errors.Is(err, pgx.ErrNoRows) { // somebody else has settled it: the row says how
+			return tx.QueryRow(ctx, "SELECT state FROM tg.code_sends WHERE tenant_id=$1 AND operation_id=$2",
+				op.Tenant, op.OperationID).Scan(&outcome)
 		}
 		if err != nil {
 			return err
@@ -561,4 +593,5 @@ func (s *Service) settle(ctx context.Context, op provider.SendOp, outcome provid
 			WHERE tenant_id=$1 AND verification_id=$2`, op.Tenant, op.VerificationID, channelMethod[channel])
 		return err
 	})
+	return outcome, err
 }

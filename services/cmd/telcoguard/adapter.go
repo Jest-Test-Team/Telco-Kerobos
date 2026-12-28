@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -45,6 +46,7 @@ func serveAdapter(ctx context.Context, args []string) error {
 	id := flags.String("id", "", "adapter id, such as mock-sms")
 	listen := flags.String("listen", "", "loopback host:port")
 	dir := flags.String("tls-dir", "", "this adapter's certificate directory")
+	withParent := flags.Bool("with-parent", false, "end when standard input does, as when the launcher is gone")
 	control := flags.String("control", "", "demo builds: loopback host:port to say how the next calls go")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -61,6 +63,18 @@ func serveAdapter(ctx context.Context, args []string) error {
 		return err
 	}
 	defer closeInbox()
+	if *withParent {
+		var gone context.CancelFunc
+		ctx, gone = context.WithCancel(ctx)
+		defer gone()
+		go func() { // the launcher holds the other end and writes nothing
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			if ctx.Err() == nil {
+				log.Warn("the launcher is gone: ending")
+			}
+			gone()
+		}()
+	}
 	backend, descriptor, err := adapter.Mock(*id, delivery, time.Now)
 	if err != nil {
 		return err
@@ -144,7 +158,7 @@ func launch(ctx context.Context, cfg *config.Config, path string) error {
 		if delivery != "" && (slices.ContainsFunc(cfg.Providers.SMS, messages) || slices.ContainsFunc(cfg.Providers.Voice, messages)) {
 			own = append(env[:len(env):len(env)], delivery)
 		}
-		args := []string{"adapter", "--id=" + a.ID, "--listen=" + a.Listen, "--tls-dir=" + filepath.Join(cfg.AdapterTLSDir, a.ID)}
+		args := []string{"adapter", "--with-parent", "--id=" + a.ID, "--listen=" + a.Listen, "--tls-dir=" + filepath.Join(cfg.AdapterTLSDir, a.ID)}
 		wg.Go(func() {
 			pause := firstPause
 			for ctx.Err() == nil {
@@ -152,8 +166,12 @@ func launch(ctx context.Context, cfg *config.Config, path string) error {
 				cmd.Env, cmd.Stdout, cmd.Stderr = append([]string{}, own...), os.Stdout, os.Stderr
 				cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 				cmd.WaitDelay = 15 * time.Second
+				// never written to: it closes when this process ends, however it ends
+				_, err := cmd.StdinPipe()
 				started := time.Now()
-				err := cmd.Run()
+				if err == nil {
+					err = cmd.Run()
+				}
 				if ctx.Err() != nil {
 					return
 				}
