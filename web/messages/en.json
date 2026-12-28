@@ -174,7 +174,8 @@
     "roleReviewer": "Reviewer",
     "roleViewer": "View only",
     "notImplemented": "The configured service doesn't offer the dashboard yet. Nothing was switched to a stand-in.",
-    "retryIn": "Try again in {seconds} seconds.",
+    "tooManyRequests": "Too many requests. Try again in a moment",
+    "retryIn": "Try again in {seconds} {seconds, plural, one {second} other {seconds}}.",
     "signin": {
       "failed": "We couldn't sign you in. Try again",
       "too_many": "Too many attempts. Try again in {time}",
@@ -208,7 +209,7 @@
       "closingSoon": "closing soon",
       "closed": "Closed: not reviewed in time",
       "signalCount": "{count, plural, =0 {None} one {# signal} other {# signals}}",
-      "ofLimit": "{count} of {limit} places in the queue are in use.",
+      "ofLimit": "{count} of {limit} {limit, plural, one {place} other {places}} in the queue {limit, plural, one {is} other {are}} in use.",
       "full": "The queue is full ({limit}). New cases are turned away and can't be approved later.",
       "nothingWaiting": "No cases are waiting for review",
       "empty": "No verifications yet",
@@ -300,7 +301,7 @@
       "none": "No risk checks were made",
       "observed": "observed {time}",
       "mock": "Mock",
-      "window": "looks back {hours} hours",
+      "window": "looks back {hours} {hours, plural, one {hour} other {hours}}",
       "earlier": "Denied automatically: an earlier check found a recent SIM swap for this number. This verification's own check gave no answer."
     },
     "signalName": {
