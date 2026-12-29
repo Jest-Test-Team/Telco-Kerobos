@@ -1,5 +1,5 @@
 // The request limit on the session read, and numbers that are written in the singular for one.
-import { LOCALES, TEXT, button, checkScreen, expect, problemReply, signIn, test } from './dashboard-helpers.ts'
+import { LOCALES, TEXT, button, checkScreen, expect, problemReply, signIn, test, withOwnRead } from './dashboard-helpers.ts'
 
 const WORDS = {
   en: {
@@ -23,7 +23,7 @@ for (const locale of LOCALES) {
   const w = WORDS[locale]
   test.describe(`${locale}: limits`, () => {
     test('a reload at the request limit says so, keeps the operator signed in, and recovers', async ({ page, service }) => {
-      await signIn(page, locale)
+      await withOwnRead(page, () => signIn(page, locale))
       await expect(page.getByText(t.empty)).toBeVisible()
       const cookie = async () => (await page.context().cookies()).find((c) => c.name === '__Host-tg_operator')?.value
       const before = await cookie()
@@ -45,7 +45,7 @@ for (const locale of LOCALES) {
     })
 
     test('a second tab at the request limit says the same', async ({ page, context, service }) => {
-      await signIn(page, locale)
+      await withOwnRead(page, () => signIn(page, locale))
       await expect(page.getByText(t.empty)).toBeVisible()
       await service.control('fault', { operation: 'session', reply: limited(30) })
       const second = await context.newPage()
@@ -57,7 +57,7 @@ for (const locale of LOCALES) {
 
     test('the background check at the request limit changes nothing on the screen', async ({ page, service }) => {
       await page.clock.install()
-      await signIn(page, locale)
+      await withOwnRead(page, () => signIn(page, locale))
       await expect(page.getByText(t.empty)).toBeVisible()
       await service.control('fault', { operation: 'session', reply: limited(30) })
       const answered = page.waitForResponse((r) => r.url().endsWith('/api/operator/session'))
@@ -69,7 +69,7 @@ for (const locale of LOCALES) {
     })
 
     test('a sign-in service that is out still reads as unavailable', async ({ page, service }) => {
-      await signIn(page, locale)
+      await withOwnRead(page, () => signIn(page, locale))
       await expect(page.getByText(t.empty)).toBeVisible()
       await service.control('fault', { operation: 'session', reply: problemReply(503, 'service_unavailable') })
       await page.reload()

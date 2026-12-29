@@ -191,6 +191,19 @@ export async function signIn(page: Page, locale: Locale, account: Account = 'rev
   await expect(page.getByTestId('operator')).toBeVisible()
 }
 
+/**
+ * Does something that shows a list or a case, and waits for the session read the page makes by itself after
+ * that. Left in flight, that read can take a fault meant for a later one, or bring the service's new time in
+ * the middle of a clock jump.
+ */
+export async function withOwnRead(page: Page, action: () => Promise<unknown>) {
+  const read = page.waitForResponse(
+    (r) => r.url().endsWith('/api/operator/session') && r.request().headers()['tg-background-refresh'] === 'true',
+  )
+  await action()
+  await (await read).finished()
+}
+
 /** Signed in and looking at one seeded case. */
 export async function openCase(page: Page, locale: Locale, service: Service, kind: string, account: Account = 'reviewer_a') {
   const [id] = await service.seed(kind)
