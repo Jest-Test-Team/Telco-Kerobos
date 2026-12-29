@@ -2,6 +2,7 @@
 import {
   GOOD_REASON, LOCALES, TEXT, another, button, choose, confirm, confirmButton, decision, dialog, expect, heading, openCase,
   expectEvidence, pick, problemReply, reasonBox, screen, shownCase, signIn, test, timeText,
+  withOwnRead,
 } from './dashboard-helpers.ts'
 
 type Page = Parameters<typeof decision>[0]
@@ -105,7 +106,7 @@ for (const locale of LOCALES) {
 
     test('time runs out while the case is open', async ({ page, service }) => {
       await page.clock.install()
-      await openCase(page, locale, service, 'waiting_closing')
+      await withOwnRead(page, () => openCase(page, locale, service, 'waiting_closing'))
       await reasonBox(page, locale).fill(GOOD_REASON)
       await service.control('advance', { seconds: 4 * 60 + 1 })
       await page.clock.fastForward((4 * 60 + 1) * 1000)
