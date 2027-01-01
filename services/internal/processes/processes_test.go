@@ -83,6 +83,7 @@ type cluster struct {
 	outside func() *pgxpool.Pool // the server's own database, to take this one away
 	signIn  *config.Config       // its operator_sign_in names the test provider
 	idp     *testidp.Provider
+	logs    sync.Map // what each process started by running wrote
 }
 
 func newCluster(t *testing.T) *cluster {
@@ -138,13 +139,20 @@ type process struct {
 	*testenv.Env
 	cmd  *exec.Cmd
 	done chan struct{}
+	log  *testenv.Buffer
 }
 
 // start runs one service process. crashAt names the step at which it will be killed, or is empty.
 func (c *cluster) start(crashAt string) *process {
 	c.t.Helper()
+	return c.startWith("TELCOGUARD_CRASH_AT=" + crashAt)
+}
+
+// startWith runs one service process with more in its environment.
+func (c *cluster) startWith(env ...string) *process {
+	c.t.Helper()
 	cmd := exec.Command(binary.path, "serve", "--config", c.config)
-	cmd.Env = append(os.Environ(), "TELCOGUARD_DATABASE_URL="+c.db, "TELCOGUARD_CRASH_AT="+crashAt)
+	cmd.Env = append(append(os.Environ(), "TELCOGUARD_DATABASE_URL="+c.db), env...)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		c.t.Fatal(err)
@@ -154,7 +162,8 @@ func (c *cluster) start(crashAt string) *process {
 	}
 	p := &process{Env: &testenv.Env{T: c.t, Tenants: c.tenants, Admin: c.admin, Cfg: c.signIn, IdP: c.idp}, cmd: cmd, done: make(chan struct{})}
 	address := make(chan string, 1)
-	var log testenv.Buffer
+	log := &testenv.Buffer{}
+	p.log = log
 	go func() {
 		defer close(p.done)
 		for lines := bufio.NewScanner(stderr); lines.Scan(); {
@@ -315,7 +324,7 @@ func TestProcessKilledAtEachStep(t *testing.T) {
 			// reserved, never handed to a provider: given back, and the retry makes the one send
 			{step: "send.reserved", want: effects(1, 1, 1, 5, 0, 5, 0, 0, 1, 0, 0), answer: []string{"accepted"}},
 			// it may have reached the provider: never sent again, the money stays reserved
-			{step: "send.claimed", want: effects(1, 0, 1, 0, 5, 0, 0, 0, 1, 0, 0), answer: []string{"unknown"}},
+			{step: "send.claimed1", want: effects(1, 0, 1, 0, 5, 0, 0, 0, 1, 0, 0), answer: []string{"unknown"}},
 			{step: "send.dispatched", want: effects(1, 1, 1, 0, 5, 0, 0, 0, 1, 0, 0), answer: []string{"unknown"}},
 			{step: "send.settled", want: delivered, answer: []string{"accepted"}}}},
 		{"submit", func(c *cluster, p *process) testenv.Request {

@@ -22,14 +22,6 @@ type simAnswer struct {
 	swappedAt *time.Time
 }
 
-// checkSim asks the provider. The answer still has to pass judge with database time.
-func (s *Service) checkSim(ctx context.Context, t provider.Target, window int) provider.SimSwapResult {
-	p := s.Providers.SimSwap
-	return call(ctx, s.Timeouts.SimSwap, func(ctx context.Context) provider.SimSwapResult {
-		return p.CheckSimSwap(ctx, provider.SimSwapOp{Target: t, WindowHours: window})
-	}, provider.SimSwapResult{State: "unavailable", Reason: "timeout", Source: p.ID(), Environment: p.Environment()})
-}
-
 // usable gives the reason an observation must be discarded, or "". A missing time means "now" (a timeout).
 func usable(observed *time.Time, at time.Time) string {
 	if observed.IsZero() {

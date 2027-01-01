@@ -64,8 +64,8 @@ func limited(t *testing.T, r testenv.Response, scope string, wait time.Duration)
 func tally(e *testenv.Env) string {
 	e.T.Helper()
 	return testenv.One[string](e, `SELECT format('events %s spend %s cooldowns %s sends %s messages %s',
-		(SELECT count(*) FROM tg.limit_events WHERE scope NOT LIKE 'start%'), (SELECT count(*) FROM tg.spend),
-		(SELECT string_agg(scope || blocked_until, ',' ORDER BY scope) FROM tg.cooldowns),
+		(SELECT count(*) FROM tg.limit_events WHERE scope NOT LIKE 'start%' AND tenant_id <> '-'), (SELECT count(*) FROM tg.spend WHERE tenant_id <> '-'),
+		(SELECT string_agg(scope || blocked_until, ',' ORDER BY scope) FROM tg.cooldowns WHERE tenant_id <> '-'),
 		(SELECT count(*) FROM tg.code_sends), (SELECT count(*) FROM mock.demo_messages))`)
 }
 

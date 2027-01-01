@@ -1,7 +1,6 @@
 /** D0: every sign-in and session state in the draft, in both languages. */
 import {
-  LOCALES, TEXT, button, expect, heading, openCase, choose, confirmButton, decision, pick, problemReply, screen, signIn, test, GOOD_REASON,
-} from './dashboard-helpers.ts'
+  LOCALES, TEXT, button, expect, heading, openCase, choose, confirmButton, decision, pick, problemReply, screen, signIn, test, GOOD_REASON, anyTime } from './dashboard-helpers.ts'
 
 for (const locale of LOCALES) {
   const t = TEXT[locale]
@@ -138,7 +137,8 @@ for (const locale of LOCALES) {
     test('session ending soon, and staying signed in', async ({ page, service }) => {
       await page.clock.install()
       await signIn(page, locale)
-      await expect(page.getByRole('table')).toHaveCount(0)
+      // The first list must be on the screen before the clock moves: a jump ends any request still on its way.
+      await expect(page.getByText(t.empty)).toBeVisible()
       await service.control('advance', { seconds: 13 * 60 + 30 })
       await page.clock.fastForward((13 * 60 + 30) * 1000)
       await expect(page.getByTestId('session-warning')).toContainText(t.ending)
@@ -150,6 +150,7 @@ for (const locale of LOCALES) {
     test('at the 8-hour limit it cannot be extended, and says so', async ({ page, service }) => {
       await page.clock.install()
       await signIn(page, locale)
+      await expect(page.getByText(t.empty)).toBeVisible()
       // Kept busy for almost eight hours.
       for (let done = 0; done < 8 * 60 - 1; ) {
         const step = Math.min(10, 8 * 60 - 1 - done)
@@ -242,7 +243,7 @@ for (const locale of LOCALES) {
         await expect(decision(page).getByRole('button')).toHaveCount(0)
         await expect(page.getByTestId('block').getByRole('button')).toHaveCount(0)
         await expect(page.getByTestId('case-status')).not.toHaveText(t.rejectedStatus)
-        await expect(page.getByTestId('evidence')).not.toContainText(t.blockedAt)
+        await expect(page.getByTestId('evidence')).not.toContainText(anyTime(t.blockedAt))
         await screen(page, locale)
       })
     }

@@ -10,12 +10,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -23,10 +25,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/app"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/certs"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/config"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/core"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/db"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/keys"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider/mock"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/seed"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/testidp"
 )
@@ -35,8 +39,28 @@ const demoBuild = true
 
 const keysFile = ".local/demo-keys.json"
 
+// inProcess is cfg with every provider inside this process: seeding needs no adapter to be running.
+func inProcess(cfg *config.Config) *config.Config {
+	c := *cfg
+	c.Providers.Network.Address, c.Providers.SimSwap.Address = config.Inproc, config.Inproc
+	for _, list := range []*config.Senders{&c.Providers.SMS, &c.Providers.Voice} {
+		*list = slices.Clone(*list)
+		for i := range *list {
+			(*list)[i].Address = config.Inproc
+		}
+	}
+	return &c
+}
+
 func demoSeed(ctx context.Context, cfg *config.Config, admin *pgxpool.Config) error {
-	ring, err := keys.LoadOrCreate(cfg.KeysDir)
+	if len(cfg.Adapters()) > 0 {
+		if _, err := os.Stat(filepath.Join(cfg.AdapterTLSDir, certs.Core, "cert.pem")); errors.Is(err, fs.ErrNotExist) {
+			if err := makeCerts(cfg); err != nil {
+				return err
+			}
+		}
+	}
+	ring, err := ring(ctx, cfg, admin)
 	if err != nil {
 		return err
 	}
@@ -84,7 +108,10 @@ func waitingCases(ctx context.Context, cfg *config.Config, admin *pgxpool.Config
 		return err
 	}
 	defer pools.Close()
-	svc := app.Service(cfg, pools, ring, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	svc, err := app.Service(inProcess(cfg), pools, ring, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	if err != nil {
+		return err
+	}
 	inbox, err := pgx.ConnectConfig(ctx, admin.ConnConfig.Copy())
 	if err != nil {
 		return err
@@ -134,6 +161,24 @@ func waitingCases(ctx context.Context, cfg *config.Config, admin *pgxpool.Config
 	}
 	fmt.Printf("%d simulated cases are waiting for review, for up to 20 minutes\n", queued)
 	return nil
+}
+
+// inbox is where a message adapter delivers: the mock inbox, through a login that can do nothing else.
+func inbox(ctx context.Context, url string) (mock.Delivery, func(), error) {
+	if url == "" {
+		slog.New(slog.NewJSONHandler(os.Stderr, nil)).Warn("TELCOGUARD_DELIVERY_URL is not set: messages are discarded")
+		return mock.Discard, func() {}, nil
+	}
+	cfg, err := db.Parse(url)
+	if err != nil {
+		return nil, nil, errors.New("TELCOGUARD_DELIVERY_URL is not a loopback database")
+	}
+	cfg.MaxConns = 4
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return mock.Inbox(pool), pool.Close, nil
 }
 
 func testIDP(ctx context.Context, cfg *config.Config) error {

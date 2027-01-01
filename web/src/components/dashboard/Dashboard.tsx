@@ -18,6 +18,7 @@ type Auth =
   | { kind: 'in'; session: SessionView; serverTime: number; readAt: Moment }
   | { kind: 'out'; why: 'none' | 'chosen' | 'ended' | 'endedDeciding' }
   | { kind: 'no_access' }
+  | { kind: 'too_many_requests' }
   | { kind: 'unavailable'; notImplemented: boolean }
 
 const WARN_MS = 2 * 60_000
@@ -59,10 +60,13 @@ export function Dashboard() {
       else if (reply.problem.code === 'unauthorized') {
         setAuth((current) => (current.kind === 'out' ? current : { kind: 'out', why: current.kind === 'in' ? 'ended' : 'none' }))
       } else if (authRef.current.kind !== 'in') {
+        const { code } = reply.problem
         setAuth(
-          reply.problem.code === 'forbidden'
+          code === 'forbidden'
             ? { kind: 'no_access' }
-            : { kind: 'unavailable', notImplemented: reply.problem.code === 'not_implemented' },
+            : code === 'rate_limited'
+              ? { kind: 'too_many_requests' }
+              : { kind: 'unavailable', notImplemented: code === 'not_implemented' },
         )
       }
     },
@@ -261,11 +265,13 @@ function SignedOut({ auth, outcome, onSignIn, onRetry }: {
   }
   const wait = outcome?.kind === 'too_many' && outcome.until && outcome.until > now ? outcome.until - now : 0
 
-  if (auth.kind === 'unavailable' || outcome?.kind === 'unavailable') {
+  if (auth.kind === 'too_many_requests' || auth.kind === 'unavailable' || outcome?.kind === 'unavailable') {
     return (
       <div className="space-y-4">
         <Heading key="unavailable">{t('dash.title')}</Heading>
-        <div role="alert"><ErrorText>{t('dash.signin.unavailable')}</ErrorText></div>
+        <div role="alert">
+          <ErrorText>{t(auth.kind === 'too_many_requests' ? 'dash.tooManyRequests' : 'dash.signin.unavailable')}</ErrorText>
+        </div>
         {auth.kind === 'unavailable' && auth.notImplemented && <p>{t('dash.notImplemented')}</p>}
         <button type="button" className="btn-primary" onClick={onRetry}>{t('common.tryAgain')}</button>
       </div>

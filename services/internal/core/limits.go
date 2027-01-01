@@ -18,9 +18,11 @@ import (
 type Rate struct{ PerSecond, Burst int }
 
 // Rates are the request rates of the contract. The other limits are not configurable.
-type Rates struct{ Tenant, Caller Rate }
+type Rates struct{ Tenant, Caller, Proxy Rate }
 
-func DefaultRates() Rates { return Rates{Tenant: Rate{50, 100}, Caller: Rate{100, 100}} }
+func DefaultRates() Rates {
+	return Rates{Tenant: Rate{50, 100}, Caller: Rate{100, 100}, Proxy: Rate{500, 500}}
+}
 
 const (
 	numberResend   = 60 * time.Second
@@ -215,15 +217,26 @@ func coolings(ctx context.Context, tx pgx.Tx, tenant, subscriber string, src sou
 }
 
 // Gate counts a request against the caller address and, once it is known, the tenant (contract: 100/s and 50/s
-// with a burst of 100). Nothing is counted when either is full. caller is what AddressKey gave.
-func (s *Service) Gate(ctx context.Context, tenant, caller string) (refused Refusal, err error) {
-	rates := s.Rates
-	kinds, keys := []string{"ip"}, [][]byte{s.Keys.MAC("caller", caller)}
-	intervals, bursts := []int64{int64(time.Second/time.Microsecond) / int64(rates.Caller.PerSecond)}, []int32{int32(rates.Caller.Burst)}
+// with a burst of 100). proxy is the trusted proxy the request came through, or "": since the caller address is
+// then only what the proxy says, everything a proxy sends is also counted against the proxy itself. Nothing is
+// counted when any of them is full. The addresses are what AddressKey gave.
+func (s *Service) Gate(ctx context.Context, tenant, caller, proxy string) (refused Refusal, err error) {
+	var kinds []string
+	var keys [][]byte
+	var intervals []int64
+	var bursts []int32
+	take := func(kind string, key []byte, r Rate) {
+		kinds, keys = append(kinds, kind), append(keys, key)
+		intervals = append(intervals, int64(time.Second/time.Microsecond)/int64(r.PerSecond))
+		bursts = append(bursts, int32(r.Burst))
+	}
+	// the order in which every caller locks them
+	if proxy != "" {
+		take("ip", s.Keys.MAC("proxy", proxy), s.Rates.Proxy)
+	}
+	take("ip", s.Keys.MAC("caller", caller), s.Rates.Caller)
 	if tenant != "" {
-		kinds, keys = append(kinds, "tenant"), append(keys, []byte{})
-		intervals = append(intervals, int64(time.Second/time.Microsecond)/int64(rates.Tenant.PerSecond))
-		bursts = append(bursts, int32(rates.Tenant.Burst))
+		take("tenant", []byte{}, s.Rates.Tenant)
 	}
 	err = s.tx(ctx, tenant, func(tx pgx.Tx) error {
 		refused = Refusal{}

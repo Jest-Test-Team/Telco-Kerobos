@@ -1,5 +1,5 @@
 import { defineConfig, devices } from '@playwright/test'
-import { PORT_BASE } from './tests/fake/settings.ts'
+import { PORT_BASE, ZONE } from './tests/fake/settings.ts'
 import { realService } from './tests/real/settings.ts'
 
 const { url, key } = realService()
@@ -30,13 +30,13 @@ export default defineConfig({
   retries: 0,
   timeout: 200_000,
   reporter: [['list']],
-  use: { ...devices['Desktop Chrome'], baseURL: `http://127.0.0.1:${port}`, timezoneId: 'Asia/Taipei', trace: 'off' },
+  use: { ...devices['Desktop Chrome'], baseURL: `http://127.0.0.1:${port}`, timezoneId: ZONE, trace: 'off' },
   webServer: [
     ...(checked
       ? [{ command: `node tests/real/proxy.ts ${proxyPort}`, url: `http://127.0.0.1:${proxyPort}/__proxy/log`, reuseExistingServer: false }]
       : []),
     {
-      command: `exec node node_modules/next/dist/bin/next start -H 127.0.0.1 -p ${port}${webLog ? ' > "$TG_REAL_WEB_LOG" 2>&1' : ''}`,
+      command: `exec node --require ./preload/peer.cjs node_modules/next/dist/bin/next start -H 127.0.0.1 -p ${port}${webLog ? ' > "$TG_REAL_WEB_LOG" 2>&1' : ''}`,
       url: `http://127.0.0.1:${port}/en/verify`,
       env: {
         NEXT_TELEMETRY_DISABLED: '1', TELCOGUARD_BACKEND: 'api', TELCOGUARD_API_KEY: key,

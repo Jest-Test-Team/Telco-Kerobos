@@ -25,13 +25,20 @@ import (
 
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/core"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/db"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider"
 )
 
 const maxBody = 64 << 10
 
+// databaseRetry is the Retry-After, in seconds, of a 503 for a database that cannot be reached. The other 503s (the
+// kill switch, no provider, no signer) promise no time and carry none.
+const databaseRetry = 5
+
 type API struct {
 	Core *core.Service
 	Log  *slog.Logger
+	// TrustedProxies are the peers whose X-Forwarded-For names the caller; none by default.
+	TrustedProxies []netip.Prefix
 }
 
 var (
@@ -67,7 +74,7 @@ func (a *API) fail(ctx context.Context, err error) answer {
 		p = &core.Problem{Status: 500, Code: "internal_error"}
 		var lost core.CountersError
 		if unavailable(err) || errors.As(err, &lost) {
-			p = &core.Problem{Status: 503, Code: "service_unavailable"}
+			p = &core.Problem{Status: 503, Code: "service_unavailable", RetryAfter: databaseRetry}
 		}
 		a.Log.Error("request failed", "request_id", ctx.Value(requestID{}), "error", db.Safe(err))
 	}
@@ -317,11 +324,43 @@ func (a *API) gate(r *http.Request, tenant string) (core.Refusal, error) {
 	if err != nil {
 		return core.Refusal{}, err
 	}
-	peer, err := netip.ParseAddr(host) // the TCP peer: forwarding headers are ignored
+	peer, err := netip.ParseAddr(host)
 	if err != nil {
 		return core.Refusal{}, err
 	}
-	return a.Core.Gate(r.Context(), tenant, core.AddressKey(peer))
+	caller, proxy := peer, ""
+	if a.trusted(peer) {
+		caller, proxy = a.forwarded(r.Header.Values("X-Forwarded-For"), peer), core.AddressKey(peer)
+	}
+	return a.Core.Gate(r.Context(), tenant, core.AddressKey(caller), proxy)
+}
+
+func (a *API) trusted(ip netip.Addr) bool {
+	ip = ip.Unmap().WithZone("")
+	return slices.ContainsFunc(a.TrustedProxies, func(p netip.Prefix) bool { return p.Contains(ip) })
+}
+
+// maxForwarded is the longest chain that is read.
+const maxForwarded = 32
+
+// forwarded is the caller a trusted peer names: the first address from the right that is not itself trusted. A
+// chain that is missing, too long, trusted throughout or broken before that address is reached names nobody, and
+// the peer is the caller. No other forwarding header is read.
+func (a *API) forwarded(lines []string, peer netip.Addr) netip.Addr {
+	chain := strings.Split(strings.Join(lines, ","), ",")
+	if len(chain) > maxForwarded {
+		return peer
+	}
+	for _, entry := range slices.Backward(chain) {
+		ip, err := netip.ParseAddr(strings.Trim(entry, " \t"))
+		if err != nil || ip.Zone() != "" {
+			return peer
+		}
+		if !a.trusted(ip) {
+			return ip
+		}
+	}
+	return peer
 }
 
 // open wraps a route that needs no key: only the caller address limit applies.
@@ -408,7 +447,11 @@ func (a *API) Handler() http.Handler {
 			return ok(200, v, err)
 		}}))
 	mux.HandleFunc("GET /.well-known/telcoguard/jwks.json", a.open(func(w http.ResponseWriter, r *http.Request) {
-		b, err := json.Marshal(s.Signer.Published())
+		doc, err := s.PublishedKeys(r.Context())
+		var b []byte
+		if err == nil {
+			b, err = json.Marshal(doc)
+		}
 		if err != nil {
 			send(w, a.fail(r.Context(), err))
 			return
@@ -419,7 +462,7 @@ func (a *API) Handler() http.Handler {
 	}))
 	a.operatorRoutes(mux)
 	a.demoRoutes(mux)
-	// includes /v1/provider-callbacks/{adapter_id}: callbacks are phase 4
+	mux.HandleFunc("POST /v1/provider-callbacks/{adapter_id}", a.open(a.callback))
 	mux.HandleFunc("/", a.open(func(w http.ResponseWriter, r *http.Request) {
 		send(w, a.fail(r.Context(), core.Fail(404, "not_found")))
 	}))
@@ -455,4 +498,27 @@ func (a *API) middleware(mux *http.ServeMux) http.Handler {
 		}()
 		mux.ServeHTTP(rec, r)
 	})
+}
+
+// callback hands a provider's request, headers and body as they came, to the adapter that can authenticate it.
+// The query string is neither read nor logged.
+func (a *API) callback(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	var headers []provider.Header
+	for name, values := range r.Header {
+		for _, v := range values {
+			headers = append(headers, provider.Header{Name: name, Value: v})
+		}
+	}
+	switch {
+	case err != nil: // too large or cut off: nothing in it is authentic
+		err = core.Fail(401, "unauthorized")
+	default:
+		err = a.Core.Callback(r.Context(), r.PathValue("adapter_id"), headers, body)
+	}
+	if err != nil {
+		send(w, a.fail(r.Context(), err))
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

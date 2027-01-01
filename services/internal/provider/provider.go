@@ -42,6 +42,7 @@ type SimSwapResult struct {
 type SendOp struct {
 	Target
 	OperationID, Channel, Code, Locale string
+	Attempt                            int // which call of the operation this is, from 1
 }
 
 type SendOutcome string
@@ -52,6 +53,21 @@ const (
 	NotSent   SendOutcome = "not_sent" // certainly not accepted: failover is allowed
 	Ambiguous SendOutcome = "ambiguous"
 )
+
+// Report is what a provider said later about one operation: accepted (delivered) or rejected. It never proves
+// possession and never causes a call.
+type Report struct {
+	EventID, Tenant, OperationID string
+	Outcome                      SendOutcome
+}
+
+// Header is one header of a callback, as it came.
+type Header struct{ Name, Value string }
+
+// ReportParser authenticates a provider's callback and reads it. An error means that nothing in it counts.
+type ReportParser interface {
+	Parse(headers []Header, body []byte) ([]Report, error)
+}
 
 type Named interface {
 	ID() string

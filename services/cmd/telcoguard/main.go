@@ -3,7 +3,10 @@
 //	telcoguard migrate
 //	telcoguard demo-seed                      (builds with -tags demo only)
 //	telcoguard test-idp                       (builds with -tags demo only)
+//	telcoguard certs --config config/demo-adapters.yaml      (certificates of the core and the adapters)
+//	telcoguard adapters --config config/demo-adapters.yaml   (starts one "telcoguard adapter" each)
 //	telcoguard serve --config config/demo.yaml
+//	telcoguard counters status | resume       (the hold after a restored or emptied database)
 //	telcoguard audit-verify                   (export, then compare the audit trail with its archive)
 package main
 
@@ -26,8 +29,8 @@ import (
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/app"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/audit"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/config"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/counters"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/db"
-	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/keys"
 )
 
 func main() {
@@ -35,13 +38,26 @@ func main() {
 	defer stop()
 	if err := run(ctx, os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "telcoguard:", err)
-		os.Exit(1)
+		code := 1
+		var e exit
+		if errors.As(err, &e) {
+			code = e.code
+		}
+		os.Exit(code)
 	}
 }
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: telcoguard migrate | demo-seed | test-idp | serve | audit-verify [--config file]")
+		return errors.New("usage: telcoguard migrate | demo-seed | test-idp | serve | audit-verify | keys | counters | certs | adapters [--config file], or adapter --id --listen --tls-dir")
+	}
+	switch args[0] {
+	case "keys":
+		return keyCommand(ctx, args[1:])
+	case "counters":
+		return counterCommand(ctx, args[1:])
+	case "adapter": // reads no configuration file and no keys
+		return serveAdapter(ctx, args[1:])
 	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	path := fs.String("config", "config/demo.yaml", "deployment file")
@@ -51,17 +67,22 @@ func run(ctx context.Context, args []string) error {
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
-	cfg, err := config.Load(*path, os.Getenv)
+	cfg, err := config.Load(*path, getenv)
 	if err != nil {
 		return err
 	}
 	if err := cfg.Allows(demoBuild); err != nil {
 		return err
 	}
-	if args[0] == "test-idp" {
+	switch args[0] {
+	case "test-idp":
 		return testIDP(ctx, cfg)
+	case "certs":
+		return makeCerts(cfg)
+	case "adapters":
+		return launch(ctx, cfg, *path)
 	}
-	admin, err := db.Parse(os.Getenv("TELCOGUARD_DATABASE_URL"))
+	admin, err := db.Parse(getenv("TELCOGUARD_DATABASE_URL"))
 	if err != nil {
 		return err
 	}
@@ -82,14 +103,16 @@ func run(ctx context.Context, args []string) error {
 	case "demo-seed":
 		return demoSeed(ctx, cfg, admin)
 	case "serve":
-		return serve(ctx, cfg, admin, archive)
+		return serve(ctx, cfg, *path, admin, archive)
 	case "audit-verify":
 		return auditVerify(ctx, cfg, admin, archive)
 	}
 	return fmt.Errorf("unknown command %q", args[0])
 }
 
-func serve(ctx context.Context, cfg *config.Config, admin, archive *pgxpool.Config) error {
+var getenv = os.Getenv
+
+func serve(ctx context.Context, cfg *config.Config, path string, admin, archive *pgxpool.Config) error {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	pools, err := db.Open(ctx, admin)
 	if err != nil {
@@ -100,11 +123,15 @@ func serve(ctx context.Context, cfg *config.Config, admin, archive *pgxpool.Conf
 	if err := db.CheckCaps(ctx, pools.Worker); err != nil {
 		return fmt.Errorf("refusing to start: %w", err)
 	}
-	ring, err := keys.LoadOrCreate(cfg.KeysDir)
+	ring, err := ring(ctx, cfg, admin)
 	if err != nil {
 		return err
 	}
-	svc := app.Service(cfg, pools, ring, log)
+	svc, err := app.Service(cfg, pools, ring, log)
+	if err != nil {
+		return fmt.Errorf("refusing to start: %w", err)
+	}
+	app.CheckAdapters(ctx, svc.Providers, log)
 	store, err := audit.Open(ctx, archive)
 	if store == nil {
 		return err
@@ -114,6 +141,12 @@ func serve(ctx context.Context, cfg *config.Config, admin, archive *pgxpool.Conf
 		log.Error("audit archive not reachable; the export will retry", "error", db.Safe(err))
 	}
 	svc.Trail = app.Trail(pools, store, ring)
+	// before the port is open: is this the database this installation last counted in?
+	guard := &counters.Guard{Pool: pools.Worker, Dir: cfg.KeysDir, Config: path, Log: log}
+	if err := guard.Start(ctx); err != nil {
+		return fmt.Errorf("refusing to start: %w", err)
+	}
+	svc.Counters = guard
 	l, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return err
@@ -122,9 +155,13 @@ func serve(ctx context.Context, cfg *config.Config, admin, archive *pgxpool.Conf
 		l.Close()
 		return fmt.Errorf("refusing to start: %w", err)
 	}
-	server := &http.Server{Handler: (&api.API{Core: svc, Log: log}).Handler(), ReadHeaderTimeout: 5 * time.Second,
+	server := &http.Server{Handler: (&api.API{Core: svc, Log: log, TrustedProxies: cfg.Proxies()}).Handler(), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10}
 	go svc.RunSweeper(ctx)
+	// the counter loop runs until the last request is answered
+	counting, stopCounting := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopCounting()
+	go guard.Run(counting)
 	failed := make(chan error, 1)
 	go func() { failed <- server.Serve(l) }()
 	log.Info("listening", "address", l.Addr().String(), "providers", "simulated", "demo_tools", demoBuild)
@@ -132,7 +169,8 @@ func serve(ctx context.Context, cfg *config.Config, admin, archive *pgxpool.Conf
 	case err := <-failed:
 		return err
 	case <-ctx.Done():
-		stop, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// longer than a send's budget, so that one in flight is settled rather than left to the sweeper
+		stop, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		return server.Shutdown(stop)
 	}
@@ -145,7 +183,7 @@ func auditVerify(ctx context.Context, cfg *config.Config, admin, archive *pgxpoo
 		return err
 	}
 	defer pools.Close()
-	ring, err := keys.LoadOrCreate(cfg.KeysDir)
+	ring, err := ring(ctx, cfg, admin)
 	if err != nil {
 		return err
 	}

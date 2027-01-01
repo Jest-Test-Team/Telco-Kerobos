@@ -1578,7 +1578,9 @@ found, not repeated.**
 A key's row has `owner` (the attempt that holds it), `locked_until` and `ref` (what the operation already made).
 
 1. The claim inserts the row and commits. A second request with the key answers `409 idempotency_in_progress`
-   while the lease runs, and `422` if its body differs.
+   while the lease runs, and `422` if its body differs. A repeat reads the row before it tries to
+   insert, so it is told at once, also while the first attempt is writing the row. An operator request marks its
+   session as used only if nobody holds that row (migration `0002`): a running decision or block holds it.
 2. An operation that is one transaction stores its answer in that transaction (submit a code, issue evidence,
    the end of a start and of a SIM swap check). A crash therefore leaves either both the effect and the answer, or
    neither.

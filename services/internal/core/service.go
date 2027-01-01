@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -22,12 +23,14 @@ import (
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/keys"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/policy"
 	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider"
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/router"
 )
 
 // Signer signs evidence and publishes the keys that verify it.
 type Signer interface {
-	Sign(evidence.Claims) (evidence.Token, error)
-	Published() evidence.KeySetDocument
+	// revoked names the key sets the database holds as revoked, whatever the signer's own keys say.
+	Sign(claims evidence.Claims, revoked []string) (evidence.Token, error)
+	Published(revoked []string) (evidence.KeySetDocument, error)
 }
 
 type Providers struct {
@@ -54,7 +57,15 @@ type Service struct {
 	Log       *slog.Logger
 	SignIn    *config.SignIn // nil: no operator sign-in
 	Trail     *audit.Trail   // the audit archive
-	exported  time.Time      // the last export that worked; used by the sweeper only
+	// Counters says whether this copy's counter loop is current; nil: there is none (tests).
+	Counters interface{ Fresh() bool }
+	exported time.Time // the last export that worked; used by the sweeper only
+
+	// Router holds the slots and circuits of this copy.
+	Router router.Router
+
+	seenMu      sync.Mutex
+	seenRevoked []string // key sets this process has read as revoked
 }
 
 // Principal is who an API key says is calling. The tenant comes from nowhere else.

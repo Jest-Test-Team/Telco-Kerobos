@@ -96,6 +96,21 @@ func Main(m interface{ Run() int }) {
 	os.Exit(code)
 }
 
+// Empty makes a database with nothing in it, for tests of an upgrade.
+func Empty(t testing.TB) *pgxpool.Config {
+	t.Helper()
+	admin, err := adminURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := randomName("tge_")
+	if err := exec(context.Background(), admin, "CREATE DATABASE "+name); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = exec(context.Background(), admin, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)") })
+	return named(admin, name)
+}
+
 // Database makes a migrated database with a clock frozen at Epoch.
 func Database(t testing.TB) *pgxpool.Config {
 	t.Helper()
@@ -257,14 +272,19 @@ func (e *Env) serve() {
 		e.T.Fatal(err)
 	}
 	log := slog.New(slog.NewJSONHandler(e.Logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	providers, err := app.Providers(e.Cfg, mock.Inbox(pools.App), e.Now)
+	if err != nil {
+		e.T.Fatal(err)
+	}
 	e.Svc = &core.Service{DB: pools, Keys: e.Ring, Signer: e.Ring, Issuer: e.Cfg.Issuer,
-		Providers: app.Providers(e.Cfg, mock.Inbox(pools.App), e.Now), Timeouts: core.DefaultTimeouts(), Rates: core.DefaultRates(), Log: log, SignIn: e.Cfg.OperatorSignIn}
+		Providers: providers, Timeouts: core.DefaultTimeouts(), Rates: core.DefaultRates(), Log: log, SignIn: e.Cfg.OperatorSignIn}
+	e.Svc.Router.Now = e.Now
 	archive, err := audit.Open(context.Background(), e.Archive)
 	if err != nil {
 		e.T.Fatal(err)
 	}
 	e.Svc.Trail = app.Trail(pools, archive, e.Ring)
-	server := httptest.NewServer((&api.API{Core: e.Svc, Log: log}).Handler()) // binds 127.0.0.1
+	server := httptest.NewServer((&api.API{Core: e.Svc, Log: log, TrustedProxies: e.Cfg.Proxies()}).Handler()) // binds 127.0.0.1
 	e.URL = server.URL
 	e.stop = func() {
 		server.Close()

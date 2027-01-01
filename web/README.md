@@ -31,6 +31,19 @@ service answers them; from a service that does not (`501`), the dashboard says s
 `standin` refuses to run when `TELCOGUARD_API_URL` or `TELCOGUARD_API_KEY` is set, and a configured service
 that fails is never replaced by the stand-in.
 
+**If `TELCOGUARD_CLIENT_IP_HEADER` names a header while no reverse proxy stands in front**, the browser writes
+that header, so anyone can choose the address recorded as theirs: a new one for every request gets round the API's
+limits per address, another person's uses up that person's, and what is recorded is false. When the variable is
+not set, all users share one address (`127.0.0.1`) for the limits per address.
+
+### The browser's address on operator routes
+
+`pnpm dev` and `pnpm start` load `preload/peer.cjs` (`node --require`), which notes the address of each
+connection. Every operator request to the service then carries that one address in `X-Forwarded-For`, for the
+service to count by if it lists this server in `trusted_proxies`. Nothing the browser sends is passed on, and
+behind a reverse proxy the address is the proxy's. Tenant requests carry no such header. Started any other way,
+such as `next start` alone, the server sends no address and says so once in its log.
+
 ## How it fits together
 
 The browser calls only `/api/verification*`. Those routes hold the API key, keep the browser session in an

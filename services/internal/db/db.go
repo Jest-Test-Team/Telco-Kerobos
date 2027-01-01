@@ -10,6 +10,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,18 +26,47 @@ import (
 //go:embed migrations/0001_schema.sql
 var Schema string
 
+//go:embed migrations/0002_session_touch.sql
+var sessionTouch string
+
+//go:embed migrations/0003_keys.sql
+var keyRecords string
+
+//go:embed migrations/0004_mock_delivery.sql
+var mockDelivery string
+
+//go:embed migrations/0005_send_adapters.sql
+var sendAdapters string
+
+//go:embed migrations/0006_code_attempts.sql
+var codeAttempts string
+
+//go:embed migrations/0007_delivery_reports.sql
+var deliveryReports string
+
+//go:embed migrations/0008_restore_hold.sql
+var restoreHold string
+
+// migrations are applied in order, each once; the position is the version, from 1.
+var migrations = []string{Schema + `
+RESET ROLE;
+CREATE TABLE public.tg_schema_migrations (version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());
+`, sessionTouch, keyRecords, mockDelivery, sendAdapters, codeAttempts, deliveryReports, restoreHold}
+
 const (
 	AppLogin    = "telcoguard_app"
 	WorkerLogin = "telcoguard_worker"
 	ReaderLogin = "telcoguard_archiver" // reads the audit trail for export, nothing else
+	// DeliveryLogin is the simulated message adapter's: it may only add to the mock inbox.
+	DeliveryLogin = "telcoguard_delivery"
 )
 
 // Parse reads a connection URL and refuses a database that is not on this machine.
-func Parse(url string) (*pgxpool.Config, error) {
-	if url == "" {
+func Parse(conn string) (*pgxpool.Config, error) {
+	if conn == "" {
 		return nil, errors.New("TELCOGUARD_DATABASE_URL is not set")
 	}
-	cfg, err := pgxpool.ParseConfig(url)
+	cfg, err := pgxpool.ParseConfig(conn)
 	if err != nil {
 		return nil, errors.New("TELCOGUARD_DATABASE_URL is not a valid connection string")
 	}
@@ -61,6 +93,22 @@ func LoginPassword(admin *pgxpool.Config, role string) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
+// DeliveryURL is the connection string of the mock inbox login, on the database admin names.
+func DeliveryURL(admin *pgxpool.Config) string {
+	u := url.URL{Scheme: "postgres", User: url.UserPassword(DeliveryLogin, LoginPassword(admin, DeliveryLogin)),
+		Path: "/" + admin.ConnConfig.Database}
+	q := url.Values{"sslmode": {"disable"}}
+	port := strconv.Itoa(int(admin.ConnConfig.Port))
+	if h := admin.ConnConfig.Host; strings.HasPrefix(h, "/") {
+		q.Set("host", h)
+		q.Set("port", port)
+	} else {
+		u.Host = net.JoinHostPort(h, port)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
 // Migrate applies the schema once and makes sure the two login roles exist.
 func Migrate(ctx context.Context, admin *pgxpool.Config) error {
 	conn, err := pgx.ConnectConfig(ctx, admin.ConnConfig.Copy())
@@ -72,25 +120,22 @@ func Migrate(ctx context.Context, admin *pgxpool.Config) error {
 	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock(hashtext('telcoguard-migrate'))"); err != nil {
 		return err
 	}
-	var applied bool
-	if err := conn.QueryRow(ctx, "SELECT to_regclass('public.tg_schema_migrations') IS NOT NULL").Scan(&applied); err != nil {
+	version, err := schemaVersion(ctx, conn)
+	if err != nil {
 		return err
 	}
-	if !applied {
-		script := Schema + `
-RESET ROLE;
-CREATE TABLE public.tg_schema_migrations (version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());
-INSERT INTO public.tg_schema_migrations (version) VALUES (1);
-`
+	for i := version; i < len(migrations); i++ {
 		// one simple-protocol message is one transaction: all of it or none
+		script := migrations[i] + fmt.Sprintf("\nINSERT INTO public.tg_schema_migrations (version) VALUES (%d);", i+1)
 		if _, err := conn.PgConn().Exec(ctx, script).ReadAll(); err != nil {
-			return fmt.Errorf("migration 0001: %w", err)
+			return fmt.Errorf("migration %04d: %w", i+1, err)
 		}
 	}
 	for _, l := range []struct{ login, group, extra string }{
 		{AppLogin, "tg_app", ""},
 		{WorkerLogin, "tg_worker", "ALTER ROLE " + WorkerLogin + " SET role = 'tg_worker';"},
 		{ReaderLogin, "tg_archiver", "ALTER ROLE " + ReaderLogin + " SET role = 'tg_archiver';"},
+		{DeliveryLogin, "tg_mock_delivery", ""},
 	} {
 		sql := fmt.Sprintf(`DO $$ BEGIN
   BEGIN CREATE ROLE %[1]s LOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END;
@@ -111,6 +156,18 @@ GRANT %[3]s TO %[1]s;
 		}
 	}
 	return nil
+}
+
+// schemaVersion is the newest migration that has been applied, 0 for an empty database.
+func schemaVersion(ctx context.Context, conn *pgx.Conn) (version int, err error) {
+	var applied bool
+	if err := conn.QueryRow(ctx, "SELECT to_regclass('public.tg_schema_migrations') IS NOT NULL").Scan(&applied); err != nil {
+		return 0, err
+	}
+	if applied {
+		err = conn.QueryRow(ctx, "SELECT coalesce(max(version), 0) FROM public.tg_schema_migrations").Scan(&version)
+	}
+	return version, err
 }
 
 // Pools are the service's connections: requests (row-level security), dispatcher and sweeper, and the reader of
@@ -144,6 +201,13 @@ func Open(ctx context.Context, admin *pgxpool.Config) (Pools, error) {
 		}
 		if err == nil {
 			_, err = pool.Exec(ctx, "SELECT tg.clock()")
+		}
+		if err == nil {
+			var version int
+			err = pool.QueryRow(ctx, "SELECT coalesce(max(version), 0) FROM public.tg_schema_migrations").Scan(&version)
+			if err == nil && version < len(migrations) {
+				err = fmt.Errorf("the schema is at version %d and this build needs %d", version, len(migrations))
+			}
 		}
 		if err != nil {
 			pool.Close()

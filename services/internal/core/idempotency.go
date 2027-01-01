@@ -138,15 +138,23 @@ func (s *Service) Once(ctx context.Context, tenant, operation, key string, finge
 		var made *string
 		err = s.tx(ctx, tenant, func(tx pgx.Tx) error {
 			claimed = false
-			tag, err := tx.Exec(ctx, `INSERT INTO tg.idempotency (tenant_id, operation, idem_key, fingerprint, owner)
-				VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, tenant, operation, key, fingerprint, claim.owner)
-			if err != nil || tag.RowsAffected() == 1 {
-				claimed = err == nil
-				return err
+			read := func() error {
+				return tx.QueryRow(ctx, `SELECT fingerprint, state, http_status, body_ciphertext, expires_at <= tg.clock(),
+					locked_until <= tg.clock() FROM tg.idempotency WHERE tenant_id=$1 AND operation=$2 AND idem_key=$3`,
+					tenant, operation, key).Scan(&same, &state, &code, &saved, &expired, &lapsed)
 			}
-			err = tx.QueryRow(ctx, `SELECT fingerprint, state, http_status, body_ciphertext, expires_at <= tg.clock(),
-				locked_until <= tg.clock() FROM tg.idempotency WHERE tenant_id=$1 AND operation=$2 AND idem_key=$3`,
-				tenant, operation, key).Scan(&same, &state, &code, &saved, &expired, &lapsed)
+			// Read first: inserting over a row that the running attempt is writing would wait for it to commit, and
+			// a repeat is to be told at once that the first is in progress.
+			err := read()
+			if errors.Is(err, pgx.ErrNoRows) {
+				tag, insertErr := tx.Exec(ctx, `INSERT INTO tg.idempotency (tenant_id, operation, idem_key, fingerprint, owner)
+					VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, tenant, operation, key, fingerprint, claim.owner)
+				if insertErr != nil || tag.RowsAffected() == 1 {
+					claimed = insertErr == nil
+					return insertErr
+				}
+				err = read() // another claimed it just now
+			}
 			if err != nil || expired || !lapsed || state != "in_progress" || !hmac.Equal(same, fingerprint) {
 				return err
 			}

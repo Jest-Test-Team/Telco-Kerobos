@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/Jest-Test-Team/Telco-Kerobos/services/internal/provider"
 )
 
 // sendKeys are everything one code send is counted under.
@@ -103,8 +105,9 @@ func sendBlocks(ctx context.Context, tx pgx.Tx, v *verification, k sendKeys, at 
 
 // priced gives the most a message to this country can cost, and which senders have a price for it. Senders without
 // one are not used.
-func (s *Service) priced(ctx context.Context, tx pgx.Tx, channel, country string) (ids []string, cost int, err error) {
-	for _, sender := range s.Providers.Senders[channel] {
+func (s *Service) priced(ctx context.Context, tx pgx.Tx, channel, country string,
+	senders []provider.CodeSender) (ids []string, cost int, err error) {
+	for _, sender := range senders {
 		var c int
 		err := tx.QueryRow(ctx, `SELECT max_cost_minor FROM tg.prices WHERE adapter_id = $1 AND channel = $2
 			AND country = $3`, sender.ID(), channel, country).Scan(&c)
@@ -120,6 +123,12 @@ func (s *Service) priced(ctx context.Context, tx pgx.Tx, channel, country string
 }
 
 var errKilled = &Problem{Status: 503, Code: "service_unavailable"}
+
+// errUncounted: this copy could not raise the counter mark for a while, so it cannot tell that the database it
+// counts in is the newest one.
+var errUncounted = &Problem{Status: 503, Code: "service_unavailable", RetryAfter: 5}
+
+func (s *Service) counting() bool { return s.Counters == nil || s.Counters.Fresh() }
 
 // spendBlocks reserves the money for an operation, or says which caps are in the way. With commit false it only
 // looks; either way the budget rows stay locked until the transaction ends.

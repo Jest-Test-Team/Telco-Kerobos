@@ -104,8 +104,19 @@ func TestLoad(t *testing.T) {
 	if err != nil || rate < 4 {
 		t.Fatal("TG_LOAD_RATE")
 	}
+	// TG_LOAD_FAULTY: every adapter is a process of its own, and one more tenant's sends go to a slow one and one that
+	// keeps being killed. The measured traffic uses neither, and is spread over the same tenants as without it.
+	faulty := os.Getenv("TG_LOAD_FAULTY") != ""
+	measuredTenants := len(tenantNames)
+	if faulty {
+		tenantNames = append(slices.Clip(tenantNames), besideTenant)
+	}
 	c := newCluster(t)
 	c.exec(roomy)
+	var beside func() (stop func())
+	if faulty {
+		beside = c.faultyAdapters()
+	}
 	// two addresses, so that the requests arrive from two caller addresses
 	first := c.start("")
 	raw, err := os.ReadFile(c.config)
@@ -120,9 +131,9 @@ func TestLoad(t *testing.T) {
 
 	m := &measured{ms: map[string][]float64{}, errors: map[string]int{}}
 	flow := func(n int) {
-		url, key := urls[n%2], c.tenants[n%len(c.tenants)].Keys[0].Key
+		url, key := urls[n%2], c.tenants[n%measuredTenants].Keys[0].Key
 		// drama numbers the simulated operator has nothing special to say about: 000-199 and 700-999
-		i := n / len(c.tenants) % 500
+		i := n / measuredTenants % 500
 		if i >= 200 {
 			i += 500
 		}
@@ -145,9 +156,26 @@ func TestLoad(t *testing.T) {
 			return
 		}
 		if r, ok := m.post("submit code", path+"/otp", key, binding, map[string]any{"code": code, "end_user_ip": ip}, 200); !ok {
+			var row string // what the database held, for the report of an unexpected refusal
+			if err := c.admin.QueryRow(context.Background(), `SELECT format('now %s; verification %s; sends %s', tg.clock(),
+				(SELECT status FROM tg.verifications WHERE verification_id=$1),
+				(SELECT string_agg(format('%s %s created %s expires %s superseded %s consumed %s wrong %s', adapter_id, state,
+				 created_at, code_expires_at, superseded_at, consumed_at, failed_attempts), ' | ') FROM tg.code_sends
+				 WHERE verification_id=$1))`, vid).Scan(&row); err == nil {
+				t.Log("refused submit: " + row)
+			}
 			return
 		} else if r["status"] != "verified" {
 			m.add("submit code", 0, fmt.Sprint("status ", r["status"]))
+			// what the database holds behind the decision: names and times only, no number and no code
+			var row string
+			if err := c.admin.QueryRow(context.Background(), `SELECT format('asked %s; verification created %s status %s; sim_swap %s reason %s observed %s; network mismatch %s; decision reasons %s',
+				tg.clock(), created_at, status, sim_swap_state, signals->'sim_swap'->>'reason', signals->'sim_swap'->>'observed_at',
+				signals->'network_number_mismatch'->>'state', decision_reasons) FROM tg.verifications WHERE verification_id=$1`,
+				vid).Scan(&row); err != nil {
+				row = "not read: " + err.Error()
+			}
+			t.Logf("status %v: %s", r["status"], row)
 			return
 		}
 		m.post("issue evidence", path+"/evidence", key, "", map[string]any{"nonce": testenv.Nonce, "transaction": testenv.Txn()}, 201)
@@ -155,6 +183,11 @@ func TestLoad(t *testing.T) {
 	flows := int(duration.Seconds() * float64(rate) / 4)
 	every := duration / time.Duration(flows)
 	var wg sync.WaitGroup
+	stopBeside := func() {}
+	if faulty {
+		besideURLs = urls
+		stopBeside = beside()
+	}
 	began := time.Now()
 	for n := range flows {
 		time.Sleep(time.Until(began.Add(time.Duration(n) * every)))
@@ -165,6 +198,7 @@ func TestLoad(t *testing.T) {
 	}
 	wg.Wait()
 	took := time.Since(began)
+	stopBeside() // the counts below are read with nothing in flight
 
 	var all []float64
 	failed := 0

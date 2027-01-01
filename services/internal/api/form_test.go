@@ -212,13 +212,13 @@ type testSigner struct {
 	set string
 }
 
-func (s testSigner) Published() evidence.KeySetDocument {
-	doc := s.Signer.Published()
+func (s testSigner) Published(revoked []string) (evidence.KeySetDocument, error) {
+	doc, err := s.Signer.Published(revoked)
 	ec, pq := evidence.PublicJWKs(s.set, &s.ec.PublicKey, s.pq.PublicKey())
 	doc.Keys = append(doc.Keys, ec, pq)
 	doc.KeySets = append(doc.KeySets, evidence.KeySet{ID: s.set, Profile: evidence.Profile, ES256Kid: ec.Kid,
 		MLDSAKid: pq.Kid, Status: "active", NotBefore: 0, NotAfter: 1 << 40})
-	return doc
+	return doc, err
 }
 
 func (s testSigner) token(t *testing.T, payload []byte) map[string]any {

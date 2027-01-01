@@ -1,5 +1,5 @@
 /** D2: signals, evidence, page states and decision history, in both languages. */
-import { LOCALES, TEXT, button, decision, expect, heading, openCase, problemReply, screen, signIn, test } from './dashboard-helpers.ts'
+import { LOCALES, TEXT, button, decision, expect, heading, expectEvidence, openCase, problemReply, screen, signIn, test } from './dashboard-helpers.ts'
 
 for (const locale of LOCALES) {
   const t = TEXT[locale]
@@ -58,7 +58,7 @@ for (const locale of LOCALES) {
     ] as const) {
       test(`evidence: ${kind}`, async ({ page, service }) => {
         await openCase(page, locale, service, kind)
-        for (const line of lines) await expect(page.getByTestId('evidence')).toContainText(line)
+        for (const line of lines) await expectEvidence(page, locale, line)
         await screen(page, locale)
       })
     }

@@ -2,6 +2,9 @@
 environment: mock
 production: false
 listen: 127.0.0.1:8080
+# A web server on this machine that forwards its callers' addresses in X-Forwarded-For. Empty: no forwarding header
+# is read. It must send the browser's real peer address, never a chain the browser sent.
+# trusted_proxies: [127.0.0.1/32]
 issuer: https://mock.telcoguard.example
 keys_dir: .local/keys
 providers:

@@ -1,9 +1,9 @@
 import { defineConfig, devices } from '@playwright/test'
-import { APP, FAKE_KEY, FAKE_PORT } from './tests/fake/settings.ts'
+import { APP, FAKE_KEY, FAKE_PORT, ZONE } from './tests/fake/settings.ts'
 
 const fake = `http://127.0.0.1:${FAKE_PORT}`
 const app = (port: number, env: Record<string, string>) => ({
-  command: `node node_modules/next/dist/bin/next start -H 127.0.0.1 -p ${port}`,
+  command: `node --require ./preload/peer.cjs node_modules/next/dist/bin/next start -H 127.0.0.1 -p ${port}`,
   url: `http://127.0.0.1:${port}/en/verify`,
   env: { NEXT_TELEMETRY_DISABLED: '1', TELCOGUARD_API_URL: '', TELCOGUARD_API_KEY: '', ...env },
   reuseExistingServer: false,
@@ -20,7 +20,7 @@ export default defineConfig({
   forbidOnly: true,
   retries: 0,
   reporter: [['list']],
-  use: { ...devices['Desktop Chrome'], baseURL: `http://127.0.0.1:${APP.api}`, timezoneId: 'Asia/Taipei', trace: 'retain-on-failure' },
+  use: { ...devices['Desktop Chrome'], baseURL: `http://127.0.0.1:${APP.api}`, timezoneId: ZONE, trace: 'retain-on-failure' },
   projects: [
     { name: 'verify', testIgnore: /dashboard/, workers: 1 },
     { name: 'dashboard', testMatch: /dashboard.*\.spec\.ts/, fullyParallel: true },

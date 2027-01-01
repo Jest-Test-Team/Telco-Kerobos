@@ -99,11 +99,17 @@ func TestTimeLimit_Send5sIsAmbiguous(t *testing.T) {
 }
 
 type sender struct {
+	id      string // "": mock-second; two providers of one channel never share an id
 	outcome provider.SendOutcome
 	calls   atomic.Int32
 }
 
-func (*sender) ID() string          { return "mock-second" }
+func (s *sender) ID() string {
+	if s.id != "" {
+		return s.id
+	}
+	return "mock-second"
+}
 func (*sender) Environment() string { return "mock" }
 func (s *sender) Send(context.Context, provider.SendOp) provider.SendOutcome {
 	s.calls.Add(1)
@@ -112,7 +118,7 @@ func (s *sender) Send(context.Context, provider.SendOp) provider.SendOutcome {
 
 func TestFailoverOnlyAfterADefiniteFailure(t *testing.T) {
 	e := env(t)
-	first, second := &sender{outcome: provider.NotSent}, &sender{outcome: provider.Accepted}
+	first, second := &sender{outcome: provider.NotSent}, &sender{id: "mock-sms", outcome: provider.Accepted}
 	e.Svc.Providers.Senders["sms"] = []provider.CodeSender{first, second}
 	vid := e.Start("+447700900701", sms, nil).String("verification_id")
 	if r := e.SendCode(vid, "sms"); r.Status != 200 || first.calls.Load() != 1 || second.calls.Load() != 1 {
@@ -153,15 +159,19 @@ func TestFailoverOnlyAfterADefiniteFailure(t *testing.T) {
 
 type broken struct{ published evidence.KeySetDocument }
 
-func (broken) Sign(evidence.Claims) (evidence.Token, error) {
+func (broken) Sign(evidence.Claims, []string) (evidence.Token, error) {
 	return evidence.Token{}, errors.New("hsm down")
 }
-func (b broken) Published() evidence.KeySetDocument { return b.published }
+func (b broken) Published([]string) (evidence.KeySetDocument, error) { return b.published, nil }
 
 func TestSignerOutageGives503AndNothingIsIssued(t *testing.T) {
 	e := env(t)
 	vid := e.Verified(number)
-	e.Svc.Signer = broken{e.Ring.Published()}
+	published, err := e.Ring.Published(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Svc.Signer = broken{published}
 	q := testenv.Request{Method: "POST", Path: "/v1/verifications/" + vid + "/evidence", Idem: "issue_key_0000001",
 		Body: map[string]any{"nonce": testenv.Nonce, "transaction": testenv.Txn()}}
 	if r := e.Do(q); r.Status != 503 || r.String("code") != "service_unavailable" {
@@ -219,7 +229,8 @@ func TestRevokedKey(t *testing.T) {
 	e := env(t)
 	vid := e.Verified(number)
 	issued := e.Issue(vid, testenv.Nonce)
-	id := e.Ring.Published().KeySets[0].ID
+	doc, _ := e.Ring.Published(nil)
+	id := doc.KeySets[0].ID
 	e.Ring.SetStatus(id, "revoked")
 	r := e.Verify(testenv.VerifyBody(issued.Body["evidence"]))
 	reasons, _ := r.Body["reasons"].([]any)
@@ -273,4 +284,32 @@ func TestSweeperSettlesAbandonedSends(t *testing.T) {
 	insert()
 	e.Exec("UPDATE tg.code_sends SET state='sending' WHERE state='pending'")
 	sweep("ambiguous")
+}
+
+// A revocation read once stays with the running copy when the database no longer answers.
+func TestSeenRevocationsSurviveADatabaseThatStops(t *testing.T) {
+	e := env(t)
+	status := func() string {
+		t.Helper()
+		doc, err := e.Svc.PublishedKeys(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return doc.KeySets[0].Status
+	}
+	if got := status(); got != "active" {
+		t.Fatal(got)
+	}
+	// the key file still says active, as an older one put back would
+	e.Exec("INSERT INTO tg.revoked_key_sets (key_set) SELECT $1", func() string {
+		doc, _ := e.Ring.Published(nil)
+		return doc.KeySets[0].ID
+	}())
+	if got := status(); got != "revoked" {
+		t.Fatal(got)
+	}
+	e.Svc.DB.App.Close()
+	if got := status(); got != "revoked" {
+		t.Errorf("with the database gone: %s", got)
+	}
 }

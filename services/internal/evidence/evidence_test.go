@@ -68,18 +68,18 @@ func TestDualSignatureAndContextNegatives(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := sample()
-	tok, err := ring.Sign(c)
+	tok, err := ring.Sign(c, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	foreign, err := other.Sign(c)
+	foreign, err := other.Sign(c, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := expectFor(c)
 	verify := func(x evidence.Token, w evidence.Expect) evidence.Result {
 		raw, _ := json.Marshal(x)
-		return evidence.Verify(raw, ring.Published(), w)
+		return evidence.Verify(raw, published(ring), w)
 	}
 	if got := verify(tok, want); !got.OK() {
 		t.Fatalf("good token refused: %+v", got)
@@ -134,7 +134,7 @@ func TestDualSignatureAndContextNegatives(t *testing.T) {
 	}
 	for _, raw := range []string{`{}`, `[]`, `{"payload":"a","signatures":[{},{}],"header":{}}`,
 		`{"Payload":"a","signatures":[{},{}]}`, strings.Repeat("x", 17000)} {
-		if got := evidence.Verify([]byte(raw), ring.Published(), want); !slices.Equal(got.Reasons, []string{"malformed"}) {
+		if got := evidence.Verify([]byte(raw), published(ring), want); !slices.Equal(got.Reasons, []string{"malformed"}) {
 			t.Errorf("%.40s: %v", raw, got.Reasons)
 		}
 	}
@@ -166,13 +166,13 @@ func TestDualSignatureAndContextNegatives(t *testing.T) {
 		t.Error("skew not honoured")
 	}
 	// revoked and not-yet-active key sets
-	id := ring.Published().KeySets[0].ID
+	id := published(ring).KeySets[0].ID
 	for status, reason := range map[string]string{"revoked": "key_revoked", "next": "unknown_key"} {
 		ring.SetStatus(id, status)
 		if got := verify(tok, want); !slices.Equal(got.Reasons, []string{reason}) {
 			t.Errorf("%s key: %v", status, got.Reasons)
 		}
-		if _, err := ring.Sign(c); err == nil {
+		if _, err := ring.Sign(c, nil); err == nil {
 			t.Errorf("%s key still signs", status)
 		}
 	}
@@ -199,14 +199,22 @@ func TestEveryEnvironmentMustBeAccepted(t *testing.T) {
 	} {
 		c := sample()
 		change(&c)
-		tok, err := ring.Sign(c)
+		tok, err := ring.Sign(c, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		raw, _ := json.Marshal(tok)
 		want := expectFor(c) // accepts mock only
-		if got := evidence.Verify(raw, ring.Published(), want); !slices.Equal(got.Reasons, []string{"environment_not_accepted"}) {
+		if got := evidence.Verify(raw, published(ring), want); !slices.Equal(got.Reasons, []string{"environment_not_accepted"}) {
 			t.Errorf("production %s, mock verifier: %v", name, got.Reasons)
 		}
 	}
+}
+
+func published(r *keys.Ring) evidence.KeySetDocument {
+	doc, err := r.Published(nil)
+	if err != nil {
+		panic(err)
+	}
+	return doc
 }

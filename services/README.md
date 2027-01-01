@@ -28,7 +28,10 @@ scripts/pg-stop.sh                       # when done; deletes the data (--keep k
 - Support references have had a new form since phase 3 (never more than five digits in a row, contract
   `SupportReference`). There is no migration: **recreate an older demo database** (`scripts/pg-stop.sh`, delete
   `.local/`, start again).
-- `.local/keys/` holds the generated master and signing keys. Delete `.local/` only together with the database.
+- `.local/keys/` holds the generated master and signing keys, and `counter-mark`. Delete `.local/` only together
+  with the database. **Recreating only the demo database keeps the old mark and holds sending for 24 h**, as after a
+  restore (below). The log line `sending is held` and `counters status` say why and name the command that ends it:
+  `go run ./cmd/telcoguard counters resume --config config/demo.yaml --reason "recreated the demo database"`.
 - `TELCOGUARD_DATABASE_URL` is the administrator URL, used by `migrate` and `demo-seed`. `serve` derives three
   restricted logins from it (`telcoguard_app`, under row-level security, `telcoguard_worker`, and
   `telcoguard_archiver`, which only reads the audit trail) and refuses to run as anything more powerful. The scripts use `trust` authentication, on loopback only.
@@ -38,6 +41,89 @@ scripts/pg-stop.sh                       # when done; deletes the data (--keep k
 The process refuses to start with `production: true`, `TELCOGUARD_PRODUCTION` or a non-mock `TELCOGUARD_ENV`, an
 environment or provider mode other than `mock`, a provider address other than `inproc`, or a listen or database
 address that is not loopback, or when the global spend cap is lower than the tenants' caps together.
+
+## Adapters as processes of their own
+
+`config/demo.yaml` keeps the simulated providers inside the service (`inproc`, demo builds only).
+`config/demo-adapters.yaml` runs each as a process of its own, reached with mutual TLS on loopback:
+
+```sh
+go run -tags demo ./cmd/telcoguard certs --config config/demo-adapters.yaml        # once a year; demo-seed does it if there are none
+go run -tags demo ./cmd/telcoguard adapters --config config/demo-adapters.yaml &   # restarts an adapter that exits
+go run -tags demo ./cmd/telcoguard serve --config config/demo-adapters.yaml
+```
+
+Run `migrate` first: the message adapters log in with a role that can only add to the mock inbox. `adapters`
+derives that login from `TELCOGUARD_DATABASE_URL`; an adapter started by hand takes `TELCOGUARD_DELIVERY_URL`, and
+without it discards messages. The certificates are in `.local/certs`, one directory each, mode 0600; the CA key is
+not kept. **On one developer machine one user can read all of them:** keeping adapters apart needs separate users
+or containers, which this repository does not provide.
+
+`providers.sms` and `providers.voice` take one provider or a list in order of preference. A copy of the service makes
+at most 20 calls at once to an adapter for one capability, one tenant at most half of them
+(`providers.tenant_share_percent`), and after 5 failures in a row stops calling it for 30 s. `tg.tenants.send_adapters`
+limits who may carry a tenant's codes; empty allows all.
+
+In demo builds `adapter --control=127.0.0.1:<port>` lets a test say how the next message calls go:
+`POST /faults` with `{"next":["not_sent"]}` (`accepted`, `rejected`, `not_sent`, `ambiguous`, `slow`, `crash_before`,
+`crash_after`) and `GET /requests` for what it received (operation, attempt and time only). Anybody on the machine
+can use that port; other builds refuse the flag.
+
+### Delivery reports
+
+A simulated message adapter accepts `POST /v1/provider-callbacks/<adapter_id>` signed with the secret that `certs`
+wrote into its directory (`callback.key`): header `TG-Mock-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of
+"<t>.<body>">`, at most 5 minutes old, body
+`{"events":[{"event_id":"…","tenant":"…","operation_id":"…","status":"delivered"}]}` (or `rejected`). A report can
+finish a send whose result is unknown; it never causes a call. **The alarm `delivered_after_not_sent`** means a
+message was delivered that was recorded as not sent: it may have been sent twice. A provider `inproc` takes none.
+Certificates made before this have no `callback.key`: make them again.
+
+## Signing keys
+
+```sh
+go run -tags demo ./cmd/telcoguard keys list
+go run -tags demo ./cmd/telcoguard keys new                 # publishes a "next" set
+go run -tags demo ./cmd/telcoguard keys activate <tg_ks>    # 24 h later; retires the old set
+go run -tags demo ./cmd/telcoguard keys revoke <tg_ks>      # at once, in every running copy
+go run -tags demo ./cmd/telcoguard keys record              # after exit 3: records what the database missed
+```
+
+Running copies read `keys.json` at every use, so no restart is needed. **Revoking the active set leaves nothing that
+signs**: run `keys new` and `keys activate --emergency <tg_ks>`. `activate` and `revoke` delete the old private keys.
+Exit codes: 0 done, 1 refused, 2 usage, 3 changed in the file, but not recorded in the database (run it again) or an old private
+file could not be deleted (delete the named path by hand).
+`list` and `activate` also ask the database for revocations, and say so when they could not.
+Offline verifiers learn of a revocation within 60 s. The first changing command moves the private keys out of
+`keys.json`, after which an older build cannot start from that directory, and an older build that is still running
+does not see the change: upgrade every copy first.
+
+## Restoring the database
+
+A restored database has forgotten what was sent, so its limits and spend caps would allow it again, and an old
+idempotency table would let a repeated request send again. Every copy therefore raises a number in the database each
+second and keeps the newest in `counter-mark` beside the keys, outside the database. When the database is behind the
+mark, or a counter table was emptied, **sending is held for 24 h** (503 `service_unavailable`), operators are signed
+out, unfinished verifications and review cases are closed, and evidence is blocked: no new evidence for a
+verification that had ended well before, and evidence already out fails the online check (offline it lasts at most its
+120 s). The same is true for a copy that is still running.
+
+1. Stop every copy of the service.
+2. Restore the database. Do not restore or delete `counter-mark`.
+3. Start the service. It logs `sending is held` with the cause and the command.
+4. `telcoguard counters status --config <file>` shows the same.
+5. Check what an old backup brings back: disabled operators, revoked API keys, and revoked key sets (revoke again).
+6. Wait 24 h, or end the hold: `telcoguard counters resume --config <file> --reason "<why>"` (audited).
+
+A copy also refuses to start, and a running one stops sending, when `counter-mark` cannot be read, is gone although
+the database has counted before, or the database has no `counter_state` row. The same `counters resume` repairs each;
+as nobody then knows how new the database is, the repair signs operators out and closes what is unfinished, as a
+detection does. A copy that could not raise the number for 10 s stops sending until it can.
+
+**Not detected:** single rows deleted by hand while the table's marker row stays, `rate_buckets` emptied (it allows
+one burst), and database and mark restored together. A restore under a running service is seen at the next second;
+until then a copy sends on the old counters. **One machine is assumed:** several hosts need a place for the mark that
+all of them share and can only raise.
 
 ## Operator review
 
@@ -184,8 +270,12 @@ number of service processes on one database share it. Without the database, or i
 written, the answer is 503 and nothing is sent. An IPv4 address counts by itself and an IPv6 address by its /64,
 for the caller and for `end_user_ip`.
 
-- The caller address is the TCP peer. A trusted proxy's forwarded address is not read, so behind a proxy all
-  callers count as one. In particular every operator behind one web server shares that address's request rate.
+- The caller address is the TCP peer. With `trusted_proxies` (loopback CIDRs, empty by default) a listed peer's
+  `X-Forwarded-For` names the caller: the first address from the right that is not itself listed. No other header is
+  read. Everything a listed peer sends also counts against 500 requests per second of its own, because the address
+  it names may be made up; on one machine every local process is that same peer. The web server must send the
+  browser's real peer address and must not pass on an `X-Forwarded-For` the browser sent. Without this setting,
+  every operator behind one web server shares that address's 100 requests per second.
 - Caps, prices and the kill switch are rows in `tg.budgets` and `tg.prices`; `demo-seed` sets them. The kill switch
   is `UPDATE tg.budgets SET kill_switch = true WHERE budget_id = '*'` (or a tenant id); it answers 503.
 - Values the contract leaves open, chosen here: each country may use 50% of a tenant's 24 h cap (over it: 429,
@@ -206,6 +296,7 @@ found and not repeated. A send that may have reached the provider is never sent 
 ```sh
 scripts/load.sh            # 60 s at 100 verification operations per second
 scripts/load.sh 15m 50     # 15 minutes at 50 per second
+TG_LOAD_FAULTY=1 scripts/load.sh 60s 100   # adapter processes, a slow and a crashing one beside the measured traffic
 scripts/load.sh timing     # known against unknown numbers, 1,000 samples each
 ```
 
@@ -237,7 +328,7 @@ Also not built or not covered:
 - A counter table that was emptied, not lost, cannot be told from a quiet day.
 - Money reserved for a send whose outcome stays unknown is booked as spent after 24 hours (alarm
   `unreconciled_spend`); no provider is asked about it.
-- Builds listen on loopback only, until a trusted proxy address is built.
+- Builds listen on loopback only. A proxy on the same machine ends outside TLS.
 
 ## Dependencies
 

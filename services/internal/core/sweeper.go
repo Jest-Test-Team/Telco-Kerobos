@@ -17,28 +17,24 @@ import (
 func (s *Service) expire(ctx context.Context) error {
 	w := s.DB.Worker
 	// sends left behind by a crash are never repeated: "sending" becomes unknown, "pending" was never tried
-	rows, err := w.Query(ctx, `SELECT tenant_id, operation_id::text, verification_id, channel, adapter_id, state
+	rows, err := w.Query(ctx, `SELECT tenant_id, operation_id::text, verification_id, state
 		FROM tg.code_sends WHERE state IN ('pending','sending') AND created_at < tg.clock() - interval '30 seconds'`)
 	if err != nil {
 		return err
 	}
 	type stuck struct {
-		op             provider.SendOp
-		adapter, state string
+		op    provider.SendOp
+		state string
 	}
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (x stuck, err error) {
-		err = r.Scan(&x.op.Tenant, &x.op.OperationID, &x.op.VerificationID, &x.op.Channel, &x.adapter, &x.state)
+		err = r.Scan(&x.op.Tenant, &x.op.OperationID, &x.op.VerificationID, &x.state)
 		return x, err
 	})
 	if err != nil {
 		return err
 	}
 	for _, x := range list {
-		outcome := provider.Ambiguous
-		if x.state == "pending" {
-			outcome = provider.NotSent
-		}
-		if err := s.settle(ctx, x.op, x.adapter, outcome, x.state); err != nil {
+		if _, err := s.settle(ctx, x.op, stale(x.state), x.state); err != nil {
 			return err
 		}
 	}
@@ -112,7 +108,8 @@ var purges = []purge{
 	{table: "tg.idempotency", where: "expires_at <= tg.clock()"},
 	{table: "tg.limit_events", where: "at < tg.clock() - interval '25 hours'"},
 	{table: "tg.code_stats", where: "at < tg.clock() - interval '25 hours'"},
-	{table: "tg.rate_buckets", where: "tat < tg.clock() - interval '25 hours'"},
+	// a bucket idle for longer than it takes to fill says nothing; made-up addresses must not pile up
+	{table: "tg.rate_buckets", where: "tat < tg.clock() - interval '5 minutes'"},
 	// kept a day after they end: a repeat within it is longer
 	{table: "tg.cooldowns", where: "blocked_until < tg.clock() - interval '24 hours'"},
 	{table: "tg.attack_modes", where: "until < tg.clock() - interval '25 hours'"},
@@ -121,6 +118,7 @@ var purges = []purge{
 	{table: "tg.operator_sessions", where: "ends_at < tg.clock() - interval '24 hours'"},
 	{table: "tg.alarms", where: "cleared_at < tg.clock() - interval '90 days'"},
 	{table: "tg.spend", where: "at < tg.clock() - interval '13 months'"},
+	{table: "tg.callback_events", where: "received_at < tg.clock() - interval '30 days'"},
 }
 
 // alarmsClear closes what is no longer so.

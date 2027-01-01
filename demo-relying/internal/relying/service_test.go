@@ -839,6 +839,29 @@ func TestIssue503IsRetried(t *testing.T) {
 	}
 }
 
+func TestFinishMissingPaymentHTTP(t *testing.T) {
+	e := newEnv(t)
+	server := httptest.NewServer(e.svc.Handler())
+	defer server.Close()
+
+	resp, err := http.Post(server.URL+"/payments/txn_missing/finish", "application/json",
+		strings.NewReader(`{"verification_id":"vrf_`+strings.Repeat("0", 32)+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("finish on a missing payment: status %d body %+v, want 404", resp.StatusCode, out)
+	}
+	if out["error"] != "no such payment" {
+		t.Fatalf("finish on a missing payment: %+v", out)
+	}
+}
+
 func TestHTTP(t *testing.T) {
 	e := newEnv(t)
 	server := httptest.NewServer(e.svc.Handler())
