@@ -106,6 +106,9 @@ func (c *cluster) running(env []string, args ...string) (*exec.Cmd, <-chan liste
 			_ = cmd.Process.Kill()
 			<-done
 		}
+		if c.t.Failed() {
+			c.t.Logf("what %s logged:\n%s", strings.Join(args, " "), log.String())
+		}
 	})
 	return cmd, up
 }
